@@ -5,16 +5,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tapekeep_harnesses::json_lines::{HasLog, JsonLines};
 use tapekeep_harnesses::{DiscoveryConfig, has_session_log};
 use tapekeep_redact::Redactor;
-use tapekeep_schema::{E_INTERNAL, E_USAGE, derive_session_uid};
+use tapekeep_schema::{E_INTERNAL, E_USAGE, HarnessKind, derive_session_uid};
 use tapekeep_spool::Queue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::json_import::{ImportReport, ImportTarget, import_lines};
+use crate::older_chats::OlderChats;
 use crate::onboarding::CliError;
 use crate::otlp_wire::{self, gunzip, unchunk};
 
@@ -35,7 +37,6 @@ const STOP_IT_OR_OTHER_PORT: &str =
 
 #[derive(Clone)]
 pub struct OtlpReceiver {
-    pub namespace: String,
     pub client_id: String,
     pub host_label: String,
     pub settings: SharedSettings,
@@ -44,9 +45,12 @@ pub struct OtlpReceiver {
     pub memory: Arc<Mutex<Memory>>,
 }
 
+#[derive(Clone)]
 pub struct CaptureSettings {
+    pub namespace: String,
     pub server: String,
     pub allowed_repos: Option<Vec<String>>,
+    pub send_from: Option<DateTime<Utc>>,
     pub discovery: DiscoveryConfig,
 }
 
@@ -76,10 +80,11 @@ struct Outcome {
     held_back: usize,
     skipped: usize,
     stored_before: usize,
+    older: usize,
     notes: Vec<String>,
 }
 
-fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -170,11 +175,17 @@ impl Serving {
         Self { task, receiver }
     }
 
+    pub fn take_over(&self, settings: CaptureSettings) {
+        self.receiver.take_over(settings);
+    }
+
     pub fn stop(self) {
         self.task.abort();
-        if let Err(e) = self.receiver.store_waiting(Duration::ZERO) {
-            eprintln!("tapekeep: the last telemetry messages could not be stored: {e:#}");
-        }
+        self.receiver.store_the_rest();
+    }
+
+    pub fn receiver(&self) -> OtlpReceiver {
+        self.receiver.clone()
     }
 }
 
@@ -280,34 +291,45 @@ fn respond(receiver: &OtlpReceiver, request: &Request) -> (u16, Vec<u8>) {
 }
 
 impl OtlpReceiver {
-    fn target<'a>(&'a self, server: &'a str) -> ImportTarget<'a> {
+    fn target<'a>(&'a self, settings: &'a CaptureSettings) -> ImportTarget<'a> {
         ImportTarget {
-            namespace: &self.namespace,
+            namespace: &settings.namespace,
             client_id: &self.client_id,
             host_label: &self.host_label,
             redactor: &self.redactor,
             queue: &self.queue,
-            server,
+            server: &settings.server,
             origin: "OpenTelemetry",
         }
     }
 
-    fn lines(&self) -> JsonLines {
-        let allowed = locked(&self.settings).allowed_repos.clone();
-        JsonLines::new(&self.namespace, allowed.as_deref())
+    // why: what waits was said before the change, and belongs where the messages went until now
+    fn take_over(&self, settings: CaptureSettings) {
+        let now = self.settings();
+        let goes_elsewhere = (&now.server, &now.namespace, now.send_from)
+            != (&settings.server, &settings.namespace, settings.send_from);
+        if goes_elsewhere && let Err(e) = self.store_waiting(Duration::ZERO) {
+            eprintln!("tapekeep: the last telemetry messages could not be stored: {e:#}");
+        }
+        *locked(&self.settings) = settings;
+    }
+
+    fn settings(&self) -> CaptureSettings {
+        locked(&self.settings).clone()
     }
 
     fn store_lines(&self, body: &[u8]) -> Result<Result<Outcome, &'static str>> {
         // why: a whole document may be spread over many lines, and events may come one per line
         let whole = serde_json::from_slice::<Value>(body).map(|v| v.to_string());
         let input = whole.as_ref().map_or(body, String::as_bytes);
-        let server = locked(&self.settings).server.clone();
-        let report = import_lines(&self.target(&server), self.lines(), &mut &input[..])?;
+        let settings = self.settings();
+        let report = import_lines(&self.target(&settings), settings.lines(), &mut &input[..])?;
         Ok(match report.skipped.first() {
             Some(first) if report.events + report.stored_before == 0 => Err(first.reason),
             _ => {
                 let outcome = Outcome::of(&report);
-                self.tell_if_held_back(&mut locked(&self.memory), &outcome);
+                self.count_older(report.older_chats, &settings);
+                self.tell_what_stays_here(&mut locked(&self.memory), &outcome);
                 Ok(outcome)
             }
         })
@@ -315,6 +337,12 @@ impl OtlpReceiver {
 
     fn store(&self, document: &Value) -> Result<Outcome> {
         self.store_what(|lines| lines.add_value(document, ""))
+    }
+
+    pub fn store_the_rest(&self) {
+        if let Err(e) = self.store_waiting(Duration::ZERO) {
+            eprintln!("tapekeep: the last telemetry messages could not be stored: {e:#}");
+        }
     }
 
     pub fn store_waiting(&self, age: Duration) -> Result<()> {
@@ -327,9 +355,11 @@ impl OtlpReceiver {
     fn store_what(&self, add: impl FnOnce(&mut JsonLines)) -> Result<Outcome> {
         let mut memory = locked(&self.memory);
         let logged = Arc::clone(&memory.logged);
-        let server = locked(&self.settings).server.clone();
-        let target = self.target(&server);
-        let mut lines = self.lines().unless_logged(self.log_check(logged));
+        // why: all of one request goes to one server, also when the settings change in the middle
+        let settings = self.settings();
+        let target = self.target(&settings);
+        let check = self.log_check(&settings.namespace, logged);
+        let mut lines = settings.lines().unless_logged(check);
         let _turn = target.turn()?;
         lines.otlp = std::mem::take(&mut memory.lines);
         lines = lines.remembering(target.recall());
@@ -351,6 +381,7 @@ impl OtlpReceiver {
             held_back: lines.held_back,
             in_logs: lines.in_logs,
             not_messages: lines.not_messages,
+            older: lines.older,
             skipped: std::mem::take(&mut lines.skipped),
             ..ImportReport::default()
         };
@@ -365,24 +396,37 @@ impl OtlpReceiver {
             }
             outcome.notes.push((*note).to_string());
         }
-        self.tell_if_held_back(&mut memory, &outcome);
+        self.count_older(lines.older_chats, &settings);
+        self.tell_what_stays_here(&mut memory, &outcome);
         Ok(outcome)
     }
 
-    fn tell_if_held_back(&self, memory: &mut Memory, outcome: &Outcome) {
+    fn count_older(&self, chats: HashSet<String>, settings: &CaptureSettings) {
+        let state_dir = locked(&self.queue).state_dir().to_path_buf();
+        let mut older = OlderChats::default();
+        older.add(HarnessKind::Otlp, chats);
+        older.save(&state_dir, settings.send_from);
+    }
+
+    fn tell_what_stays_here(&self, memory: &mut Memory, outcome: &Outcome) {
         if outcome.held_back > 0 && memory.told.insert("held back".into()) {
             eprintln!(
                 "tapekeep: telemetry is held back, because it names no repository or one that is not on your allowlist (`tapekeep init --allow-repo`)"
             );
         }
+        if outcome.older > 0 && memory.told.insert("older".into()) {
+            eprintln!(
+                "tapekeep: telemetry repeats messages from before this computer was connected to its server. They are not sent there"
+            );
+        }
     }
 
-    fn log_check(&self, logged: Arc<Mutex<HashSet<String>>>) -> HasLog {
-        let receiver = self.clone();
+    fn log_check(&self, namespace: &str, logged: Arc<Mutex<HashSet<String>>>) -> HasLog {
+        let (receiver, namespace) = (self.clone(), namespace.to_string());
         // why: many new sessions in one request wait together, or the sender gets no answer in time
         let mut checks_left = LOG_FILE_CHECKS;
         Box::new(move |harness, session_id| {
-            let uid = derive_session_uid(&receiver.namespace, harness, session_id);
+            let uid = derive_session_uid(&namespace, harness, session_id);
             if locked(&logged).contains(&uid) {
                 return true;
             }
@@ -402,6 +446,12 @@ impl OtlpReceiver {
                 std::thread::sleep(LOG_FILE_CHECK_GAP);
             }
         })
+    }
+}
+
+impl CaptureSettings {
+    fn lines(&self) -> JsonLines {
+        JsonLines::new(&self.namespace, self.allowed_repos.as_deref()).written_since(self.send_from)
     }
 }
 
@@ -437,6 +487,7 @@ impl Outcome {
             held_back: report.held_back,
             skipped: report.skipped.len(),
             stored_before: report.stored_before,
+            older: report.older,
             notes,
         }
     }
@@ -465,6 +516,7 @@ impl Outcome {
             "held_back": self.held_back,
             "skipped": self.skipped,
             "stored_before": self.stored_before,
+            "older_than_connection": self.older,
         });
         answer.to_string().into_bytes()
     }

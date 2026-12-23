@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::quoting::{plist_string, systemd_program};
 
 const RECEIPT: &str = ".tapekeep-receipt";
+const PATH_MARK: &str = ":$PATH\" # added by the Tapekeep installer";
 const CONFIG_FILES: &[&str] = &["redact.toml", "traceignore"];
 const CONFIG_PREFIXES: &[&str] = &["config.toml.new-"];
 const STATE_FILES: &[&str] = &[
@@ -16,6 +17,7 @@ const STATE_FILES: &[&str] = &[
     "collector.lock",
     "import.lock",
     "last-poll-errors.json",
+    "older-chats.json",
     "tapekeepd.log",
     "tapekeepd.pid",
     "traceignore-left-out.json",
@@ -63,6 +65,24 @@ fn read_plain(path: &Path) -> Option<String> {
 fn sha256_of(path: &Path) -> Option<String> {
     let digest = Sha256::digest(fs::read(path).ok()?);
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn is_our_path_line(line: &[u8], bin_dir: &Path) -> bool {
+    let Some(quoted) = std::str::from_utf8(line).ok().and_then(|line| {
+        line.trim_end_matches('\n')
+            .strip_prefix("export PATH=\"")?
+            .strip_suffix(PATH_MARK)
+    }) else {
+        return false;
+    };
+    let mut dir = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        dir.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    let dir = Path::new(&dir);
+    let same = |a: &Path, b: &Path| fs::canonicalize(a).ok().zip(fs::canonicalize(b).ok());
+    dir == bin_dir || same(dir, bin_dir).is_some_and(|(a, b)| a == b)
 }
 
 #[cfg(windows)]
@@ -225,7 +245,8 @@ impl Uninstaller<'_> {
             if !present(&bin) {
                 continue;
             }
-            if self.receipt_lists(&bin) {
+            let ours = self.receipt_lists(&bin);
+            if ours {
                 self.remove(&bin);
             } else {
                 self.keep(
@@ -233,7 +254,7 @@ impl Uninstaller<'_> {
                     "not installed by the Tapekeep installer, or changed since; remove it with the tool that installed it",
                 );
             }
-            left |= present(&bin);
+            left |= present(&bin) && !(ours && self.dry_run);
         }
         let receipt = dir.join(RECEIPT);
         if !left && !self.dry_run && is_plain(&receipt, false) {
@@ -242,6 +263,58 @@ impl Uninstaller<'_> {
                 drop_from_user_path(&dir);
             }
             let _ = fs::remove_file(receipt);
+        }
+        if !left {
+            self.path_line(&dir);
+        }
+    }
+
+    // why: only the line that the installer marked is ours, and a copy stays until the shell's file is whole again
+    fn path_line(&mut self, bin_dir: &Path) {
+        for name in [
+            ".bashrc",
+            ".bash_profile",
+            ".bash_login",
+            ".profile",
+            ".zshrc",
+        ] {
+            let file = self.home.join(name);
+            let Ok(text) = fs::read(&file) else { continue };
+            let rest: Vec<&[u8]> = text
+                .split_inclusive(|b| *b == b'\n')
+                .filter(|line| !is_our_path_line(line, bin_dir))
+                .collect();
+            let rest = rest.concat();
+            if rest == text {
+                continue;
+            }
+            if !is_plain(&file, false) {
+                self.keep(
+                    &file,
+                    "its PATH line is in a linked or non-regular shell file",
+                );
+                continue;
+            }
+            if !self.dry_run {
+                let mut copy = file.clone().into_os_string();
+                copy.push(".before-tapekeep-uninstall");
+                let copy = PathBuf::from(copy);
+                if present(&copy) || fs::copy(&file, &copy).is_err() {
+                    self.keep(&file, "its PATH line could not be taken out");
+                    continue;
+                }
+                if let Err(e) = fs::write(&file, rest) {
+                    let copy = copy.display();
+                    self.keep(
+                        &file,
+                        format!("its PATH line could not be taken out ({e}); the file as it was is {copy}"),
+                    );
+                    continue;
+                }
+                let _ = fs::remove_file(copy);
+            }
+            let removed = format!("the PATH line in {}", file.display());
+            self.report.removed.push(removed);
         }
     }
 
@@ -291,12 +364,19 @@ impl Uninstaller<'_> {
                 |entries| entries.flatten().map(|e| e.path()).collect(),
             )
         };
+        let mut stuck = Vec::new();
+        let mut delete = |path: &Path| {
+            if let Err(e) = fs::remove_file(path) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                stuck.push(format!("{name} could not be deleted: {e}"));
+            }
+        };
         for path in names(dir) {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if !path.is_dir()
                 && (files.contains(&&*name) || prefixes.iter().any(|p| name.starts_with(p)))
             {
-                let _ = fs::remove_file(&path);
+                delete(&path);
             }
         }
         let spool = dir.join("spool");
@@ -304,10 +384,18 @@ impl Uninstaller<'_> {
             for path in names(&spool) {
                 let name = path.to_string_lossy();
                 if name.ends_with(".zst") || name.ends_with(".zst.tmp") {
-                    let _ = fs::remove_file(&path);
+                    delete(&path);
                 }
             }
             let _ = fs::remove_dir(&spool);
+        }
+        if !stuck.is_empty() {
+            let stuck = stuck.join("; ");
+            self.keep(
+                dir,
+                format!("{stuck}. A Tapekeep that still runs uses its files: close its window, then delete this folder"),
+            );
+            return;
         }
         let _ = fs::remove_file(dir.join(marker));
         if fs::remove_dir(dir).is_ok() {

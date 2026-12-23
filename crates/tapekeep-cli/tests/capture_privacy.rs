@@ -71,6 +71,13 @@ mod capture_privacy {
             batches
         }
 
+        #[cfg(unix)]
+        fn forget_uploads(&self) {
+            let db = self.0.path().join(".local/state/tapekeep/client.db");
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.execute("DELETE FROM uploads", []).unwrap();
+        }
+
         fn saved_events(&self) -> BTreeSet<String> {
             let batches = self.spooled();
             let events = batches.iter().flat_map(|b| &b.events);
@@ -283,6 +290,91 @@ mod capture_privacy {
         ]);
         home.run(&["watch", "--once"]);
         assert!(home.captured("MARK-secret-0."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_set_later_sends_nothing_that_was_read_before() {
+        let home = Home::new();
+        let (allowed, private) = (home.repo("allowed"), home.repo("private"));
+        let list = ["init", "--allow-repo", "github.com/acme/allowed"];
+        home.goose_db(&[("ok", &allowed, 3), ("secret", &private, 1)]);
+        home.run(&["init", "--all-repos"]);
+        home.run(&["watch", "--once"]);
+        assert!(home.captured("MARK-ok-0."));
+        home.forget_uploads();
+
+        home.run(&list);
+        home.run(&["watch", "--once"]);
+        assert!(!home.captured("MARK-"));
+        home.goose_message("ok", "MARK-NEW");
+        home.goose_message("secret", "MARK-secret-new");
+        home.run(&["watch", "--once"]);
+        assert!(home.captured("MARK-NEW") && !home.captured("MARK-ok-"));
+        assert!(!home.captured("MARK-secret-"));
+
+        home.run(&["init", "--all-repos"]);
+        home.goose_message("ok", "MARK-ALONE");
+        home.run(&["watch", "--once"]);
+        assert!(home.captured("MARK-ALONE") && home.captured("MARK-secret-new"));
+        home.forget_uploads();
+        home.run(&list);
+        home.run(&["watch", "--once"]);
+        assert!(!home.captured("MARK-"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_from_before_the_border_is_sent_whatever_is_read_again() {
+        let home = Home::new();
+        let repo = home.repo("shop");
+        let line = |n: usize, at: &str, more: &Value| {
+            let mut line = json!({
+                "type": "user", "uuid": format!("u{n}"), "sessionId": "open", "cwd": repo,
+                "timestamp": at, "message": { "role": "user", "content": format!("MARK-{n}.") },
+            });
+            line.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            append(&home.0.path().join(".claude/projects/p/open.jsonl"), &line);
+        };
+        fs::create_dir_all(home.0.path().join(".claude/projects/p")).unwrap();
+        let (old, new) = ("2026-12-20T10:00:00.000Z", "2026-12-20T12:00:00.000Z");
+        line(0, old, &json!({}));
+        home.goose_db(&[("old", &repo, 1)]);
+        home.run(&["init", "--all-repos"]);
+        let config = home.0.path().join(".config/tapekeep/config.toml");
+        let border = "send_from = \"2025-12-21T10:00:30Z\"\n";
+        let no_border = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{border}{no_border}")).unwrap();
+        home.run(&["watch", "--once"]);
+        // why: Goose dates its messages 2025-12-21 10:00:00, and Claude Code's line is newer than that border
+        assert!(home.captured("MARK-0.") && !home.captured("MARK-old-"));
+
+        let border = "send_from = \"2026-12-20T11:00:00Z\"\n";
+        fs::write(&config, format!("{border}{no_border}")).unwrap();
+        home.forget_uploads();
+        line(1, new, &json!({}));
+        home.goose_message("old", "MARK-goose-still-old");
+        let state = home.0.path().join(".local/state/tapekeep");
+        for lost in [&[][..], &["client.db"]] {
+            for file in lost {
+                let _ = fs::remove_file(state.join(file));
+            }
+            home.run(&["watch", "--once"]);
+            assert!(home.captured("MARK-1."));
+            assert!(!home.captured("MARK-0.") && !home.captured("MARK-goose"));
+        }
+        for batch in home.spooled() {
+            for chat in &batch.sessions {
+                assert_eq!(chat.started_at.to_rfc3339(), "2026-12-20T12:00:00+00:00");
+                assert_eq!(chat.title.as_deref(), Some("MARK-1."));
+            }
+        }
+
+        fs::write(&config, &no_border).unwrap();
+        home.run(&["watch", "--once"]);
+        assert!(home.captured("MARK-0.") && home.captured("MARK-goose"));
     }
 
     #[test]

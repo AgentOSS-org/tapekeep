@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -97,7 +98,7 @@ pub fn run_local_audit(
     redactor: &Redactor,
     global_ignore: &TraceIgnore,
     expiring_within_days: u64,
-    claude_retention_days: u64,
+    claude_retention_days: Option<u64>,
 ) -> AuditReport {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -278,6 +279,193 @@ impl Bill {
     }
 }
 
+pub(crate) struct Expiry {
+    pub now_secs: u64,
+    pub within_days: u64,
+    pub retention_days: Option<u64>,
+}
+
+impl Expiry {
+    pub fn is_near(&self, src: &DiscoveredSource) -> Option<bool> {
+        if src.harness != HarnessKind::ClaudeCode {
+            return Some(false);
+        }
+        let projects = src.path.ancestors().find(|p| p.ends_with("projects"));
+        let days = match (self.retention_days, projects.and_then(Path::parent)) {
+            (Some(days), _) => days,
+            (None, folder) => days_that_claude_keeps(folder?)?,
+        };
+        let limit = days.saturating_sub(self.within_days).saturating_mul(86_400);
+        let modified = std::fs::metadata(&src.path).ok()?.modified().ok()?;
+        let modified = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        Some(self.now_secs.saturating_sub(modified) >= limit)
+    }
+}
+
+const DAYS_THAT_CLAUDE_KEEPS: u64 = 30;
+
+#[cfg(target_os = "macos")]
+const CLAUDE_SETTINGS_OF_THE_COMPANY: &str =
+    "/Library/Application Support/ClaudeCode/managed-settings.json";
+#[cfg(windows)]
+const CLAUDE_SETTINGS_OF_THE_COMPANY: &str = "C:/Program Files/ClaudeCode/managed-settings.json";
+#[cfg(not(any(target_os = "macos", windows)))]
+const CLAUDE_SETTINGS_OF_THE_COMPANY: &str = "/etc/claude-code/managed-settings.json";
+
+fn days_that_claude_keeps(folder: &Path) -> Option<u64> {
+    let own = folder.join("settings.json");
+    days_in_settings(&[Path::new(CLAUDE_SETTINGS_OF_THE_COMPANY), &own])
+}
+
+// why: settings that cannot be read may name another number, and then nobody knows it
+fn days_in_settings(files: &[&Path]) -> Option<u64> {
+    for file in files {
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let settings: Value = serde_json::from_str(&text).ok()?;
+        match &settings["cleanupPeriodDays"] {
+            Value::Null => {}
+            // why: Claude Code refuses 0 and then deletes nothing
+            days => return days.as_u64().filter(|days| *days > 0),
+        }
+    }
+    Some(DAYS_THAT_CLAUDE_KEEPS)
+}
+
+#[derive(Default)]
+pub(crate) struct Requests {
+    all: Vec<UsageEntry>,
+    by_key: HashMap<String, usize>,
+}
+
+impl Requests {
+    pub fn add_event(&mut self, harness: HarnessKind, ev: &EventRecord) {
+        if let Some(u) = &ev.usage {
+            self.add(UsageEntry::new(harness, ev, u));
+        }
+    }
+
+    // why: Claude Code logs one message several times while its counts grow
+    fn add(&mut self, u: UsageEntry) -> Tokens {
+        let mut seen = Tokens::default();
+        if let Some(&at) = self.by_key.get(&u.dedup_key) {
+            seen = self.all[at].tokens;
+            self.all[at].keep_highest(&u);
+        } else {
+            self.by_key.insert(u.dedup_key.clone(), self.all.len());
+            self.all.push(u);
+        }
+        seen
+    }
+
+    fn bill(&self) -> Bill {
+        let mut bill = Bill::default();
+        for request in &self.all {
+            request.price(&mut bill);
+        }
+        bill
+    }
+
+    pub fn cache_saved_usd(&self) -> f64 {
+        round_cents(self.bill().by_model.values().map(|(_, saved)| saved).sum())
+    }
+}
+
+const MARK: &str = "[REDACTED:";
+
+fn marks_in<'a>(text: &'a str, marks: &mut HashSet<&'a str>) {
+    let mut rest = text;
+    while let Some(at) = rest.find(MARK) {
+        rest = &rest[at + MARK.len()..];
+        let Some(end) = rest.find(']') else { return };
+        let mark = &rest[..end];
+        let is_tag = |tag: &str| tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit());
+        if mark.rsplit_once(':').is_some_and(|(_, tag)| is_tag(tag)) {
+            marks.insert(mark);
+        }
+    }
+}
+
+// why: a mark that the log holds itself is no secret that stood there, but the readers have put their own into the text
+pub(crate) fn marks_before(events: &[EventRecord]) -> HashSet<String> {
+    let mut marks = HashSet::new();
+    for ev in events {
+        marks_in(&ev.raw_verbatim_json, &mut marks);
+    }
+    marks.into_iter().map(str::to_string).collect()
+}
+
+// why: a key stands in the text and in the raw line of a message, often in several messages, and it is one key to change
+pub(crate) fn secrets_masked_in(
+    events: &[EventRecord],
+    before: &HashSet<String>,
+) -> HashSet<String> {
+    let mut marks = HashSet::new();
+    if events.iter().any(|ev| ev.redaction_count > 0) {
+        for ev in events {
+            marks_in(&ev.text_body, &mut marks);
+            marks_in(&ev.raw_verbatim_json, &mut marks);
+        }
+    }
+    let new = marks.into_iter().filter(|mark| !before.contains(*mark));
+    new.map(str::to_string).collect()
+}
+
+// why: one masked value can match several rules but counts only once
+fn counts_by_rule(marks: &HashSet<String>) -> BTreeMap<String, u64> {
+    let mut by_tag: BTreeMap<&str, &str> = BTreeMap::new();
+    for (rule, tag) in marks.iter().filter_map(|mark| mark.rsplit_once(':')) {
+        by_tag
+            .entry(tag)
+            .and_modify(|old| *old = (*old).min(rule))
+            .or_insert(rule);
+    }
+    let mut counts = BTreeMap::new();
+    for rule in by_tag.values() {
+        *counts.entry((*rule).to_string()).or_default() += 1;
+    }
+    counts
+}
+
+pub(crate) fn is_password_or_key(mark: &str) -> bool {
+    let rule = mark.split(':').next().unwrap_or_default();
+    matches!(
+        rule,
+        "pem_private_key"
+            | "pgp_private_key"
+            | "anthropic_key"
+            | "openai_key"
+            | "aws_access_key"
+            | "github_token"
+            | "gitlab_token"
+            | "stripe_key"
+            | "slack_token"
+            | "hf_token"
+            | "tapekeep_token"
+            | "jwt"
+            | "copilot_token"
+            | "auth_header"
+            | "bearer_token"
+            | "api_key_header"
+            | "url_credentials"
+            | "vendor_token"
+            | "cursor_key"
+            | "tool_key"
+            | "cli_key"
+            | "shell_secret"
+            | "env_lookup"
+            | "cli_password"
+            | "env_secret"
+            | "env_token"
+            | "jwk_private"
+            | "jwk_private_d"
+            | "sign_in_token"
+    )
+}
+
 struct SourceAuditResult {
     harness: String,
     bytes: u64,
@@ -286,7 +474,7 @@ struct SourceAuditResult {
     events: usize,
     tool_errors: usize,
     file_had_secret: bool,
-    secrets_by_rule: BTreeMap<String, u64>,
+    secrets: HashSet<String>,
     usage_entries: Vec<UsageEntry>,
     failures: BTreeMap<(String, String, String), (usize, String)>,
 }
@@ -294,24 +482,17 @@ struct SourceAuditResult {
 fn scan_single_source(
     src: &DiscoveredSource,
     redactor: &Redactor,
-    now_epoch_secs: u64,
-    claude_cutoff_age_secs: u64,
+    expiry: &Expiry,
 ) -> Option<SourceAuditResult> {
     let adapter = adapter_for(src.harness)?;
     let harness = src.harness.as_str().to_string();
 
-    let is_claude_expiring = src.harness == HarnessKind::ClaudeCode
-        && std::fs::metadata(&src.path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .is_some_and(|m| now_epoch_secs.saturating_sub(m.as_secs()) >= claude_cutoff_age_secs);
+    let is_claude_expiring = expiry.is_near(src).unwrap_or(false);
 
     let mut sessions = HashSet::new();
     let mut events = 0usize;
     let mut tool_errors = 0usize;
-    let mut file_had_secret = false;
-    let mut secrets_by_rule: BTreeMap<String, u64> = BTreeMap::new();
+    let mut secrets = HashSet::new();
     let mut usage_entries = Vec::new();
     let mut failures: BTreeMap<(String, String, String), (usize, String)> = BTreeMap::new();
 
@@ -323,17 +504,14 @@ fn scan_single_source(
             Err(_) => return None,
         };
         sessions.extend(out.sessions.iter().map(|s| s.session_uid.clone()));
+        let marks = marks_before(&out.events);
         for ev in &mut out.events {
             events += 1;
             sessions.insert(ev.session_uid.clone());
 
-            if let Ok((counts, _)) = redactor.scrub_event(ev, false) {
-                for (rule, cnt) in counts {
-                    if cnt > 0 {
-                        file_had_secret = true;
-                        *secrets_by_rule.entry(rule).or_insert(0) += cnt;
-                    }
-                }
+            // why: a failed scrub must never put raw data in the report
+            if redactor.scrub_event(ev, false).is_err() {
+                return None;
             }
 
             if let Some(u) = &ev.usage {
@@ -360,6 +538,7 @@ fn scan_single_source(
                 f_entry.0 += 1;
             }
         }
+        secrets.extend(secrets_masked_in(&out.events, &marks));
         if !out.more {
             break;
         }
@@ -373,8 +552,8 @@ fn scan_single_source(
         sessions,
         events,
         tool_errors,
-        file_had_secret,
-        secrets_by_rule,
+        file_had_secret: !secrets.is_empty(),
+        secrets,
         usage_entries,
         failures,
     })
@@ -385,13 +564,18 @@ pub fn run_local_audit_at(
     redactor: &Redactor,
     global_ignore: &TraceIgnore,
     expiring_within_days: u64,
-    claude_retention_days: u64,
+    claude_retention_days: Option<u64>,
     now_epoch_secs: u64,
 ) -> AuditReport {
     let report = discover_all(dcfg);
-    let claude_cutoff_age_secs = claude_retention_days
-        .saturating_sub(expiring_within_days)
-        .saturating_mul(86_400);
+    let expiry = Expiry {
+        now_secs: now_epoch_secs,
+        within_days: expiring_within_days,
+        retention_days: claude_retention_days,
+    };
+    let claude_dir = dcfg.claude_config_dir.clone();
+    let claude_dir = claude_dir.unwrap_or_else(|| dcfg.home_dir.join(".claude"));
+    let retention_days = claude_retention_days.or_else(|| days_that_claude_keeps(&claude_dir));
 
     let mut unsupported_notes = Vec::new();
     let mut eligible: Vec<DiscoveredSource> = Vec::new();
@@ -421,13 +605,12 @@ pub fn run_local_audit_at(
     let next_idx = AtomicUsize::new(0);
     let done_count = AtomicUsize::new(0);
     let indexed_ref = &indexed;
+    let expiry_ref = &expiry;
     let mut per_source: Vec<(usize, SourceAuditResult)> = Vec::with_capacity(total_eligible);
 
     if worker_count <= 1 {
         for (orig_idx, src) in indexed_ref {
-            if let Some(res) =
-                scan_single_source(src, redactor, now_epoch_secs, claude_cutoff_age_secs)
-            {
+            if let Some(res) = scan_single_source(src, redactor, &expiry) {
                 per_source.push((*orig_idx, res));
             }
         }
@@ -445,12 +628,7 @@ pub fn run_local_audit_at(
                             break;
                         }
                         let (orig_idx, ref src) = indexed_ref[i];
-                        if let Some(res) = scan_single_source(
-                            src,
-                            redactor,
-                            now_epoch_secs,
-                            claude_cutoff_age_secs,
-                        ) {
+                        if let Some(res) = scan_single_source(src, redactor, expiry_ref) {
                             local.push((orig_idx, res));
                         }
                         let done = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
@@ -480,18 +658,17 @@ pub fn run_local_audit_at(
     let mut sources_scanned = 0usize;
     let mut total_bytes_on_disk = 0u64;
     let mut all_sessions: HashSet<String> = HashSet::new();
-    let mut requests: Vec<UsageEntry> = Vec::new();
-    let mut request_by_key: HashMap<String, usize> = HashMap::new();
+    let mut requests = Requests::default();
     let mut total_events = 0usize;
     let mut total_input = 0i64;
     let mut total_output = 0i64;
     let mut total_cache_read = 0i64;
     let mut total_cache_write = 0i64;
     let mut total_reasoning = 0i64;
-    let mut secrets_by_rule: BTreeMap<String, u64> = BTreeMap::new();
+    let mut secrets = HashSet::new();
     let mut secret_exposure_files = 0usize;
     let mut expiring = ExpiringAuditSummary {
-        retention_days: claude_retention_days,
+        retention_days: retention_days.unwrap_or(DAYS_THAT_CLAUDE_KEEPS),
         window_days: expiring_within_days,
         ..ExpiringAuditSummary::default()
     };
@@ -517,22 +694,12 @@ pub fn run_local_audit_at(
         if res.file_had_secret {
             secret_exposure_files += 1;
         }
-        for (rule, cnt) in res.secrets_by_rule {
-            *secrets_by_rule.entry(rule).or_insert(0) += cnt;
-        }
+        secrets.extend(res.secrets);
 
         let mut file_tokens = 0i64;
         for u in res.usage_entries {
-            // why: Claude Code logs one message several times while its counts grow
             let (model, tokens) = (u.model.clone(), u.tokens);
-            let mut seen = Tokens::default();
-            if let Some(&at) = request_by_key.get(&u.dedup_key) {
-                seen = requests[at].tokens;
-                requests[at].keep_highest(&u);
-            } else {
-                request_by_key.insert(u.dedup_key.clone(), requests.len());
-                requests.push(u);
-            }
+            let seen = requests.add(u);
             let [input, output, cache_read, cache_write, reasoning] =
                 std::array::from_fn(|i| (tokens[i] - seen[i]).max(0));
 
@@ -588,10 +755,7 @@ pub fn run_local_audit_at(
         .collect();
     by_harness.sort_by_key(|a| std::cmp::Reverse(a.events));
 
-    let mut bill = Bill::default();
-    for request in &requests {
-        request.price(&mut bill);
-    }
+    let bill = requests.bill();
     let total_est_api_usd = bill.by_model.values().map(|(usd, _)| usd).sum();
     let total_est_cache_savings_usd = bill.by_model.values().map(|(_, saved)| saved).sum();
     let mut by_model: Vec<ModelAuditSummary> = model_acc
@@ -633,6 +797,7 @@ pub fn run_local_audit_at(
     top_failures.sort_by_key(|a| std::cmp::Reverse(a.occurrences));
     top_failures.truncate(5);
 
+    let secrets_by_rule = counts_by_rule(&secrets);
     let secret_exposure_total = secrets_by_rule.values().copied().sum();
 
     AuditReport {
@@ -715,7 +880,7 @@ pub fn format_audit_report(r: &AuditReport) -> String {
         out.push_str(&format!("  Not counted     : {}\n", not_priced_line(n)));
     }
     out.push_str(&format!(
-        "Plaintext Secrets : {} credential span(s) across {} local file(s) (scrubbed on spool)\n",
+        "Redaction Matches : {} distinct match(es) across {} local file(s) (scrubbed on spool)\n",
         r.secret_exposure_total, r.secret_exposure_files
     ));
 
@@ -899,7 +1064,7 @@ pub fn format_audit_share_card(r: &AuditReport) -> String {
     }
     if r.secret_exposure_total > 0 {
         out.push_str(&row(&format!(
-            "Secrets    : ! {} plaintext span(s) on disk (not printed)",
+            "Matches    : ! {} distinct match(es) on disk (not printed)",
             r.secret_exposure_total
         )));
         let mut pairs: Vec<(&String, &u64)> = r.secrets_by_rule.iter().collect();
@@ -911,7 +1076,7 @@ pub fn format_audit_share_card(r: &AuditReport) -> String {
             .collect();
         out.push_str(&row(&format!("             {}", top_rules.join(", "))));
     } else {
-        out.push_str(&row("Secrets    : 0 plaintext credential spans detected"));
+        out.push_str(&row("Matches    : 0 redaction matches detected"));
     }
     out.push_str(&border);
     out.push_str(&row(&format!(
@@ -990,11 +1155,32 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::path::Path;
 
     use super::*;
     use tapekeep_redact::RedactionPolicy;
     use tempfile::tempdir;
+
+    #[test]
+    fn the_days_come_from_the_settings_and_unreadable_settings_say_nothing() {
+        let dir = tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let missing = dir.path().join("missing.json");
+        let own = file("own.json", r#"{"cleanupPeriodDays": 365}"#);
+        let silent = file("silent.json", r#"{"model": "x"}"#);
+        let company = file("company.json", r#"{"cleanupPeriodDays": 10}"#);
+        let broken = file("broken.json", "{ // a note");
+        assert_eq!(days_in_settings(&[&missing, &missing]), Some(30));
+        assert_eq!(days_in_settings(&[&missing, &own]), Some(365));
+        assert_eq!(days_in_settings(&[&silent, &own]), Some(365));
+        assert_eq!(days_in_settings(&[&company, &own]), Some(10));
+        assert_eq!(days_in_settings(&[&missing, &broken]), None);
+        let zero = file("zero.json", r#"{"cleanupPeriodDays": 0}"#);
+        assert_eq!(days_in_settings(&[&missing, &zero]), None);
+    }
 
     fn only_claude_in(dir: &Path) -> DiscoveryConfig {
         DiscoveryConfig {
@@ -1041,8 +1227,14 @@ mod tests {
             .unwrap()
             .as_secs();
         let simulated_now = file_mtime + 25 * 86_400;
-        let report =
-            run_local_audit_at(&cfg, &redactor, &TraceIgnore::empty(), 7, 30, simulated_now);
+        let report = run_local_audit_at(
+            &cfg,
+            &redactor,
+            &TraceIgnore::empty(),
+            7,
+            Some(30),
+            simulated_now,
+        );
 
         assert_eq!(report.total_sessions, 1);
         assert_eq!(report.total_events, 3);
@@ -1069,6 +1261,100 @@ mod tests {
         assert!(card.contains("claude-code"));
         assert!(card.contains("anthropic_key="));
         assert!(card.contains("* List prices of 2026-12-22, not a billed invoice."));
+    }
+
+    #[test]
+    fn the_same_value_under_two_rules_counts_once() {
+        let marks = [
+            "github_token:abcdef12",
+            "env_secret:abcdef12",
+            "jwt:00000001",
+        ]
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+        let counts = counts_by_rule(&marks);
+        assert_eq!(counts.values().sum::<u64>(), 2);
+        assert_eq!(counts.get("env_secret"), Some(&1));
+        assert!(!counts.contains_key("github_token"));
+    }
+
+    #[test]
+    fn generic_matches_are_labeled_as_matches() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("projects/-code-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        let line = serde_json::json!({"type": "user", "uuid": "pii-1", "timestamp": "2026-12-01T10:00:00Z",
+            "sessionId": "pii", "message": {"role": "user", "content": "4111 1111 1111 1111"}});
+        std::fs::write(proj.join("pii.jsonl"), format!("{line}\n")).unwrap();
+        let redactor = Redactor::compile(&RedactionPolicy::default(), [3u8; 32]).unwrap();
+        let report = run_local_audit_at(
+            &only_claude_in(dir.path()),
+            &redactor,
+            &TraceIgnore::empty(),
+            7,
+            None,
+            0,
+        );
+        assert_eq!(report.secret_exposure_total, 1);
+        assert_eq!(report.secret_exposure_files, 1);
+        assert_eq!(report.secrets_by_rule.get("credit_card"), Some(&1));
+        let shown = format_audit_report(&report);
+        assert!(shown.contains("Redaction Matches : 1 distinct match(es)"));
+        assert!(!shown.contains("Plaintext Secrets"));
+        assert!(!shown.contains("4111"));
+    }
+
+    #[test]
+    fn a_secret_counts_once_however_often_the_logs_hold_it() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("projects/-code-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        let [key, other] = ["x", "y"].map(|c| format!("sk-ant-api03-{}", c.repeat(26)));
+        let token = format!("ghp_{}", "z1".repeat(18));
+        let log = |name: &str, texts: &[String]| {
+            let lines = texts.iter().enumerate().map(|(n, text)| {
+                let line = serde_json::json!({"type": "user", "uuid": format!("{name}-{n}"), "timestamp": "2026-12-01T10:00:00Z",
+                    "sessionId": name, "message": {"role": "user", "content": text}});
+                format!("{line}\n")
+            });
+            std::fs::write(
+                proj.join(format!("{name}.jsonl")),
+                lines.collect::<String>(),
+            )
+            .unwrap();
+        };
+        log(
+            "a",
+            &[
+                format!("use {key}"),
+                format!("{key} and {key}"),
+                format!("now {other}"),
+            ],
+        );
+        log("b", &[format!("again {key} with {token}")]);
+        log(
+            "c",
+            &["an old mark [REDACTED:jwt:11111111] and nothing else".into()],
+        );
+
+        let redactor = Redactor::compile(&RedactionPolicy::default(), [3u8; 32]).unwrap();
+        let cfg = only_claude_in(dir.path());
+        let report = run_local_audit_at(&cfg, &redactor, &TraceIgnore::empty(), 7, Some(30), 0);
+        let by_rule: Vec<_> = report
+            .secrets_by_rule
+            .iter()
+            .map(|(rule, n)| (rule.as_str(), *n))
+            .collect();
+        assert_eq!(by_rule, [("anthropic_key", 2), ("github_token", 1)]);
+        assert_eq!(
+            (report.secret_exposure_total, report.secret_exposure_files),
+            (3, 2)
+        );
+        assert!(
+            format_audit_report(&report).contains("3 distinct match(es) across 2 local file(s)")
+        );
+        assert!(format_audit_share_card(&report).contains("! 3 distinct match(es) on disk"));
     }
 
     #[test]
@@ -1135,7 +1421,7 @@ mod tests {
 
         let redactor = Redactor::compile(&RedactionPolicy::default(), [3u8; 32]).unwrap();
         let cfg = only_claude_in(dir.path());
-        let report = run_local_audit_at(&cfg, &redactor, &TraceIgnore::empty(), 7, 30, 0);
+        let report = run_local_audit_at(&cfg, &redactor, &TraceIgnore::empty(), 7, Some(30), 0);
 
         let usd = |model: &str| {
             let found = report.by_model.iter().find(|m| m.model == model);

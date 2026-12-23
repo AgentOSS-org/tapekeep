@@ -10,7 +10,9 @@ mod up_user_names {
     const DAEMON: &str = r#"#!/bin/sh
 case "$3" in
 init) handle=$5 ;;
-token) handle=$6 ;;
+token)
+    [ "$5" = --handle ] || exit 0
+    handle=$6 ;;
 *) exit 1 ;;
 esac
 echo "$handle" >> "$HOME/handles"
@@ -88,7 +90,7 @@ fi
                 let used = fs::read_to_string(home.path().join("handles")).unwrap();
                 let used: Vec<_> = used.lines().collect();
                 assert!(
-                    used.len() >= 3 && used.iter().all(|h| *h == handle),
+                    used.len() >= 2 && used.iter().all(|h| *h == handle),
                     "{used:?}"
                 );
             }

@@ -19,6 +19,9 @@ pub struct ParsedBatchFragment {
     pub sessions: BTreeMap<String, SessionUpsert>,
     pub events: Vec<EventRecord>,
     pub command_folder: Option<String>,
+    pub is_undated: bool,
+    // why: a line copied from an older chat can carry the time of the copy
+    pub is_copy: bool,
 }
 
 // why: Claude Code also writes notices, summaries and command output as lines of type `user`
@@ -61,7 +64,8 @@ pub fn parse_claude_code_line(
     let parent_session_uid =
         parent_session_id.map(|p| derive_session_uid(namespace, HarnessKind::ClaudeCode, p));
 
-    let occurred_at = parse_timestamp(val.get("timestamp")).unwrap_or(fallback_time);
+    let own_time = parse_timestamp(val.get("timestamp"));
+    let occurred_at = own_time.unwrap_or(fallback_time);
     let cwd = val.get("cwd").and_then(Value::as_str);
     let git_branch = val
         .get("gitBranch")
@@ -210,7 +214,15 @@ pub fn parse_claude_code_line(
         }
     });
 
-    let mut frag = ParsedBatchFragment::default();
+    let result = &val["toolUseResult"];
+    let mut frag = ParsedBatchFragment {
+        // why: the result of a helper repeats its task, and lists of tasks name the finished ones
+        is_undated: own_time.is_none()
+            || ["prompt", "tasks", "task", "plan"]
+                .iter()
+                .any(|key| result.get(key).is_some_and(|v| !v.is_null())),
+        ..ParsedBatchFragment::default()
+    };
     frag.sessions.insert(
         session_uid.clone(),
         SessionUpsert {
@@ -272,6 +284,8 @@ impl CodexTokenTotals {
     }
 }
 
+const COPY_PAUSES_MS: i64 = 250;
+
 // why: only a rollout's first line names its thread, and its token counts are running totals
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct CodexRolloutState {
@@ -289,6 +303,8 @@ pub struct CodexRolloutState {
     has_copied_turns: bool,
     #[serde(default)]
     continues_older_totals: bool,
+    #[serde(default)]
+    copied_at: Option<DateTime<Utc>>,
 }
 
 impl CodexRolloutState {
@@ -330,6 +346,27 @@ impl CodexRolloutState {
             }
             _ => {}
         }
+    }
+
+    // why: Codex 0.90 names no old times at all, but it writes the whole copy in one go
+    fn is_written_with_the_copy(
+        &mut self,
+        opens_file: bool,
+        kind: (&str, &str),
+        at: Option<DateTime<Utc>>,
+    ) -> bool {
+        let is_second_header = !opens_file && kind.0 == "session_meta";
+        let is_own_turn = kind == ("event_msg", "task_started") && !self.is_in_copied_history;
+        if is_second_header && self.first_own_line.is_none() {
+            self.copied_at = at;
+        } else if is_own_turn {
+            self.copied_at = None;
+        }
+        let follows = |(copied, at): (DateTime<Utc>, DateTime<Utc>)| {
+            (0..COPY_PAUSES_MS).contains(&(at - copied).num_milliseconds())
+        };
+        self.copied_at = self.copied_at.zip(at).filter(|t| follows(*t)).map(|t| t.1);
+        self.copied_at.is_some()
     }
 
     fn take_token_delta(
@@ -480,7 +517,8 @@ pub fn parse_codex_line(
     repo_of: impl FnOnce(&str) -> Option<String>,
 ) -> Option<ParsedBatchFragment> {
     let val: Value = serde_json::from_str(raw_line).ok()?;
-    let occurred_at = parse_timestamp(val.get("timestamp")).unwrap_or(fallback_time);
+    let own_time = parse_timestamp(val.get("timestamp"));
+    let occurred_at = own_time.unwrap_or(fallback_time);
     let top_type = val.get("type").and_then(Value::as_str).unwrap_or("meta");
     let payload = val.get("payload");
     let subtype = payload
@@ -524,6 +562,9 @@ pub fn parse_codex_line(
         state.follow_copied_history(opens_file, ordinal, (top_type, subtype), payload);
     }
 
+    let is_copy = state.is_written_with_the_copy(opens_file, (top_type, subtype), own_time)
+        || state.is_in_copied_history;
+
     // why: other lines carry the folder a single command ran in, which may be another repo
     let cwd = field("cwd").filter(|_| opens_file || top_type == "turn_context");
     let mut model = field("model").map(str::to_string);
@@ -537,7 +578,7 @@ pub fn parse_codex_line(
     let mut tool_call = None;
     let mut usage = None;
     let mut files_touched = Vec::new();
-    let mut is_copy = false;
+    let mut is_repeated = false;
 
     let previous = state.last_message.take();
     let said = |role: &str, text: &str, state: &mut CodexRolloutState| {
@@ -563,7 +604,7 @@ pub fn parse_codex_line(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            is_copy = said("user", &text_body, state);
+            is_repeated = said("user", &text_body, state);
         }
         ("event_msg", "agent_message") => {
             event_kind = EventKind::AssistantMsg;
@@ -573,7 +614,7 @@ pub fn parse_codex_line(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            is_copy = said("assistant", &text_body, state);
+            is_repeated = said("assistant", &text_body, state);
         }
         ("event_msg", "token_count") => {
             event_kind = EventKind::Usage;
@@ -698,7 +739,7 @@ pub fn parse_codex_line(
                 _ => (EventKind::Meta, joined(&texts)),
             };
             if event_kind != EventKind::Meta {
-                is_copy = said(r, &text_body, state);
+                is_repeated = said(r, &text_body, state);
             }
         }
         ("event_msg", "item_completed") => {
@@ -719,7 +760,7 @@ pub fn parse_codex_line(
     }
 
     // why: some versions log a message twice in a row, as an event and as an item
-    if is_copy || state.is_in_copied_history {
+    if is_repeated || state.is_in_copied_history {
         event_kind = EventKind::Meta;
         text_body = format!("{top_type}:{subtype}");
         tool_call = None;
@@ -741,6 +782,8 @@ pub fn parse_codex_line(
             "exec_command_begin" | "exec_command_end" => payload.and_then(folder_of),
             _ => None,
         },
+        is_undated: own_time.is_none(),
+        is_copy,
         ..ParsedBatchFragment::default()
     };
     frag.sessions.insert(
@@ -907,9 +950,13 @@ pub fn parse_pi_line(
         .filter(|s| !s.is_empty())
         .unwrap_or(session_id);
     let session_uid = derive_session_uid(namespace, HarnessKind::Pi, ext_session);
-    let ts = parse_timestamp(val.get("timestamp")).unwrap_or(fallback_time);
+    let own_time = parse_timestamp(val.get("timestamp"));
+    let ts = own_time.unwrap_or(fallback_time);
 
-    let mut frag = ParsedBatchFragment::default();
+    let mut frag = ParsedBatchFragment {
+        is_undated: own_time.is_none(),
+        ..ParsedBatchFragment::default()
+    };
     let msg = val.get("message");
     let model = msg
         .and_then(|m| m.get("model"))

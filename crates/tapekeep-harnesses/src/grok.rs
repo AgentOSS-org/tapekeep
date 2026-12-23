@@ -154,6 +154,7 @@ pub(crate) struct Chat {
     pub(crate) title: Option<String>,
     pub(crate) folder: Option<String>,
     pub(crate) created_at: Option<DateTime<Utc>>,
+    pub(crate) is_start_told: bool,
     pub(crate) origin: Origin,
     pub(crate) is_listed: bool,
 }
@@ -175,14 +176,15 @@ impl Chat {
             Some(Origin::Own) => Some(before.as_ref().map_or(Origin::Own, |b| b.origin.clone())),
             origin => origin,
         };
+        let first_start = before.and_then(|b| b.created_at);
+        let own_start = parse_timestamp(meta.get("createdAtMs"));
         Ok(Some(Self {
             is_listed: origin.is_some(),
             origin: origin.unwrap_or(Origin::Own),
             title: title.map(str::to_string),
             folder: meta["workspacePaths"][0].as_str().map(str::to_string),
-            created_at: before
-                .and_then(|b| b.created_at)
-                .or_else(|| parse_timestamp(meta.get("createdAtMs"))),
+            created_at: first_start.or(own_start),
+            is_start_told: first_start.or(own_start.filter(|_| !is_copy)).is_some(),
             id: id.to_string(),
         }))
     }
@@ -257,6 +259,7 @@ impl Family {
                 id: older,
                 title: None,
                 created_at: None,
+                is_start_told: false,
                 origin: Origin::Own,
                 is_listed: true,
                 folder: chat.folder,
@@ -311,6 +314,7 @@ pub(crate) fn poll_grok_chat(
     Ok(PollOutput {
         sessions: reader.out.sessions.into_values().collect(),
         events: reader.out.events,
+        undated: reader.out.undated,
         next_checkpoint: Some(SourceCheckpoint {
             source_id: source.source_id.clone(),
             harness: HARNESS.as_str().into(),
@@ -333,7 +337,8 @@ pub(crate) fn poll_grok_chat(
         }),
         more: progress == Progress::Full,
         ..PollOutput::default()
-    })
+    }
+    .mark_retelling())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -485,6 +490,8 @@ pub(crate) struct Writer<'a> {
     pub(crate) sessions: BTreeMap<String, SessionUpsert>,
     pub(crate) events: Vec<EventRecord>,
     pub(crate) folders: BTreeMap<String, String>,
+    pub(crate) undated: HashSet<String>,
+    is_time_told: bool,
     bytes: usize,
 }
 
@@ -495,6 +502,8 @@ impl<'a> Writer<'a> {
             sessions: BTreeMap::new(),
             events: Vec::new(),
             folders: BTreeMap::new(),
+            undated: HashSet::new(),
+            is_time_told: true,
             bytes: 0,
         }
     }
@@ -593,8 +602,12 @@ impl<'a> Writer<'a> {
         self.bytes += raw.len() + text.len();
         let position = self.events.len();
         let is_prompt = kind == EventKind::UserMsg;
+        let event_uid = derive_event_uid(&session_uid, &format!("grok:{}:{key}", turn.id));
+        if !self.is_time_told {
+            self.undated.insert(event_uid.clone());
+        }
         self.events.push(EventRecord {
-            event_uid: derive_event_uid(&session_uid, &format!("grok:{}:{key}", turn.id)),
+            event_uid,
             session_uid,
             seq_num: turn.seq(place),
             parent_event_uid: None,
@@ -627,6 +640,9 @@ impl<'a> Writer<'a> {
             Origin::ForkOf(chat) => (Some(chat), Some(SessionLink::Fork), None),
         };
         let parent = parent.map(|id| self.uid_of(id));
+        if !chat.is_start_told {
+            self.undated.insert(uid.clone());
+        }
         let session = self.sessions.entry(uid.clone()).or_insert_with(|| {
             let folder = chat.folder.as_deref();
             SessionUpsert {
@@ -792,6 +808,8 @@ impl<'a> Reader<'a> {
             return Ok(Progress::Whole);
         }
         let asked_at = prompt.time(26).or_else(|| prompt.time(25));
+        let told = asked_at.or_else(began_at).filter(|_| first_chat.is_none());
+        self.out.is_time_told = told.is_some();
         let asked_at = asked_at.or_else(began_at).unwrap_or(*last_end);
         *last_end = ended_at.or_else(began_at).unwrap_or(asked_at);
         let model = ending.as_ref().map(|e| e.text(2));
@@ -831,7 +849,8 @@ impl<'a> Reader<'a> {
         }
         let is_whole = progress == Progress::Whole;
         if is_whole && is_done {
-            self.read_ending(&turn, &steps, ending.as_ref(), *last_end)?;
+            let is_end_told = ended_at.or(told).is_some();
+            self.read_ending(&turn, &steps, ending.as_ref(), (*last_end, is_end_told))?;
         }
         let version = if is_whole { version } else { String::new() };
         let sent = SentTurn {
@@ -872,7 +891,9 @@ impl<'a> Reader<'a> {
                     "turn": turn.id, "text": text,
                     "started_ms": said.number(starts), "ended_ms": said.number(ends),
                 });
-                let when = said.time(starts).unwrap_or(asked_at);
+                let when = said.time(starts);
+                self.out.is_time_told = when.is_some();
+                let when = when.unwrap_or(asked_at);
                 self.out.push(turn, (key, place), kind, when, text, raw);
             }
         }
@@ -887,8 +908,10 @@ impl<'a> Reader<'a> {
         let asked = self.messages.asked.remove(&id);
         let answer = self.messages.answered.remove(&id);
         self.read_unlisted_calls(turn, steps, at, asked.as_ref().map(|a| a.spoken))?;
-        let started = call.time(59).unwrap_or(asked_at);
+        let started = call.time(59);
         let ended = call.time(60);
+        self.out.is_time_told = started.is_some();
+        let started = started.unwrap_or(asked_at);
         let call = Call {
             id,
             asked,
@@ -938,6 +961,7 @@ impl<'a> Reader<'a> {
                 ended: None,
             };
             let place = at * PLACES_PER_STEP + 4 + 2 * nth.min(5);
+            self.out.is_time_told = false;
             self.push_call(turn, (&format!("call:{id}"), place), call);
         }
         Ok(())
@@ -948,7 +972,7 @@ impl<'a> Reader<'a> {
         turn: &Turn,
         steps: &[String],
         ending: Option<&Node<'_>>,
-        ended_at: DateTime<Utc>,
+        (ended_at, is_end_told): (DateTime<Utc>, bool),
     ) -> Result<(), HarnessError> {
         self.messages.read_until(self.store, &turn.id, None)?;
         self.read_unlisted_calls(turn, steps, steps.len(), None)?;
@@ -960,6 +984,7 @@ impl<'a> Reader<'a> {
         let shown = outcome.as_ref().map(|o| o.text(3)).unwrap_or_default();
         if !shown.trim().is_empty() {
             let at = outcome.as_ref().and_then(|o| o.time(9));
+            self.out.is_time_told = at.is_some() || is_end_told;
             let at = at.unwrap_or(ended_at);
             let raw = json!({"turn": turn.id, "ended_with": shown});
             let is_failure = outcome.is_some_and(|o| o.number(2) != STOPPED_BY_USER);
@@ -981,7 +1006,9 @@ impl<'a> Reader<'a> {
                 cache_write,
                 reasoning,
             };
-            let at = count.time(6).unwrap_or(ended_at);
+            let at = count.time(6);
+            self.out.is_time_told = at.is_some() || is_end_told;
+            let at = at.unwrap_or(ended_at);
             self.out.push_usage(turn, ("usage", last), at, &tokens);
         }
         Ok(())
@@ -1006,6 +1033,7 @@ impl<'a> Reader<'a> {
         let ended = call.ended.unwrap_or(call.started);
         (record.status, record.exit_code) = outcome_of(&answer["details"]);
         record.duration_ms = call.ended.map(|t| (t - call.started).num_milliseconds());
+        self.out.is_time_told &= call.ended.is_some();
         let raw = json!({"turn": turn.id, "call": record.call_id, "answer": answer});
         self.out
             .push_result(turn, place, ended, output, record, raw);
@@ -1037,6 +1065,7 @@ impl<'a> Reader<'a> {
             model: None,
         };
         let code = i32::try_from(answer.number(3)).unwrap_or(-1);
+        self.out.is_time_told = false;
         let mut record = called(&id, "Shell");
         let args = json!({"command": command});
         let event = self
@@ -1071,7 +1100,9 @@ impl<'a> Reader<'a> {
             if self.state.helper_usage.contains(&key) {
                 continue;
             }
-            let at = parse_timestamp(entry.get("endedAt")).unwrap_or_else(Utc::now);
+            let at = parse_timestamp(entry.get("endedAt"));
+            self.out.is_time_told = at.is_some();
+            let at = at.unwrap_or_else(Utc::now);
             let own = &self.family.own;
             let (parent, folder) = (own.id.clone(), own.folder.clone());
             let owner = self.family.other(helper)?.unwrap_or(Chat {
@@ -1079,6 +1110,7 @@ impl<'a> Reader<'a> {
                 title: None,
                 folder,
                 created_at: None,
+                is_start_told: false,
                 origin: Origin::HelperOf {
                     chat: parent,
                     call: None,
@@ -1845,5 +1877,41 @@ mod tests {
         db.execute("DELETE FROM cursorDiskKV", []).unwrap();
         home.checkpoints.clear();
         assert!(home.read().is_empty());
+    }
+
+    #[test]
+    fn what_has_no_time_or_a_plan_is_named() {
+        let home = Home::new();
+        let plan = json!({"todos": [{"content": "old"}]});
+        let turns = [
+            Turn::new("a", 0).says("old").ends([1, 1, 0, 0, 0]),
+            Turn::new("b", 7_200_000)
+                .says("new")
+                .calls(
+                    "t",
+                    "TodoWrite",
+                    &plan,
+                    "done",
+                    &json!({"output": {"success": {}}}),
+                )
+                .ends([1, 1, 0, 0, 0]),
+            Turn::by_hand("make", "out", 0),
+        ];
+        home.write("c1", 0, &turns, 0);
+        let mut cfg = DiscoveryConfig::from_env();
+        cfg.home_dir = home.dir.path().into();
+        cfg.extra_harness_dirs.clear();
+        let source = GrokAdapter.discover(&cfg).remove(0);
+        let out = GrokAdapter.poll_incremental("t", &source, None).unwrap();
+        let events = out.events.iter();
+        let named = events.filter(|e| out.undated.contains(&e.event_uid));
+        let mut named: Vec<&str> = named.map(|e| e.text_body.as_str()).collect();
+        named.sort_unstable();
+        let shown = r#"TodoWrite({"todos":[{"content":"old"}]})"#;
+        assert_eq!(
+            named,
+            [r#"Shell({"command":"make"})"#, shown, "done", "out"]
+        );
+        assert!(!out.undated.contains(&out.sessions[0].session_uid));
     }
 }

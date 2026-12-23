@@ -37,6 +37,8 @@ pub struct ImportReport {
     pub untimed: usize,
     pub in_logs: usize,
     pub not_messages: usize,
+    pub older: usize,
+    pub older_chats: HashSet<String>,
 }
 
 pub fn import_lines(
@@ -83,6 +85,8 @@ pub fn import_lines(
     report.in_logs = lines.in_logs;
     report.repeated = lines.repeated;
     report.not_messages = lines.not_messages;
+    report.older = lines.older;
+    report.older_chats = lines.older_chats;
     report.skipped = lines.skipped;
     Ok(report)
 }

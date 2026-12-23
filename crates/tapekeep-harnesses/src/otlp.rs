@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tapekeep_schema::{HarnessKind, blake3_hex};
 
+use crate::otlp_border::{Border, History, Told, as_history, bursts_without_span};
 use crate::otlp_bursts::{Call, Waiting};
 use crate::otlp_places::{Answer, Kind, Places, Said, Teller};
 pub use crate::otlp_places::{Recall, Remembered, Unreadable};
@@ -14,7 +15,7 @@ type Fields = Map<String, Value>;
 pub(crate) const MAX_REMEMBERED: usize = 100_000;
 // why: a whole history is written at one moment, while a real reply takes longer than this
 const ONE_MOMENT_NANOS: u64 = 100_000_000;
-const LONGEST_PAUSE_NANOS: u64 = 2_000_000_000;
+pub(crate) const LONGEST_PAUSE_NANOS: u64 = 2_000_000_000;
 // why: the usual senders put at most this many records into one request
 const FULL_REQUEST: usize = 512;
 const REPO: &str = "vcs.repository.url.full";
@@ -46,6 +47,9 @@ pub struct OtlpMemory {
     // why: a slow reply and a cut history go on in a later request
     calls: Calls,
     before: HashMap<Call, Option<String>>,
+    // why: what was written before somebody joined a team never goes there
+    pub border: Option<u64>,
+    older_calls: HashSet<Call>,
 }
 
 #[derive(Default)]
@@ -56,9 +60,10 @@ pub(crate) struct Telemetry {
     pub notes: BTreeSet<&'static str>,
     event_counts: Counts,
     lined_up: LinedUp,
-    histories: HashMap<Call, Vec<(Value, bool)>>,
+    histories: HashMap<usize, History>,
     before: HashMap<Call, Option<String>>,
     history: HashSet<usize>,
+    told: HashMap<usize, Vec<Told>>,
     going_on: HashSet<Call>,
     asked_at: HashMap<String, u64>,
 }
@@ -67,6 +72,7 @@ pub(crate) struct Message {
     pub harness: HarnessKind,
     pub session_id: String,
     pub order: u64,
+    pub told: Told,
     pub fields: Value,
 }
 
@@ -74,28 +80,28 @@ type Counts = HashMap<(String, bool), usize>;
 type Calls = HashMap<String, usize>;
 type LinedUp = HashMap<String, Vec<usize>>;
 
-struct Record<'a> {
-    nth: usize,
+pub(crate) struct Record<'a> {
+    pub nth: usize,
     attrs: Fields,
     resource: &'a Fields,
     sender: HarnessKind,
-    trace: String,
+    pub trace: String,
     span: String,
     parent: String,
-    start: u64,
+    pub start: u64,
     end: u64,
-    name: String,
+    pub name: String,
     body: Value,
     calls_out: bool,
     is_event: bool,
     failure: Option<String>,
 }
 
-struct Part {
-    key: String,
-    content: Option<String>,
-    answers: Option<String>,
-    fields: Value,
+pub(crate) struct Part {
+    pub key: String,
+    pub content: Option<String>,
+    pub answers: Option<String>,
+    pub fields: Value,
 }
 
 pub(crate) fn read(doc: &Value, memory: &mut OtlpMemory) -> Option<Telemetry> {
@@ -225,9 +231,16 @@ impl OtlpMemory {
         if self.conversations.len() > MAX_REMEMBERED {
             self.conversations.clear();
         }
-        if self.calls.len().max(self.before.len()) > MAX_REMEMBERED {
+        if self
+            .calls
+            .len()
+            .max(self.before.len())
+            .max(self.older_calls.len())
+            > MAX_REMEMBERED
+        {
             self.calls.clear();
             self.before.clear();
+            self.older_calls.clear();
         }
         for record in records.iter().filter(|r| !r.trace.is_empty()) {
             if let Some(id) = record.conversation() {
@@ -347,7 +360,7 @@ impl<'a> Record<'a> {
         Some(parsed.unwrap_or_else(|| value.clone()))
     }
 
-    fn conversation(&self) -> Option<String> {
+    pub fn conversation(&self) -> Option<String> {
         self.text("gen_ai.conversation.id")
             .or_else(|| self.text("session.id"))
     }
@@ -396,6 +409,7 @@ impl<'a> Record<'a> {
             harness: self.sender,
             session_id: session_id.to_string(),
             order: nanos,
+            told: Told::New,
             fields,
         }
     }
@@ -407,7 +421,7 @@ impl<'a> Record<'a> {
         self.get("event.timestamp").cloned().unwrap_or(Value::Null)
     }
 
-    fn parts(&self, message: &Value) -> Vec<Part> {
+    pub fn parts(&self, message: &Value) -> Vec<Part> {
         let role = message["role"].as_str().unwrap_or("user").to_string();
         let blocks = match message.get("parts").or_else(|| message.get("content")) {
             Some(Value::Array(parts)) => parts.clone(),
@@ -559,7 +573,8 @@ impl Telemetry {
             let session = records.get(nths[0]).and_then(|r| memory.session_of(r));
             let session = session.unwrap_or_default();
             let end = nths.iter().filter_map(|nth| records.get(*nth));
-            if end.clone().all(|r| memory.knows(&session, r)) {
+            // why: with a border, the end of a cut history must not go out before it is known to be new
+            if memory.border.is_some() || end.clone().all(|r| memory.knows(&session, r)) {
                 memory.waiting.hold(call, group, &nths);
             } else {
                 end.for_each(|r| self.log(r, memory));
@@ -583,6 +598,18 @@ impl Telemetry {
         may_wait: bool,
     ) -> Vec<(Call, Vec<usize>)> {
         self.history.clear();
+        self.told.clear();
+        self.histories.clear();
+        if memory.border.is_some() {
+            let alone = records.iter();
+            let alone = alone.filter(|r| r.is_message_event() && r.span.is_empty());
+            for burst in bursts_without_span(alone) {
+                let before_last = &burst[..burst.len() - 1];
+                let is_reply = |r: &&Record<'_>| r.name == "gen_ai.assistant.message";
+                let old = before_last.iter().rposition(is_reply).map_or(0, |n| n + 1);
+                self.histories.insert(burst[0].nth, as_history(&burst, old));
+            }
+        }
         let mut ends = Vec::new();
         let mut calls: HashMap<_, Vec<_>> = HashMap::new();
         for r in records.iter().filter(|r| r.is_message_event()) {
@@ -614,15 +641,15 @@ impl Telemetry {
                     .set_end_of_history(&session, &call, (end.0, &end.1));
             }
             let fills_request = records.len() >= FULL_REQUEST && end.nth + 1 == records.len();
-            let can_be_cut = goes_on || !history.is_empty() || fills_request;
+            let can_be_cut =
+                goes_on || !history.is_empty() || fills_request || memory.border.is_some();
             if may_wait && can_be_cut && events.len() == all.len() && !new.is_empty() {
                 ends.push((call, new.iter().map(|r| r.nth).collect()));
             }
             self.history.extend(history.iter().map(|r| r.nth));
-            if !history.is_empty() {
-                let said = events.iter().map(|r| event_message(r));
-                let said = said.enumerate().map(|(n, m)| (m, n >= old));
-                self.histories.insert(call_of(end), said.collect());
+            if !history.is_empty() || memory.border.is_some() {
+                self.histories
+                    .insert(events[0].nth, as_history(events, old));
             }
         }
         ends
@@ -860,9 +887,9 @@ impl Telemetry {
             return;
         };
         let before = self.messages.len();
-        let mut add = |nanos: u64, id: &str, fields: Value| {
+        let mut add_said = |nanos: u64, id: &str, fields: Value, told: Told| {
             let message = record.message(&session, nanos, id, fields);
-            self.messages.push(message);
+            self.messages.push(Message { told, ..message });
         };
         if operation == "execute_tool" {
             let by = record.teller(Kind::Tool);
@@ -876,7 +903,7 @@ impl Telemetry {
                     &mut memory.places,
                     &mut calls,
                 );
-                add(nanos, &id, part.fields);
+                add_said(nanos, &id, part.fields, Told::New);
             }
         } else if is_genai {
             let (mut counts, mut calls) = (Counts::new(), Calls::new());
@@ -890,11 +917,42 @@ impl Telemetry {
                 _ => Kind::Model,
             });
             let mut lined_up = LinedUp::new();
-            if !is_event {
-                let told = messages.iter().map(|(_, m, is_new)| (m, *is_new));
-                record.line_up_calls(told, &session, &by, &mut memory.places, &mut lined_up);
-            }
             let call = call_of(record);
+            let mut border = memory.border.map(|since| Border {
+                since,
+                session: &session,
+                places: &mut memory.places,
+                has_older: is_event && !call.1.is_empty() && memory.older_calls.contains(&call),
+            });
+            let mut told = Vec::new();
+            if let (false, Some(border)) = (is_event, &mut border) {
+                let said = messages.iter().map(|(_, m, is_new)| (m.clone(), *is_new));
+                let said: Vec<_> = said.collect();
+                let outputs = record.structured("gen_ai.output.messages");
+                let outputs = outputs
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                // why: the span of an agent can hold all replies of a run that began before
+                let is_older_run = by.kind == Kind::Agent && record.start < border.since;
+                told = border.tell_apart(record, &said, outputs, is_older_run);
+            }
+            // why: calls that come earlier in the same request must be known by now
+            let history = self.histories.remove(&record.nth).filter(|_| is_event);
+            if let (Some(history), Some(border)) = (&history, &mut border) {
+                let found = border.tell_apart(record, &history.said, 0, false);
+                self.told.extend(history.nths.iter().copied().zip(found));
+                if border.has_older {
+                    memory.older_calls.insert(call.clone());
+                }
+            }
+            if is_event {
+                told.extend(self.told.remove(&record.nth));
+            }
+            if !is_event {
+                let said = messages.iter().map(|(_, m, is_new)| (m, *is_new));
+                record.line_up_calls(said, &session, &by, &mut memory.places, &mut lined_up);
+            }
             let is_later = record.name == "gen_ai.choice" || self.going_on.contains(&call);
             if is_event && is_later && !self.before.contains_key(&call) {
                 let before = memory.before.get(&call).cloned().flatten();
@@ -902,9 +960,8 @@ impl Telemetry {
             } else if !is_event {
                 self.before.clear();
             }
-            // why: calls that come earlier in the same request must be known by now
-            if let Some(said) = self.histories.remove(&call_of(record)).filter(|_| is_event) {
-                let said = said.iter().map(|(m, is_new)| (m, *is_new));
+            if let Some(history) = history.filter(|_| !record.span.is_empty()) {
+                let said = history.said.iter().map(|(m, is_new)| (m, *is_new));
                 let places = &mut memory.places;
                 record.line_up_calls(said, &session, &by, places, &mut self.lined_up);
             }
@@ -922,14 +979,17 @@ impl Telemetry {
                     false => &mut calls,
                 },
                 before: self.before.entry(call.clone()).or_default(),
+                has_border: memory.border.is_some(),
                 lined_up: match is_event {
                     true => &self.lined_up,
                     false => &lined_up,
                 },
             };
+            let mut told = told.into_iter();
             for (nanos, message, is_new) in messages {
-                for (id, fields) in window.parts(&message, is_new) {
-                    add(nanos, &id, fields);
+                let told = told.next().unwrap_or_default();
+                for (id, fields, told) in window.parts(&message, is_new, &told) {
+                    add_said(nanos, &id, fields, told);
                 }
             }
             if is_event {
@@ -945,18 +1005,19 @@ impl Telemetry {
                 || (operation == "invoke_agent" && record.calls_out);
             let used = genai_usage(record);
             if counts && used != usage(0, 0, 0, 0, 0) {
-                add(record.end, &format!("usage:{id}"), json!({ "usage": used }));
+                let used = json!({ "usage": used });
+                add_said(record.end, &format!("usage:{id}"), used, Told::New);
             }
             if let Some(error) = &record.failure {
                 let text = format!("{operation} failed: {error}");
                 let failed = json!({ "role": "system", "content": text });
-                add(record.end, &format!("failed:{id}"), failed);
+                add_said(record.end, &format!("failed:{id}"), failed, Told::New);
             }
         } else if let (Some(text), true) = (record.body.as_str(), record.conversation().is_some())
             && !text.trim().is_empty()
         {
             let note = json!({ "role": "system", "content": text });
-            add(record.start, &record.key(), note);
+            add_said(record.start, &record.key(), note, Told::New);
         }
         if self.messages.len() == before {
             self.other += 1;
@@ -990,6 +1051,7 @@ struct Window<'a> {
     calls: &'a mut Calls,
     lined_up: &'a LinedUp,
     before: &'a mut Option<String>,
+    has_border: bool,
 }
 
 struct Spot<'a> {
@@ -1078,7 +1140,12 @@ impl Part {
 }
 
 impl Window<'_> {
-    fn parts(&mut self, message: &Value, is_new: bool) -> Vec<(String, Value)> {
+    fn parts(
+        &mut self,
+        message: &Value,
+        is_new: bool,
+        told: &[Told],
+    ) -> Vec<(String, Value, Told)> {
         let role = message["role"].as_str().unwrap_or("user");
         let parts = self.record.parts(message);
         let after = self.before.replace(fingerprint(&parts));
@@ -1087,8 +1154,12 @@ impl Window<'_> {
         let is_alone = self.record.is_message_event() && self.record.span.is_empty();
         let mut out = Vec::new();
         for (n, part) in parts.into_iter().enumerate() {
-            let id = if is_alone && part.content.is_none() {
-                format!("event:{}:{n}", self.record.key())
+            let told = told.get(n).copied().unwrap_or(Told::New);
+            let is_new = is_new && told == Told::New;
+            let own_id = format!("event:{}:{n}", self.record.key());
+            let has_own_id = is_alone && part.content.is_none();
+            let id = if has_own_id && !self.has_border {
+                own_id
             } else {
                 let said = self.record.said_in(&part);
                 let lined_up = self.lined_up.get(&said).filter(|_| !is_new);
@@ -1104,16 +1175,17 @@ impl Window<'_> {
                     lined_up,
                     after: after.as_deref(),
                 };
-                part.id(
+                let id = part.id(
                     self.session,
                     &spot,
                     is_new,
                     &self.by,
                     self.places,
                     self.calls,
-                )
+                );
+                if has_own_id { own_id } else { id }
             };
-            out.push((id, part.fields));
+            out.push((id, part.fields, told));
         }
         out
     }
@@ -1160,7 +1232,7 @@ fn conversation(record: &Record<'_>, is_history: bool) -> Vec<(u64, Value, bool)
     rules.into_iter().chain(input).chain(output).collect()
 }
 
-fn event_message(record: &Record<'_>) -> Value {
+pub(crate) fn event_message(record: &Record<'_>) -> Value {
     let role = match record.name.as_str() {
         "gen_ai.choice" => "assistant",
         name => name.split('.').nth(1).unwrap_or("user"),

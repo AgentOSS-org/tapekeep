@@ -192,6 +192,10 @@ fn poll_chat(
 
     let mut events = Vec::new();
     let mut sessions = vec![session.clone()];
+    let mut undated = HashSet::new();
+    if session.parent_link == Some(SessionLink::Fork) || !tells_start(&chat) {
+        undated.insert(session.session_uid.clone());
+    }
     let mut size = 0;
     let mut transcript = None;
     state.next = Next::WhenChanged;
@@ -205,6 +209,7 @@ fn poll_chat(
         let is_over = index + 1 < requests.len() || is_finished(request, is_log);
         let is_readable = is_over || is_abandoned;
         let mut found = RequestEvents::new(&session, index, &id, request);
+        let is_from_older_chat = is_from_another_chat(request, &session.external_session_id);
         found.add_prompt();
         let mut found_events = Vec::new();
         if is_readable {
@@ -212,12 +217,21 @@ fn poll_chat(
             for helper in helper_sessions(namespace, &session, request) {
                 let said = transcript.get_or_insert_with(|| Transcript::beside(&source.path));
                 let mut inside = RequestEvents::new(&helper.session, 0, &id, request);
+                inside.is_dated = helper.call["startedAt"].is_number();
+                if !inside.is_dated || is_from_older_chat {
+                    undated.insert(helper.session.session_uid.clone());
+                }
                 inside.add_helper(&helper, said);
                 found_events.append(&mut inside.events);
+                undated.extend(inside.undated);
                 sessions.push(helper.session);
             }
         }
         found_events.splice(0..0, found.events);
+        undated.extend(found.undated);
+        if is_from_older_chat {
+            undated.extend(found_events.iter().map(|e| e.event_uid.clone()));
+        }
         for ev in found_events {
             let key = short_hash(&ev.event_uid);
             if state.sent.contains(&key) {
@@ -261,8 +275,28 @@ fn poll_chat(
             size_bytes: ident.size_bytes,
         }),
         more,
+        undated,
         ..PollOutput::default()
-    })
+    }
+    .mark_retelling())
+}
+
+fn tells_start(chat: &Value) -> bool {
+    let first = &chat["requests"][0];
+    [&chat["creationDate"], &first["timestamp"]]
+        .into_iter()
+        .any(|time| parse_timestamp(Some(time)).is_some())
+}
+
+// why: in a fork new answers name the older chat too, so its name only counts when the end is unknown
+fn is_from_another_chat(request: &Value, id: &str) -> bool {
+    if let Some(ended) = request["modelState"]["completedAt"].as_f64() {
+        return request["timestamp"]
+            .as_f64()
+            .is_some_and(|began| ended <= began);
+    }
+    let written_in = request["result"]["metadata"]["sessionId"].as_str();
+    written_in.is_some_and(|from| !from.is_empty() && from != id)
 }
 
 fn replay_log(raw: &str) -> Option<Value> {
@@ -539,6 +573,8 @@ struct RequestEvents<'a> {
     part: usize,
     model: Option<String>,
     clock: DateTime<Utc>,
+    is_dated: bool,
+    undated: HashSet<String>,
     text: String,
     texts_sent: usize,
     thoughts: String,
@@ -548,6 +584,7 @@ struct RequestEvents<'a> {
 
 impl<'a> RequestEvents<'a> {
     fn new(session: &'a SessionUpsert, index: usize, id: &'a str, request: &'a Value) -> Self {
+        let own_time = parse_timestamp(request.get("timestamp"));
         Self {
             session,
             request,
@@ -555,7 +592,9 @@ impl<'a> RequestEvents<'a> {
             first_seq: index as i64 * 1000,
             part: 0,
             model: request_model(request),
-            clock: parse_timestamp(request.get("timestamp")).unwrap_or(session.started_at),
+            clock: own_time.unwrap_or(session.started_at),
+            is_dated: own_time.is_some(),
+            undated: HashSet::new(),
             text: String::new(),
             texts_sent: 0,
             thoughts: String::new(),
@@ -573,11 +612,15 @@ impl<'a> RequestEvents<'a> {
         raw: Value,
     ) -> &mut EventRecord {
         let position = self.events.len();
+        let event_uid = derive_event_uid(
+            &self.session.session_uid,
+            &format!("copilot:{}:{key}", self.id),
+        );
+        if !self.is_dated {
+            self.undated.insert(event_uid.clone());
+        }
         self.events.push(EventRecord {
-            event_uid: derive_event_uid(
-                &self.session.session_uid,
-                &format!("copilot:{}:{key}", self.id),
-            ),
+            event_uid,
             session_uid: self.session.session_uid.clone(),
             seq_num: self.first_seq + position.min(999) as i64,
             parent_event_uid: None,
@@ -650,6 +693,7 @@ impl<'a> RequestEvents<'a> {
         self.flush();
         let ended = parse_timestamp(helper.call.get("completedAt"));
         self.clock = self.clock.max(ended.unwrap_or(self.clock));
+        self.is_dated |= ended.is_some();
         if let Some(answer) = text("result") {
             let key = format!("helper:{}:answer", helper.call_id);
             let kind = EventKind::AssistantMsg;
@@ -707,6 +751,7 @@ impl<'a> RequestEvents<'a> {
 
         if let Some(end) = parse_timestamp(request["modelState"].get("completedAt")) {
             self.clock = self.clock.max(end);
+            self.is_dated = true;
         }
         self.flush();
         if let Some(message) = result["errorDetails"]["message"].as_str() {
@@ -846,6 +891,7 @@ impl<'a> RequestEvents<'a> {
         let started = parse_timestamp(part.get("startedAt"));
         let ended = parse_timestamp(part.get("completedAt"));
         self.clock = self.clock.max(started.unwrap_or(self.clock));
+        self.is_dated |= started.is_some();
         let outcome = tool_outcome(part, call.map(|c| c.output.as_str()));
         let mut record = ToolCallRecord {
             started_session_uid: None,
@@ -873,6 +919,7 @@ impl<'a> RequestEvents<'a> {
             return;
         };
         self.clock = self.clock.max(ended.unwrap_or(self.clock));
+        self.is_dated |= ended.is_some();
         record.status = outcome.status;
         record.exit_code = outcome.exit_code;
         record.duration_ms = started

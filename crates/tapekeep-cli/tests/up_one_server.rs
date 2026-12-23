@@ -1,5 +1,9 @@
 #[cfg(test)]
 #[cfg(target_os = "linux")]
+mod ports;
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod up_one_server {
     use std::fs;
     use std::io::{Read, Write};
@@ -48,16 +52,7 @@ esac
                 fs::write(&path, text).unwrap();
                 fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let mut reserved = Vec::new();
-            while reserved.len() < ports {
-                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                // why: only TCP is tested, so the UDP port keeps other tests from picking the same number
-                reserved.extend(UdpSocket::bind(listener.local_addr().unwrap()));
-            }
-            let ports = reserved
-                .iter()
-                .map(|l| l.local_addr().unwrap().port())
-                .collect();
+            let (ports, reserved) = (0..ports).map(|_| super::ports::reserve()).unzip();
             Self {
                 dir,
                 ports,
@@ -378,8 +373,14 @@ esac
                 &["search", "x"][..],
                 &["stats"],
                 &["watch", "--once"],
-                &["connect", "--no-service"],
-                &["connect", "--read-token", "tk_rd_new", "--no-service"],
+                &["connect", "--no-service", "--all-repos"],
+                &[
+                    "connect",
+                    "--read-token",
+                    "tk_rd_new",
+                    "--no-service",
+                    "--all-repos",
+                ],
             ] {
                 let shown = text(&home.run(args));
                 assert!(!shown.contains("tk_"), "{shown}");
@@ -738,7 +739,14 @@ esac
             daemon.to_str().unwrap(),
         ];
         fs::write(home.path("slow"), "7\n").unwrap();
-        let mut first = home.command(&args).process_group(0).spawn().unwrap();
+        // why: `up` prints the password it made, and our test logs are public
+        let mut first = home
+            .command(&args)
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         home.wait_for_a_start();
         let group = format!("-{}", first.id());
         // why: programs started in the background ignore Ctrl+C, and a gate can start this test there
@@ -777,5 +785,113 @@ esac
             assert_eq!(shown.contains("at your next login"), is_service, "{shown}");
             assert_eq!(home.serving(), []);
         }
+    }
+
+    fn with_stub(home: &Home, name: &str, text: &str) {
+        let path = home.path(name);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn up_in_the_background_says_plainly_when_nothing_records() {
+        let home = Home::new(1);
+        with_stub(&home, "systemctl", "#!/bin/sh\nexit 1\n");
+        let port = home.ports[0].to_string();
+        let out = home.up(&["--port", &port, "--background"]);
+        let shown = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{shown}");
+        assert!(shown.contains("NOT recorded in the background"), "{shown}");
+        assert!(
+            shown.contains("Run `tapekeep up` and keep it open"),
+            "{shown}"
+        );
+        assert_eq!(home.serving(), home.ports);
+    }
+
+    #[test]
+    fn status_and_doctor_say_whether_something_records() {
+        let home = Home::new(1);
+        home.up_on(home.ports[0], &[]);
+        let ask = |command: &str| text_of_success(&home.run(&[command]));
+        for command in ["status", "doctor"] {
+            let shown = ask(command);
+            assert!(shown.contains("Recording        : no."), "{shown}");
+            assert!(shown.contains("while `tapekeep up` is open"), "{shown}");
+        }
+        let lock = fs::File::options()
+            .write(true)
+            .open(home.path(".local/state/tapekeep/collector.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        for command in ["status", "doctor"] {
+            assert!(ask(command).contains("Recording        : yes\n"));
+            let json = text_of_success(&home.run(&[command, "--json"]));
+            assert!(json.contains("\"recording\": true"), "{json}");
+        }
+    }
+
+    #[test]
+    fn up_in_the_background_says_once_that_a_logout_stops_it() {
+        for (linger, is_told) in [("no", 1), ("yes", 0)] {
+            let home = Home::new(1);
+            let stub = format!(
+                "#!/bin/sh\n[ \"$*\" = \"show-user tester --property=Linger\" ] && echo Linger={linger}\n"
+            );
+            with_stub(&home, "loginctl", &stub);
+            let shown = home.up_on(home.ports[0], &["--background"]);
+            let told = shown.matches("loginctl enable-linger").count();
+            assert_eq!(told, is_told, "{shown}");
+            let shown = home.up_on(home.ports[0], &[]);
+            assert!(!shown.contains("enable-linger"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn down_needs_no_program_to_stop_the_server() {
+        let home = Home::new(1);
+        home.up_on(home.ports[0], &[]);
+        let nowhere = home.path("empty");
+        let out = home.command(&["down"]).env("PATH", nowhere).output();
+        text_of_success(&out.unwrap());
+        assert_eq!(home.serving(), []);
+    }
+
+    #[test]
+    fn up_ends_when_tapekeep_is_uninstalled_and_says_why() {
+        let home = Home::new(1);
+        let program = home.path("tapekeep");
+        fs::copy(env!("CARGO_BIN_EXE_tapekeep"), &program).unwrap();
+        let port = home.ports[0].to_string();
+        let open = home.command(&[]);
+        let mut window = Command::new(&program);
+        let variables = open.get_envs().filter_map(|(k, v)| Some((k, v?)));
+        window
+            .env_clear()
+            .envs(variables)
+            .args(["up", "--port", &port]);
+        window.args(["--interval-secs", "1", "--tapekeepd"]);
+        window.arg(home.path("tapekeepd"));
+        window.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut window = window.spawn().unwrap();
+        home.wait_for_server(home.ports[0]);
+        fs::remove_file(program).unwrap();
+        thread::sleep(Duration::from_secs(5));
+        let pid = window.id().to_string();
+        let is_open = Command::new("kill").args(["-0", &pid]).status();
+        assert!(is_open.unwrap().success(), "its server still runs");
+        text_of_success(&home.run(&["down"]));
+        let end = Instant::now() + Duration::from_secs(30);
+        while window.try_wait().unwrap().is_none() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = window.kill();
+        let out = window.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(
+            text(&out).contains("Tapekeep was uninstalled"),
+            "{}",
+            text(&out)
+        );
     }
 }

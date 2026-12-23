@@ -1314,6 +1314,11 @@ table {
   word-break: break-word;
 }
 
+.event-body-block {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 200lh;
+}
+
 .pullout-foot {
   padding: 10px 14px;
   border-top: 1px solid var(--rail);

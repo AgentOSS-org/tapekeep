@@ -17,6 +17,7 @@ use crate::parsers::{
     compact_preview, exit_code, extract_file_touches, parse_timestamp, truncate_chars,
 };
 use crate::safe_fs::{FileIdentity, MAX_SAFE_FILE_BYTES, open_regular_path, resolve_repo_context};
+use crate::undated::is_well_before;
 use crate::{DiscoveredSource, HarnessError, PollOutput, SQLITE_MICRO_BATCH_LIMIT};
 
 const HARNESS: HarnessKind = HarnessKind::Goose;
@@ -54,6 +55,7 @@ struct Message {
     key: String,
     role: String,
     at: DateTime<Utc>,
+    is_dated: bool,
     content: Value,
     metadata: Value,
 }
@@ -119,9 +121,11 @@ pub(crate) fn poll_goose_db(
     let has_more = has_more_messages || has_more_usage;
     let is_complete = !has_more && !is_waiting && !has_just_changed;
 
+    out.mark_copied_chats(&conn, &messages)?;
     Ok(PollOutput {
         sessions: out.sessions.into_values().collect(),
         events: out.events,
+        undated: out.undated,
         next_checkpoint: Some(SourceCheckpoint {
             last_rowid: cursor,
             snapshot_hash: serde_json::to_string(&state).unwrap_or_default(),
@@ -131,7 +135,8 @@ pub(crate) fn poll_goose_db(
         }),
         more: has_more,
         ..PollOutput::default()
-    })
+    }
+    .mark_retelling())
 }
 
 fn checkpoint(source: &DiscoveredSource, ident: &FileIdentity) -> SourceCheckpoint {
@@ -223,13 +228,13 @@ fn read_messages(
         read += 1;
         bytes += raw.len();
         let info = out.session_info(conn, session_cols, &ext_id)?;
+        let own_time = stored_time(&created);
         let msg = Message {
             seq: rowid,
             key,
             role: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-            at: stored_time(&created)
-                .or(info.started_at)
-                .unwrap_or_else(Utc::now),
+            at: own_time.or(info.started_at).unwrap_or_else(Utc::now),
+            is_dated: own_time.is_some(),
             content: serde_json::from_str(&raw).unwrap_or(Value::String(raw)),
             metadata: metadata
                 .and_then(|m| serde_json::from_str(&m).ok())
@@ -314,6 +319,8 @@ fn read_usage(
             let at = created.or(info.started_at);
             let model: Option<String> = r.get(3)?;
             let after = last_message_before(conn, &ext_id, at)?;
+            // why: this row repeats the tokens of everything that was in the chat before
+            out.is_total = source.as_deref() == Some("carried_forward") || created.is_none();
             out.push_usage(&info, &format!("usage:{id}"), (after, at), model, totals);
         }
     }
@@ -364,6 +371,7 @@ fn read_old_totals(
         let info = out.session_info(conn, cols, &ext_id)?;
         let key = format!("totals:{}:{}", totals[0], totals[1]);
         let after = last_message_before(conn, &ext_id, updated)?;
+        out.is_total = true;
         out.push_usage(&info, &key, (after, updated), None, added(totals, sent));
         state.totals_sent.insert(ext_id, totals);
     }
@@ -484,7 +492,8 @@ pub(crate) fn poll_goose_jsonl(
     let mut last_time = info.started_at.unwrap_or_else(Utc::now);
     // why: the session key needs the start time, which a file with only a header may not have yet
     for (line_num, (line, val)) in (1..).zip(&lines).filter(|_| has_messages) {
-        last_time = parse_timestamp(val.get("created")).unwrap_or(last_time);
+        let own_time = parse_timestamp(val.get("created"));
+        last_time = own_time.unwrap_or(last_time);
         names.extend(tool_requests(&val["content"]));
         if line_num <= done {
             continue;
@@ -515,14 +524,16 @@ pub(crate) fn poll_goose_jsonl(
             ),
             role: val["role"].as_str().unwrap_or_default().to_string(),
             at: last_time,
+            is_dated: own_time.is_some(),
             content: content.clone(),
             metadata,
         };
         out.push_message(&info, &msg, &names);
     }
-    Ok(PollOutput {
+    let mut out = PollOutput {
         sessions: out.sessions.into_values().collect(),
         events: out.events,
+        undated: out.undated,
         next_checkpoint: Some(SourceCheckpoint {
             line_num: done,
             mtime_ns: if is_complete { ident.mtime_ns } else { 0 },
@@ -530,7 +541,9 @@ pub(crate) fn poll_goose_jsonl(
         }),
         more: !is_complete,
         ..PollOutput::default()
-    })
+    };
+    out.mark_chats_with_older_entries();
+    Ok(out.mark_retelling())
 }
 
 fn is_in_database(db: &Path, id: &str) -> bool {
@@ -644,6 +657,8 @@ struct Collected<'a> {
     sessions: BTreeMap<String, SessionUpsert>,
     events: Vec<EventRecord>,
     uids: HashMap<String, String>,
+    undated: HashSet<String>,
+    is_total: bool,
 }
 
 impl<'a> Collected<'a> {
@@ -654,6 +669,8 @@ impl<'a> Collected<'a> {
             sessions: BTreeMap::new(),
             events: Vec::new(),
             uids: HashMap::new(),
+            undated: HashSet::new(),
+            is_total: false,
         }
     }
 
@@ -695,6 +712,23 @@ impl<'a> Collected<'a> {
         Ok(info)
     }
 
+    // why: a fork gets the old messages with their old times, but a later read only sees the new ones
+    fn mark_copied_chats(&mut self, conn: &Connection, cols: &Columns) -> Result<(), HarnessError> {
+        let created = cols.first(&["created_timestamp", "created_at", "created"], "NULL");
+        let has_sessions = cols.has("session_id");
+        for session in self.sessions.values().filter(|_| has_sessions) {
+            let first: rusqlite::types::Value = conn
+                .prepare_cached(&format!(
+                    "SELECT MIN({created}) FROM messages WHERE session_id = ?1"
+                ))?
+                .query_row([&session.external_session_id], |r| r.get(0))?;
+            if stored_time(&first).is_some_and(|t| is_well_before(t, session.started_at)) {
+                self.undated.insert(session.session_uid.clone());
+            }
+        }
+        Ok(())
+    }
+
     // why: Goose numbers sessions per day (20261222_1), so two machines often use the same id
     fn session_uid(&self, info: &SessionInfo) -> String {
         let started = info.started_at.map_or(0, |t| t.timestamp());
@@ -704,6 +738,9 @@ impl<'a> Collected<'a> {
     fn session(&mut self, info: &SessionInfo, seen_at: DateTime<Utc>) -> &mut SessionUpsert {
         let uid = self.session_uid(info);
         let parent = info.parent.as_ref().map(|p| self.session_uid(p));
+        if info.started_at.is_none() {
+            self.undated.insert(uid.clone());
+        }
         match self.sessions.entry(uid.clone()) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(new) => new.insert(SessionUpsert {
@@ -747,8 +784,12 @@ impl<'a> Collected<'a> {
         let ses = self.session(info, at);
         let model = model.or_else(|| info.model.clone());
         let session_uid = ses.session_uid.clone();
+        let event_uid = derive_event_uid(&session_uid, &format!("goose:{key}"));
+        if self.is_total {
+            self.undated.insert(event_uid.clone());
+        }
         self.events.push(EventRecord {
-            event_uid: derive_event_uid(&session_uid, &format!("goose:{key}")),
+            event_uid,
             seq_num: after.saturating_mul(1000).saturating_add(999),
             parent_event_uid: None,
             event_kind: EventKind::Usage,
@@ -807,6 +848,10 @@ impl<'a> Collected<'a> {
             {
                 call.started_session_uid = self.uids.get(&started).cloned();
             }
+        }
+        if !msg.is_dated {
+            let uids = row.events.iter().map(|e| e.event_uid.clone());
+            self.undated.extend(uids);
         }
         self.events.append(&mut row.events);
     }
@@ -1248,6 +1293,7 @@ pub(crate) mod tests {
     pub(crate) fn parse_anything(raw: &str) {
         let content: Value = serde_json::from_str(raw).unwrap_or_else(|_| raw.into());
         let msg = Message {
+            is_dated: true,
             seq: i64::MAX,
             key: "m".into(),
             role: "assistant".into(),

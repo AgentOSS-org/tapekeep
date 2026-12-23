@@ -4,6 +4,7 @@ use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use base64::Engine as _;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::{Regex, RegexBuilder};
@@ -16,7 +17,7 @@ use zeroize::Zeroize;
 pub const REDACTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REGEX_SIZE_LIMIT: usize = 10 * 1024 * 1024;
 // why: "\n", "\u0022", "%22" and colour codes end like a word, so \b alone misses the key that follows
-const CODE_END: &str = r"(?-u:\\[bfnrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|\[[0-9;]{0,24}[A-Za-z])";
+const CODE_END: &str = r"(?-u:\\[bfnrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|\[[0-9;]{0,48}[A-Za-z])";
 const SECRET_NAMES: &str = "API[_-]?KEY|SECRET_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CLIENT_?SECRET|WEBHOOK_?SECRET|JWT_?SECRET|APP_?SECRET|SIGNING_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|REFRESH_?TOKEN|BEARER_?TOKEN(?:_BEDROCK)?|SESSION_?TOKEN|PASSWORD|PASSWD|PASSPHRASE|DATABASE_?URL|POSTGRES_?URL|REDIS_?URL|DSN";
 
 #[derive(Debug, Error)]
@@ -76,40 +77,313 @@ impl RedactionPolicy {
     }
 }
 
+// why: a rule needs one of its words, so one pass for the words of all rules spares most of them
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Word {
+    text: &'static str,
+    in_any_case: bool,
+}
+
+#[derive(Debug, Default)]
+struct Words(Vec<Word>);
+
+impl Words {
+    fn bits(&mut self, texts: &[&'static str], in_any_case: bool) -> u128 {
+        texts.iter().fold(0, |bits, text| {
+            let word = Word { text, in_any_case };
+            let at = self.0.iter().position(|w| *w == word).unwrap_or_else(|| {
+                self.0.push(word);
+                self.0.len() - 1
+            });
+            // why: past 128 words the last bit is shared, which can only make a rule look once too often
+            bits | 1 << at.min(127)
+        })
+    }
+
+    fn any(&mut self, texts: &[&'static str]) -> u128 {
+        self.bits(texts, false)
+    }
+
+    fn any_case(&mut self, texts: &[&'static str]) -> u128 {
+        self.bits(texts, true)
+    }
+}
+
+#[derive(Debug)]
+struct WordSearch {
+    search: AhoCorasick,
+    words: Vec<Word>,
+}
+
+struct Seen {
+    words: u128,
+    has_colon_or_equals: bool,
+}
+
+impl WordSearch {
+    fn new(words: Words) -> Result<Self, RedactError> {
+        // why: "sk-" stands inside "sk-ant-", so the search has to report words that overlap
+        let search = AhoCorasick::builder()
+            .kind(Some(AhoCorasickKind::DFA))
+            .match_kind(MatchKind::Standard)
+            .ascii_case_insensitive(true)
+            .build(words.0.iter().map(|w| w.text))
+            .map_err(|e| RedactError::RuleCompile {
+                rule_id: "words".into(),
+                detail: e.to_string(),
+            })?;
+        Ok(Self {
+            search,
+            words: words.0,
+        })
+    }
+
+    fn look(&self, text: &str) -> Seen {
+        let mut words = 0;
+        for found in self.search.find_overlapping_iter(text) {
+            let at = found.pattern().as_usize();
+            let word = self.words[at];
+            if word.in_any_case || text.as_bytes()[found.range()] == *word.text.as_bytes() {
+                words |= 1 << at.min(127);
+            }
+        }
+        Seen {
+            words,
+            has_colon_or_equals: text.contains([':', '=']),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-enum RulePrefilter {
-    None,
-    Substr(&'static str),
-    SubstrBoth(&'static str, &'static str),
-    SubstrAny(&'static [&'static str]),
-    // why: avoids unanchored wildcard scans by running Teddy multi-literal search before capture regex
-    NeedColonOrEqAndRegex(Regex),
-    NeedRegex(Regex),
-    MinDigits(usize),
-    ByteAndMinDigits(u8, usize),
+enum Also {
+    Nothing,
+    ColonOrEquals,
+    ColonOrEqualsAndRegex(Regex),
+    Regex(Regex),
+    Byte(u8),
+    Digits(usize),
+    ByteAndDigits(u8, usize),
+}
+
+#[derive(Debug, Clone)]
+struct RulePrefilter {
+    words: u128,
+    also: Also,
 }
 
 impl RulePrefilter {
     #[inline]
-    fn may_match(&self, input: &str) -> bool {
-        match self {
-            Self::None => true,
-            Self::Substr(needle) => input.contains(needle),
-            Self::SubstrBoth(a, b) => input.contains(a) && input.contains(b),
-            Self::SubstrAny(needles) => needles.iter().any(|n| input.contains(n)),
-            Self::NeedColonOrEqAndRegex(re) => {
-                (input.contains('=') || input.contains(':')) && re.is_match(input)
-            }
-            Self::NeedRegex(re) => re.is_match(input),
-            Self::MinDigits(min) => has_at_least_digits(input.as_bytes(), *min),
-            Self::ByteAndMinDigits(ch, min) => {
-                input.as_bytes().contains(ch) && has_at_least_digits(input.as_bytes(), *min)
+    fn may_match(&self, seen: &Seen, input: &str) -> bool {
+        if self.words != 0 && self.words & seen.words == 0 {
+            return false;
+        }
+        match &self.also {
+            Also::Nothing => true,
+            Also::ColonOrEquals => seen.has_colon_or_equals,
+            Also::ColonOrEqualsAndRegex(re) => seen.has_colon_or_equals && re.is_match(input),
+            Also::Regex(re) => re.is_match(input),
+            Also::Byte(byte) => input.as_bytes().contains(byte),
+            Also::Digits(min) => has_at_least_digits(input.as_bytes(), *min),
+            Also::ByteAndDigits(byte, min) => {
+                input.as_bytes().contains(byte) && has_at_least_digits(input.as_bytes(), *min)
             }
         }
     }
 }
 
-#[inline]
+// why: with their whole shape, only these turn up by chance more than once in 10 billion characters; any other key is always hidden
+const STARTS_BY_CHANCE: [&str; 23] = [
+    "1//", "4/0A", "ABSK", "AIza", "sk-", "hf_", "rt_", "fw_", "r8_", "ghp_", "gho_", "ghu_",
+    "ghs_", "ghr_", "npm_", "gsk_", "csk-", "vck_", "vcp_", "vci_", "ntn_", "sbp_", "xai-",
+];
+const NEVER_BY_CHANCE: [&str; 6] = [
+    "AIzaSy",
+    "sk-ant-",
+    "sk-proj-",
+    "sk-svcacct-",
+    "sk-admin-",
+    "sk-or-",
+];
+const OTHER_STARTS: [&str; 24] = [
+    "AKIA",
+    "ASIA",
+    "dapi",
+    "pplx-",
+    "tvly-",
+    "figd_",
+    "nvapi-",
+    "sntry",
+    "lin_api_",
+    "sb_secret_",
+    "glpat-",
+    "github_pat_",
+    "GOCSPX-",
+    "pypi-",
+    "whsec_",
+    "crsr_",
+    "sgamp_",
+    "kilo_",
+    "xoxb-",
+    "xoxp-",
+    "xapp-",
+    "_live_",
+    "_test_",
+    "key_",
+];
+
+// why: hiding a chance hit breaks a picture or a signature for good, but a readable key is worse, so in doubt it is a key
+fn is_inside_base64(text: &str, start: usize, end: usize) -> bool {
+    let (before, rest) = text.as_bytes().split_at(start);
+    let (found, after) = rest.split_at(end - start);
+    let begins = |starts: &[&str]| starts.iter().any(|s| found.starts_with(s.as_bytes()));
+    if !begins(&STARTS_BY_CHANCE) || begins(&NEVER_BY_CHANCE) {
+        return false;
+    }
+    let end = found
+        .iter()
+        .rposition(|b| *b != b'=')
+        .map_or(0, |at| at + 1);
+    let (found, after) = if end < found.len() {
+        (&found[..end], &b""[..])
+    } else {
+        (found, after)
+    };
+    [*b"+/", *b"-_"].iter().any(|signs| {
+        let run = Base64Run { signs };
+        let (left, right) = (run.end_of(before), run.start_of(after));
+        // why: a key follows a line start, a quote, a space, the "+" of a diff, or an escape such as "\u0022"
+        if left.len() < 8 || !found.iter().all(|b| run.holds(b)) {
+            return false;
+        }
+        let near = &found[1..found.len().min(Base64Run::LOOK)];
+        // why: a second beginning so near is no chance either, it is a row of keys glued together
+        if [left, near, right]
+            .iter()
+            .any(|part| run.holds_a_start(part))
+        {
+            return false;
+        }
+        let beside = left.len() + right.len();
+        // why: signatures have 400 characters and more, those with "-" and "_" 900, and no key has 512
+        let least = if signs == b"-_" { 600 } else { 300 };
+        // why: long keys in ordinary text still need redaction unless the enclosing data looks like base64
+        if beside >= least && run.looks_random(&[left, right])
+            || found.len() >= 512 && run.looks_random(&[left, found, right])
+        {
+            return true;
+        }
+        // why: mails and certificates write base64 in lines of 76 or 64
+        let width = beside + found.len();
+        if signs == b"-_" || !matches!(width, 64 | 76) {
+            return false;
+        }
+        let mut lines = run.lines_above(&before[..before.len() - left.len()], width);
+        lines.extend(run.lines_below(&after[right.len()..], width));
+        lines.len() >= 4 && run.looks_random(&lines)
+    })
+}
+
+struct Base64Run<'s> {
+    signs: &'s [u8; 2],
+}
+
+impl Base64Run<'_> {
+    const LOOK: usize = 1024;
+    const LINES: usize = 8;
+
+    fn holds(&self, b: &u8) -> bool {
+        b.is_ascii_alphanumeric() || self.signs.contains(b)
+    }
+
+    fn holds_a_start(&self, part: &[u8]) -> bool {
+        (0..part.len()).any(|at| {
+            let follows_a_sign = at == 0 || self.signs.contains(&part[at - 1]);
+            let mut starts = STARTS_BY_CHANCE.iter().chain(&OTHER_STARTS);
+            // why: three characters alone turn up in every second picture, behind a sign they seldom do
+            starts.any(|s| (s.len() > 3 || follows_a_sign) && part[at..].starts_with(s.as_bytes()))
+        })
+    }
+
+    // why: a path or a list of ids has few digits, seldom changes between small and capital letters, or lacks one of the signs
+    fn looks_random(&self, parts: &[&[u8]]) -> bool {
+        let count =
+            |is: &dyn Fn(&u8) -> bool| parts.iter().copied().flatten().filter(|b| is(b)).count();
+        let all = count(&|_| true);
+        let changes = parts.iter().flat_map(|part| part.windows(2));
+        let changes = changes.filter(|two| {
+            two.iter().any(u8::is_ascii_lowercase) && two.iter().any(u8::is_ascii_uppercase)
+        });
+        self.signs.iter().all(|sign| count(&|b| b == sign) >= 2)
+            && count(&u8::is_ascii_digit) * 16 >= all
+            && changes.count() * 6 >= all
+    }
+
+    fn start_of<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+        let long = text.iter().take(Self::LOOK).take_while(|b| self.holds(b));
+        &text[..long.count()]
+    }
+
+    fn end_of<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+        let long = text.iter().rev().take(Self::LOOK);
+        let at = text.len() - long.take_while(|b| self.holds(b)).count();
+        // why: the "n" of a written "\n" is no part of the line that follows
+        let is_break = text[..at].ends_with(b"\\") && matches!(text.get(at), Some(b'n' | b'r'));
+        &text[at + usize::from(is_break)..]
+    }
+
+    fn lines_above<'a>(&self, mut text: &'a [u8], width: usize) -> Vec<&'a [u8]> {
+        let mut lines = Vec::new();
+        while lines.len() < Self::LINES {
+            let mut above = text;
+            while let Some(shorter) = without_break_at_end(above) {
+                above = shorter;
+            }
+            let line = self.end_of(above);
+            if above.len() == text.len() || line.len() != width {
+                break;
+            }
+            text = &above[..above.len() - width];
+            lines.push(line);
+        }
+        lines
+    }
+
+    fn lines_below<'a>(&self, mut text: &'a [u8], width: usize) -> Vec<&'a [u8]> {
+        let mut lines = Vec::new();
+        while lines.len() < Self::LINES {
+            let mut below = text;
+            while let Some(shorter) = without_break_at_start(below) {
+                below = shorter;
+            }
+            let line = self.start_of(below);
+            if below.len() == text.len() || line.len() != width {
+                break;
+            }
+            text = &below[width..];
+            lines.push(line);
+        }
+        lines
+    }
+}
+
+fn without_break_at_end(text: &[u8]) -> Option<&[u8]> {
+    match text {
+        [rest @ .., b'\n' | b'\r'] | [rest @ .., b'\\', b'n' | b'r'] => {
+            let slashes = rest.iter().rev().take(8).take_while(|b| **b == b'\\');
+            Some(&rest[..rest.len() - slashes.count()])
+        }
+        _ => None,
+    }
+}
+
+fn without_break_at_start(text: &[u8]) -> Option<&[u8]> {
+    let slashes = text.iter().take(8).take_while(|b| **b == b'\\').count();
+    match (&text[slashes..], slashes) {
+        ([b'\n' | b'\r', rest @ ..], 0) | ([b'n' | b'r', rest @ ..], 1..) => Some(rest),
+        _ => None,
+    }
+}
+
 fn has_at_least_digits(bytes: &[u8], min: usize) -> bool {
     if bytes.len() < min {
         return false;
@@ -133,6 +407,7 @@ struct CompiledRule {
     replace_group: Option<usize>,
     validator: RuleValidator,
     prefilter: RulePrefilter,
+    known_by_form: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -161,6 +436,7 @@ pub struct ScrubResult {
 
 pub struct Redactor {
     rules: Vec<CompiledRule>,
+    words: WordSearch,
     ruleset_sha256: String,
     placeholder_key: [u8; 32],
 }
@@ -194,6 +470,13 @@ impl Redactor {
             )
         };
         let mut raw_specs: Vec<(String, String, Option<usize>, RuleValidator)> = vec![
+            // why: matching URL credentials first prevents a key prefix from exposing the remaining password
+            (
+                "url_credentials".into(),
+                r#"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@"?#\\]*:)([^/\s"?#\\]+)(@)"#.into(),
+                Some(2),
+                RuleValidator::Always,
+            ),
             (
                 "pem_private_key".into(),
                 private_key_pattern("PRIVATE KEY"),
@@ -244,12 +527,6 @@ impl Redactor {
             (
                 "api_key_header".into(),
                 r"(?-u:\\[nrt]|\b)((?i-u:x-api-key|x-auth-token|cookie|set-cookie)[ \t]*:[ \t]*)([^\r\n]{8,})".into(),
-                Some(2),
-                RuleValidator::Always,
-            ),
-            (
-                "url_credentials".into(),
-                r#"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@"]{1,64}:)([^/\s"]{4,})(@)"#.into(),
                 Some(2),
                 RuleValidator::Always,
             ),
@@ -353,6 +630,21 @@ impl Redactor {
             ));
         }
 
+        // why: a named secret can be more than a key, so the rules that go by the name have to see it before these
+        raw_specs.extend([
+            key("aws_access_key", r"(?:(?:AKIA|ASIA)[0-9A-Z]{16})+\b", RuleValidator::Always),
+            key("vendor_token", r"(?:AIza[A-Za-z0-9_-]{35})+", RuleValidator::Always),
+            key("tool_key", r"1//1[A-Za-z0-9_-]{30,}|(?:dapi[0-9a-f]{32})+", RuleValidator::KeyLike),
+            (
+                "cli_key".into(),
+                r#"((?i-u:--client-secret)\\*['"]?(?:[ \t]*,\s*|[ \t]+(?:\\\r?\n[ \t]*)?|=)\\*['"]?(?:[a-z_-]+=)?)([A-Za-z0-9._~+/=-]{16,})"#.into(),
+                Some(2),
+                RuleValidator::KeyLike,
+            ),
+            key("service_key", r"(?:gsk_|pplx-|fw_|csk-|r8_|vc[kpi]_|ntn_|lin_api_|sbp_)[A-Za-z0-9]{20,}\b|sntry[a-z]_(?:[0-9a-f]{64}|[A-Za-z0-9+/=]{40,}(?:_[A-Za-z0-9+/]{40,43})?)", RuleValidator::KeyLike),
+            key("service_key", r"tvly-[A-Za-z0-9-]{28,}|(?:sb_secret_|figd_|nvapi-)[A-Za-z0-9_-]{30,}|(?:4(?:/|%2[Ff])0A|1%2[Ff]%2[Ff][01])[A-Za-z0-9_-]{40,}|rt_[A-Za-z0-9_-]{60,}", RuleValidator::ContextualEntropy),
+        ]);
+
         if policy.enable_pii {
             raw_specs.push((
                 "ssn".into(),
@@ -399,6 +691,7 @@ impl Redactor {
         let mut digest = Sha256::new();
         digest.update(REDACTOR_VERSION.as_bytes());
         let mut compiled = Vec::with_capacity(raw_specs.len());
+        let mut words = Words::default();
         for (id, pat, group, validator) in raw_specs {
             let regex = RegexBuilder::new(&pat)
                 .size_limit(REGEX_SIZE_LIMIT)
@@ -419,18 +712,22 @@ impl Redactor {
             digest.update(id.as_bytes());
             digest.update(b"=");
             digest.update(pat.as_bytes());
-            let prefilter = build_rule_prefilter(&id);
+            let prefilter = build_rule_prefilter(&id, &mut words);
+            // why: these know a key by its own letters, the others by the name in front of it
+            let known_by_form = group != Some(2) && !id.starts_with("custom_");
             compiled.push(CompiledRule {
                 id,
                 regex,
                 replace_group: group,
                 validator,
                 prefilter,
+                known_by_form,
             });
         }
 
         Ok(Self {
             rules: compiled,
+            words: WordSearch::new(words)?,
             ruleset_sha256: hex::encode(digest.finalize()),
             placeholder_key,
         })
@@ -458,9 +755,10 @@ impl Redactor {
         let mut current: Cow<'a, str> = Cow::Borrowed(input);
         let mut counts = BTreeMap::new();
         let mut hits = Vec::new();
+        let mut seen = self.words.look(input);
 
         for rule in &self.rules {
-            if !rule.prefilter.may_match(current.as_ref()) {
+            if !rule.prefilter.may_match(&seen, current.as_ref()) {
                 continue;
             }
             if !rule.regex.is_match(current.as_ref()) {
@@ -470,13 +768,21 @@ impl Redactor {
             let mut last_end = 0usize;
 
             let mut apply_span = |start: usize, end: usize, matched_str: &str| {
-                if matched_str.starts_with("[REDACTED:") || inside_placeholder(&current, start) {
+                // why: earlier rules can mask just the prefix of a longer password
+                let only_placeholder = matched_str.starts_with("[REDACTED:")
+                    && matched_str
+                        .find(']')
+                        .is_none_or(|end| end + 1 == matched_str.len());
+                if only_placeholder || inside_placeholder(&current, start) {
                     return;
                 }
-                if !validate_match(rule.validator, matched_str) {
+                if !validate_match(rule.validator, matched_str)
+                    || rule.known_by_form && is_inside_base64(&current, start, end)
+                {
                     return;
                 }
                 let ph = self.placeholder(&rule.id, matched_str);
+                let start = start + usize::from(begins_in_escape(&current, start));
                 let out = next.get_or_insert_with(|| String::with_capacity(current.len()));
                 out.push_str(&current[last_end..start]);
                 out.push_str(&ph);
@@ -509,6 +815,7 @@ impl Redactor {
 
             if let Some(mut out) = next {
                 out.push_str(&current[last_end..]);
+                seen = self.words.look(&out);
                 current = Cow::Owned(out);
             }
         }
@@ -779,6 +1086,13 @@ pub fn derive_compact_title(raw: &str) -> String {
     out
 }
 
+// why: in raw JSON, "\npm_" can be a line break and "pm_", and without its letter the escape breaks the whole entry
+fn begins_in_escape(text: &str, at: usize) -> bool {
+    let (before, found) = text.as_bytes().split_at(at);
+    let backslashes = before.iter().rev().take_while(|b| **b == b'\\').count();
+    backslashes % 2 == 1 && found.first().is_some_and(|b| b"bfnrtu".contains(b))
+}
+
 fn inside_placeholder(text: &str, at: usize) -> bool {
     let before = &text.as_bytes()[at.saturating_sub(48)..at];
     let open = before.windows(10).rposition(|w| w == b"[REDACTED:");
@@ -915,17 +1229,38 @@ const SECRET_STARTS: &[&str] = &[
     "kilo_bot_",
     "ya29.",
     "AQ.",
-    "1//0",
     "dapi",
     "at-",
     "key_",
     "ABSK",
+    "gsk_",
+    "pplx-",
+    "fw_",
+    "csk-",
+    "r8_",
+    "vck_",
+    "vcp_",
+    "vci_",
+    "ntn_",
+    "lin_api_",
+    "sbp_",
+    "sntry",
+    "tvly-",
+    "sb_secret_",
+    "figd_",
+    "nvapi-",
+    "4/0A",
+    "4%2F0A",
+    "1//0",
+    "1//1",
+    "1%2F%2F",
+    "rt_",
 ];
 const SECRET_STARTS_ANYWHERE: &[&str] = &["sk-ant-", "github_pat_"];
 
 fn ends_with_code(before: &str) -> bool {
     static AT_END: OnceLock<Option<Regex>> = OnceLock::new();
-    let mut from = before.len().saturating_sub(32);
+    let mut from = before.len().saturating_sub(64);
     while !before.is_char_boundary(from) {
         from += 1;
     }
@@ -946,7 +1281,7 @@ pub fn is_start_of_secret(before: &str, tail: &str) -> bool {
     }
     let key_like = tail
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"_-./+=".contains(&b));
+        .all(|b| b.is_ascii_alphanumeric() || b"_-./+=%".contains(&b));
     let starts = |list: &[&str]| list.iter().any(|start| tail.starts_with(start));
     let new_word = !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
         || ends_with_code(before);
@@ -1265,67 +1600,98 @@ fn mask_preview(secret: &str) -> String {
     format!("{head}••••")
 }
 
-fn build_rule_prefilter(rule_id: &str) -> RulePrefilter {
-    match rule_id {
-        "pem_private_key" | "pgp_private_key" => RulePrefilter::Substr("-----BEGIN "),
-        "anthropic_key" => RulePrefilter::Substr("sk-ant-"),
-        "openai_key" => RulePrefilter::Substr("sk-"),
-        "aws_access_key" => RulePrefilter::SubstrAny(&["AKIA", "ASIA"]),
-        "github_token" => {
-            RulePrefilter::SubstrAny(&["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"])
-        }
-        "gitlab_token" => RulePrefilter::Substr("glpat-"),
-        "stripe_key" => RulePrefilter::SubstrAny(&["_live_", "_test_"]),
-        "slack_token" => RulePrefilter::SubstrAny(&["xox", "xapp-", "hooks.slack.com"]),
-        "hf_token" => RulePrefilter::Substr("hf_"),
-        "tapekeep_token" => RulePrefilter::Substr("tk_"),
-        "jwt" => RulePrefilter::Substr("eyJ"),
-        "auth_header" => Regex::new(r"(?i-u)authorization")
-            .map(RulePrefilter::NeedColonOrEqAndRegex)
-            .unwrap_or(RulePrefilter::Substr(":")),
-        "api_key_header" => Regex::new(r"(?i-u)x-api-key|x-auth-token|cookie")
-            .map(RulePrefilter::NeedColonOrEqAndRegex)
-            .unwrap_or(RulePrefilter::Substr(":")),
-        "url_credentials" => RulePrefilter::SubstrBoth("://", "@"),
-        "vendor_token" => {
-            RulePrefilter::SubstrAny(&["AIza", "GOCSPX-", "npm_", "pypi-", "whsec_", "SG.", "_v1_"])
-        }
-        "tool_key" => RulePrefilter::SubstrAny(&[
-            "sgamp_", "crsr_", "xai-", "kilo_", "ya29.", "AQ.", "1//0", "dapi", "at-",
-            "ABSK",
-        ]),
-        "copilot_token" => RulePrefilter::Substr("tid="),
-        "bearer_token" => RulePrefilter::SubstrAny(&["earer", "EARER"]),
-        "cli_key" => RulePrefilter::SubstrAny(&["api-key", "apikey", "cline"]),
-        "shell_secret" => RulePrefilter::SubstrAny(&["set -", "setx"]),
-        "cursor_key" => Regex::new(r"(?-u)key_[0-9a-f]{64}")
-            .map(RulePrefilter::NeedRegex)
-            .unwrap_or(RulePrefilter::None),
-        "env_lookup" => Regex::new(r"(?-u)['\x22]\][ \t]*=[ \t]*\\*['\x22]")
-            .map(RulePrefilter::NeedRegex)
-            .unwrap_or(RulePrefilter::None),
-        "sign_in_token" => {
-            Regex::new(r"(?-u)(?i:access|refresh|id_?token|kilocodeToken|clientToken|OpenAiKey)\\*['\x22]|SECRET|TOKEN")
-                .map(RulePrefilter::NeedColonOrEqAndRegex)
-                .unwrap_or(RulePrefilter::None)
-        }
-        "cli_password" => RulePrefilter::SubstrAny(&["curl", "mysql", "mariadb"]),
-        "env_secret" => Regex::new(&format!("(?i-u){SECRET_NAMES}"))
-            .map(RulePrefilter::NeedColonOrEqAndRegex)
-            .unwrap_or(RulePrefilter::None),
-        "env_token" => Regex::new(r"(?-u)(?:SECRET|TOKEN)[ \t]*=")
-            .map(RulePrefilter::NeedColonOrEqAndRegex)
-            .unwrap_or(RulePrefilter::None),
-        "jwk_private" => RulePrefilter::Substr("kty"),
-        "jwk_private_d" => RulePrefilter::SubstrAny(&["\"d\"", "\"d\\", "'d'"]),
-        "high_entropy_secret" => Regex::new(r"(?i-u)secret|token|key|credential|bearer|passwd")
-            .map(RulePrefilter::NeedColonOrEqAndRegex)
-            .unwrap_or(RulePrefilter::None),
-        "ssn" => RulePrefilter::ByteAndMinDigits(b'-', 9),
-        "credit_card" => RulePrefilter::MinDigits(13),
-        "email" => RulePrefilter::Substr("@"),
-        _ => RulePrefilter::None,
-    }
+fn build_rule_prefilter(rule_id: &str, words: &mut Words) -> RulePrefilter {
+    let regex = |pattern: &str| Regex::new(pattern).ok();
+    let (words, also) = match rule_id {
+        "pem_private_key" | "pgp_private_key" => (words.any(&["-----BEGIN "]), Also::Nothing),
+        "anthropic_key" => (words.any(&["sk-ant-"]), Also::Nothing),
+        "openai_key" => (words.any(&["sk-"]), Also::Nothing),
+        "aws_access_key" => (words.any(&["AKIA", "ASIA"]), Also::Nothing),
+        "github_token" => (
+            words.any(&["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"]),
+            Also::Nothing,
+        ),
+        "gitlab_token" => (words.any(&["glpat-"]), Also::Nothing),
+        "stripe_key" => (words.any(&["_live_", "_test_"]), Also::Nothing),
+        "slack_token" => (
+            words.any(&["xox", "xapp-", "hooks.slack.com"]),
+            Also::Nothing,
+        ),
+        "hf_token" => (words.any(&["hf_"]), Also::Nothing),
+        "tapekeep_token" => (words.any(&["tk_"]), Also::Nothing),
+        "jwt" => (words.any(&["eyJ"]), Also::Nothing),
+        "auth_header" => (words.any_case(&["authorization"]), Also::ColonOrEquals),
+        "api_key_header" => (
+            words.any_case(&["x-api-key", "x-auth-token", "cookie"]),
+            Also::ColonOrEquals,
+        ),
+        "url_credentials" => (words.any(&["://"]), Also::Byte(b'@')),
+        "vendor_token" => (
+            words.any(&["AIza", "GOCSPX-", "npm_", "pypi-", "whsec_", "SG.", "_v1_"]),
+            Also::Nothing,
+        ),
+        "tool_key" => (
+            words.any(&[
+                "sgamp_", "crsr_", "xai-", "kilo_", "ya29.", "AQ.", "1//0", "1//1", "dapi", "at-", "ABSK",
+            ]),
+            Also::Nothing,
+        ),
+        "service_key" => (
+            words.any(&[
+                "gsk_", "pplx-", "fw_", "csk-", "r8_", "vck_", "vcp_", "vci_", "ntn_", "lin_api_",
+                "sbp_", "sntry", "tvly-", "sb_secret_", "figd_", "nvapi-", "4/0A", "rt_",
+                "4%2F0A", "4%2f0A", "1%2",
+            ]),
+            regex(
+                r"(?-u)(?:gsk_|pplx-|fw_|csk-|r8_|vc[kpi]_|ntn_|lin_api_|sbp_)[A-Za-z0-9]{20}|sntry[a-z]_|tvly-|sb_secret_|figd_|nvapi-|(?:4(?:/|%2[Ff])0A|1%2[Ff]%2[Ff][01]|rt_)[A-Za-z0-9_-]{40}",
+            )
+            .map_or(Also::Nothing, Also::Regex),
+        ),
+        "copilot_token" => (words.any(&["tid="]), Also::Nothing),
+        "bearer_token" => (words.any(&["earer", "EARER"]), Also::Nothing),
+        "cli_key" => (
+            words.any_case(&["api-key", "apikey", "cline", "client-secret"]),
+            Also::Nothing,
+        ),
+        "shell_secret" => (words.any(&["set -", "setx"]), Also::Nothing),
+        "cursor_key" => (
+            words.any(&["key_"]),
+            regex(r"(?-u)key_[0-9a-f]{64}").map_or(Also::Nothing, Also::Regex),
+        ),
+        "env_lookup" => (
+            words.any(&["']", "\"]"]),
+            regex(r"(?-u)['\x22]\][ \t]*=[ \t]*\\*['\x22]").map_or(Also::Nothing, Also::Regex),
+        ),
+        "sign_in_token" => (
+            words.any_case(&["access", "refresh", "token", "openaikey", "secret"]),
+            regex(r"(?-u)(?i:access|refresh|id_?token|kilocodeToken|clientToken|OpenAiKey)\\*['\x22]|SECRET|TOKEN")
+                .map_or(Also::ColonOrEquals, Also::ColonOrEqualsAndRegex),
+        ),
+        "cli_password" => (words.any(&["curl", "mysql", "mariadb"]), Also::Nothing),
+        "env_secret" => (
+            words.any_case(&[
+                "key", "secret", "token", "passw", "passphrase", "database", "postgres", "redis",
+                "dsn",
+            ]),
+            regex(&format!("(?i-u){SECRET_NAMES}"))
+                .map_or(Also::ColonOrEquals, Also::ColonOrEqualsAndRegex),
+        ),
+        "env_token" => (
+            words.any(&["SECRET", "TOKEN"]),
+            regex(r"(?-u)(?:SECRET|TOKEN)[ \t]*=").map_or(Also::ColonOrEquals, Also::Regex),
+        ),
+        "jwk_private" => (words.any(&["kty"]), Also::Nothing),
+        "jwk_private_d" => (words.any(&["\"d\"", "\"d\\", "'d'"]), Also::Nothing),
+        "high_entropy_secret" => (
+            words.any_case(&["secret", "token", "key", "credential", "bearer", "passwd"]),
+            Also::ColonOrEquals,
+        ),
+        "ssn" => (0, Also::ByteAndDigits(b'-', 9)),
+        "credit_card" => (0, Also::Digits(13)),
+        "email" => (0, Also::Byte(b'@')),
+        _ => (0, Also::Nothing),
+    };
+    RulePrefilter { words, also }
 }
 
 fn merge_counts(dst: &mut BTreeMap<String, u64>, src: &BTreeMap<String, u64>) {
@@ -1342,6 +1708,52 @@ mod tests {
 
     fn test_redactor() -> Redactor {
         Redactor::compile(&RedactionPolicy::default(), [7u8; 32]).unwrap()
+    }
+
+    #[test]
+    fn one_pass_finds_the_words_that_a_search_for_each_would_find() {
+        let redactor = test_redactor();
+        let search = &redactor.words;
+        assert!(search.words.len() < 128);
+        let check = |text: &str| {
+            let seen = search.look(text);
+            let lower = text.to_ascii_lowercase();
+            for (at, word) in search.words.iter().enumerate() {
+                let is_there = if word.in_any_case {
+                    lower.contains(word.text)
+                } else {
+                    text.contains(word.text)
+                };
+                assert_eq!(seen.words >> at & 1 == 1, is_there, "{word:?} in {text:?}");
+            }
+        };
+        let mut state = 7_u64;
+        let mut pick = |from: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(3);
+            (state >> 33) as usize % from
+        };
+        for word in &search.words {
+            check(word.text);
+            check(&word.text[1..]);
+            check(&word.text.to_ascii_uppercase());
+        }
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..=pick(6) {
+                let word = search.words[pick(search.words.len())].text;
+                let (from, to) = (pick(word.len()), pick(word.len()) + 1);
+                match pick(6) {
+                    0 | 1 => text.push_str(word),
+                    2 => text.push_str(&word[from..]),
+                    3 => text.push_str(&word[..to]),
+                    4 => text.push_str(&word.to_ascii_uppercase()),
+                    _ => text.push_str(["\n", "ü", " ", "x", "→"][pick(5)]),
+                }
+            }
+            check(&text);
+        }
     }
 
     #[test]

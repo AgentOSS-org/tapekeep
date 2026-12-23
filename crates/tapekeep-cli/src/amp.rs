@@ -4,7 +4,9 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -19,8 +21,10 @@ use tapekeep_harnesses::{
 use tapekeep_schema::HarnessKind;
 use tapekeep_spool::SourceCheckpoint;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::watch;
 
 use crate::ClientConfig;
+use crate::otlp_rx::locked;
 
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 pub(crate) const NOT_ANSWERED: &str =
@@ -139,6 +143,8 @@ pub(crate) struct AmpServer {
     allowed: Option<Vec<String>>,
     has_cleared: bool,
     has_stopper: bool,
+    last_words: Option<tokio::task::JoinHandle<()>>,
+    pub has_ended: Arc<Mutex<bool>>,
     pub is_watching: bool,
     pub status: AmpStatus,
 }
@@ -167,6 +173,8 @@ impl AmpServer {
             allowed: None,
             has_cleared: false,
             has_stopper: false,
+            last_words: None,
+            has_ended: Arc::default(),
             is_watching: false,
             status: AmpStatus {
                 failed,
@@ -177,7 +185,7 @@ impl AmpServer {
 
     // why: a large chat is read in one go, and nothing else hears a signal in the meantime
     pub fn stop_in_time(&mut self) {
-        if std::mem::replace(&mut self.has_stopper, true) {
+        if self.last_words.is_some() || std::mem::replace(&mut self.has_stopper, true) {
             return;
         }
         let folder = self.folder.clone();
@@ -187,6 +195,37 @@ impl AmpServer {
             clear_leftovers(&folder);
             std::process::exit(130);
         });
+    }
+
+    // why: reading a large log holds up its own task, and Ctrl+C has to work at once
+    pub fn stop_with(&mut self, last_words: String, at_end: impl FnOnce() + Send + 'static) {
+        let folder = self.folder.clone();
+        let has_ended = Arc::clone(&self.has_ended);
+        self.last_words = Some(tokio::spawn(async move {
+            told_to_stop().await;
+            // why: the import goes on until the program ends, and its lines must not follow the last words
+            {
+                let mut has_ended = locked(&has_ended);
+                *has_ended = true;
+                eprintln!("{last_words}");
+            }
+            clear_leftovers(&folder);
+            let _ = tokio::time::timeout(TIME_TO_STOP, tokio::task::spawn_blocking(at_end)).await;
+            std::process::exit(130);
+        }));
+    }
+
+    pub fn stop_as_before(&mut self) {
+        if let Some(task) = self.last_words.take() {
+            task.abort();
+        }
+    }
+
+    pub async fn stop_now(&mut self) -> ! {
+        if let Some(task) = self.last_words.take() {
+            let _ = task.await;
+        }
+        std::process::exit(130);
     }
 
     pub fn begin_round(&mut self, cfg: &ClientConfig) -> bool {
@@ -632,20 +671,51 @@ impl Drop for Family {
     }
 }
 
+// why: a Ctrl+C that comes between two waits must still be there for the next one
 pub(crate) async fn told_to_stop() {
-    let ctrl_c = tokio::signal::ctrl_c();
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut end) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = ctrl_c => {}
-                _ = end.recv() => {}
+    static TOLD: OnceLock<watch::Sender<bool>> = OnceLock::new();
+    let told = TOLD.get_or_init(|| {
+        let told = watch::Sender::new(false);
+        let (tell, stop) = (told.clone(), signal_to_stop());
+        tokio::spawn(async move {
+            stop.await;
+            tell.send_replace(true);
+        });
+        told
+    });
+    let _ = told.subscribe().wait_for(|told| *told).await;
+}
+
+#[cfg(unix)]
+fn signal_to_stop() -> impl Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    // why: these two listen from here on, and `tokio::signal::ctrl_c` only once somebody waits for it
+    let ctrl_c = signal(SignalKind::interrupt());
+    let end = signal(SignalKind::terminate());
+    async move {
+        match (ctrl_c, end) {
+            (Ok(mut ctrl_c), Ok(mut end)) => {
+                tokio::select! {
+                    _ = ctrl_c.recv() => {}
+                    _ = end.recv() => {}
+                }
             }
-            return;
+            _ => std::future::pending().await,
         }
     }
-    let _ = ctrl_c.await;
+}
+
+#[cfg(windows)]
+fn signal_to_stop() -> impl Future<Output = ()> {
+    let ctrl_c = tokio::signal::windows::ctrl_c();
+    async move {
+        match ctrl_c {
+            Ok(mut ctrl_c) => {
+                ctrl_c.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    }
 }
 
 fn in_one_line(said: &[u8]) -> String {

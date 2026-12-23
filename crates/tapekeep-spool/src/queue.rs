@@ -139,6 +139,62 @@ impl Queue {
         })
     }
 
+    pub fn position(&self, source_id: &str) -> Result<Option<SourceCheckpoint>, SpoolError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source_id, harness, path, dev_id, inode, header_blake3, byte_offset,
+                        line_num, last_rowid, last_updated_ts, snapshot_hash, mtime_ns, size_bytes
+                 FROM source_checkpoints WHERE source_id = ?1",
+                params![source_id],
+                |r| {
+                    Ok(SourceCheckpoint {
+                        source_id: r.get(0)?,
+                        harness: r.get(1)?,
+                        path: r.get(2)?,
+                        dev_id: r.get::<_, i64>(3)?.cast_unsigned(),
+                        inode: r.get::<_, i64>(4)?.cast_unsigned(),
+                        header_blake3: r.get(5)?,
+                        byte_offset: r.get::<_, i64>(6)?.cast_unsigned(),
+                        line_num: r.get::<_, i64>(7)?.cast_unsigned(),
+                        last_rowid: r.get(8)?,
+                        last_updated_ts: r.get(9)?,
+                        snapshot_hash: r.get(10)?,
+                        mtime_ns: r.get(11)?,
+                        size_bytes: r.get::<_, i64>(12)?.cast_unsigned(),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn next_row_without_server(
+        &self,
+        after: i64,
+    ) -> Result<Option<(i64, String, Vec<u8>)>, SpoolError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, source_path, payload FROM uploads
+                 WHERE server = '' AND id > ?1 ORDER BY id LIMIT 1",
+                params![after],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn for_each_row_without_server(
+        &self,
+        mut look: impl FnMut(BatchEnvelope),
+    ) -> Result<(), SpoolError> {
+        let mut after = 0;
+        while let Some((id, _, payload)) = self.next_row_without_server(after)? {
+            look(unpack(&payload)?);
+            after = id;
+        }
+        Ok(())
+    }
+
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }
@@ -560,6 +616,12 @@ fn save_position(tx: &Transaction<'_>, cp: &SourceCheckpoint) -> Result<(), rusq
             cp.mtime_ns,
             cp.size_bytes.cast_signed(),
         ],
+    )?;
+    // why: everything before this position is saved, and an older one of a repo list would send it again
+    tx.execute(
+        "DELETE FROM source_checkpoints
+         WHERE source_id > ?1 || '#' AND source_id < ?1 || '$' AND length(source_id) = length(?1) + 17",
+        params![cp.source_id],
     )?;
     Ok(())
 }

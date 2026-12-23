@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tapekeep_schema::UPGRADE_LOCK;
 use tapekeep_schema::own_server::{Life, ServerFile, life};
 
+use crate::first_run;
 use crate::onboarding::CliError;
 use crate::own_server::{OwnServer, is_address_taken, is_taken, own_server, read_health};
 use crate::quoting::{plist_string, systemd_word};
@@ -79,9 +80,12 @@ impl Places<'_> {
             if !is_taken(port) || is_ours().await {
                 return Ok(());
             }
-            let health = match http.get(&url).timeout(HEALTH_WAIT).send().await {
-                Ok(resp) => read_health(resp).await.unwrap_or_default(),
-                Err(_) => serde_json::Value::Null,
+            let answer = http.get(&url).timeout(HEALTH_WAIT).send().await.ok();
+            // why: a server that is just closing its port gives no answer
+            let is_silent = answer.is_none();
+            let health = match answer {
+                Some(resp) => read_health(resp).await.unwrap_or_default(),
+                None => serde_json::Value::Null,
             };
             if !is_taken(port) || is_ours().await {
                 return Ok(());
@@ -92,7 +96,7 @@ impl Places<'_> {
             let patience = match &file {
                 None if is_running => STOP_LIMIT,
                 Some(file) if is_running && file.address.port() == port => Duration::ZERO,
-                _ if is_lasting_server(&health) => LAST_MOMENT,
+                _ if is_silent || is_lasting_server(&health) => LAST_MOMENT,
                 _ => Duration::ZERO,
             };
             if began.elapsed() < patience {
@@ -224,13 +228,13 @@ pub(crate) fn give_up_on(child: &mut Child) {
 }
 
 fn end_process(pid: u32) {
-    let pid = pid.to_string();
-    let (program, args) = if cfg!(windows) {
-        ("taskkill", ["/F", "/PID", &pid])
-    } else {
-        ("kill", ["-TERM", "--", &pid])
-    };
-    let _ = Command::new(program).args(args).output();
+    // why: small Linux images have no program `kill`
+    #[cfg(unix)]
+    tapekeep_schema::own_server::ask_to_stop(pid);
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output();
 }
 
 pub(crate) async fn stop_server_of(http: &Client, db: &Path) -> Result<Option<u32>, CliError> {
@@ -265,7 +269,7 @@ impl Patience {
     pub async fn is_over(&mut self, http: &Client, db: &Path, port: u16) -> bool {
         let waited = self.began.elapsed();
         if waited > START_NOTICE && !self.is_told {
-            eprintln!("The server is still starting. Waiting up to a minute for it.");
+            first_run::say("The server is still starting. Waiting up to a minute for it.");
             self.is_told = true;
         }
         if !answers_without_a_name(http, db, port).await {
@@ -310,7 +314,7 @@ pub(crate) async fn service_starts(
         let own = own_server(http, db).await;
         if own.is_some_and(|own| own.is_on(port)) {
             if upgrading {
-                eprintln!("The archive is upgraded.");
+                first_run::say("The archive is upgraded.");
             }
             return ServiceStart::Up;
         }
@@ -321,8 +325,8 @@ pub(crate) async fn service_starts(
             asked = Instant::now();
         }
         if !upgrading && is_upgrading(db) {
-            eprintln!(
-                "The archive is being upgraded, this can take a few minutes. The server answers when that is finished."
+            first_run::say(
+                "The archive is being upgraded, this can take a few minutes. The server answers when that is finished.",
             );
             upgrading = true;
         }

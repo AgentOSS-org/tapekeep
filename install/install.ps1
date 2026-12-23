@@ -129,7 +129,7 @@ if ($Uninstall) {
   }
   if ($PurgeData) {
     Remove-DataDir (Get-DataDir $env:XDG_CONFIG_HOME ".config") "config.toml" '^client_id = "cli_[0-9A-Za-z]+"' @("redact.toml", "traceignore", "config.toml.new-*")
-    Remove-DataDir (Get-DataDir $env:XDG_STATE_HOME ".local/state") "redact-placeholder.key" '^[0-9a-f]{64}$' @("allowlist-stops.json", "amp-chats*", "client.db*", "closed-folders.json", "collector.lock", "import.lock", "local-archive.db*", "last-poll-errors.json", "tapekeepd.log", "tapekeepd.pid", "traceignore-left-out.json", "up.lock")
+    Remove-DataDir (Get-DataDir $env:XDG_STATE_HOME ".local/state") "redact-placeholder.key" '^[0-9a-f]{64}$' @("allowlist-stops.json", "amp-chats*", "client.db*", "closed-folders.json", "collector.lock", "import.lock", "local-archive.db*", "last-poll-errors.json", "older-chats.json", "tapekeepd.log", "tapekeepd.pid", "traceignore-left-out.json", "up.lock")
   } else {
     Write-Host "Left config and archive data in place (pass -PurgeData to remove them)."
   }
@@ -139,6 +139,166 @@ if ($Uninstall) {
   }
   if (-not $script:Removed) { Write-Host "Nothing to remove: no $Slug install found in $BinDir." }
   exit 0
+}
+
+# why: the check of a release and scripts run without a person, and nothing may wait for an answer there
+function Test-PersonIsHere {
+  if ($NoRunDemo -or $env:CI -or $env:NO_COLOR -or $env:TERM -eq "dumb") { return $false }
+  if ($Host.Name -ne "ConsoleHost" -or -not [Environment]::UserInteractive) { return $false }
+  if (@([Environment]::GetCommandLineArgs()) -match "^-noni") { return $false }
+  try { return -not ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected) } catch { return $false }
+}
+
+$Look = @{ On = $false; Cassette = $false; Row = 0; Width = 0; Label = $Slug; Cursor = $true; Progress = $global:ProgressPreference }
+
+# why: Windows PowerShell 5.1 reads a script without a mark as ANSI, so every other sign is written as its number
+function Start-Look {
+  $Look.On = $true
+  $Look.Utf8 = [bool]$env:WT_SESSION -or [Environment]::OSVersion.Platform -ne "Win32NT"
+  if ($Look.Utf8) {
+    $Look.Ok = [string][char]0x2713
+    $Look.Tape = [string][char]0x2501
+    $Look.Empty = [string][char]0x254C
+    $Look.Reels = @(0x25D0, 0x25D3, 0x25D1, 0x25D2) | ForEach-Object { [string][char]$_ }
+    $Look.Done = [string][char]0x25C9
+  } else {
+    $Look.Ok = "ok"
+    $Look.Tape = "="
+    $Look.Empty = "-"
+    $Look.Reels = @("(|)", "(/)", "(-)", "(\)")
+    $Look.Done = "(o)"
+  }
+  $global:ProgressPreference = "SilentlyContinue"
+  try {
+    $Look.Width = [Console]::WindowWidth
+    $Look.Cassette = $Look.Width -ge 60 -and [Console]::WindowHeight -ge 14
+    [Console]::CursorVisible = $false
+  } catch { $Look.Cassette = $false }
+  Write-Host ""
+  if (-not $Look.Cassette) { return }
+  $tagline = if ($Look.Width -ge 72) { "your AI coding sessions, kept and searchable" } else { "" }
+  if ($Look.Utf8) {
+    $line = [string][char]0x2500
+    Write-Host ("  " + [char]0x256D + $line * 15 + [char]0x256E)
+    Write-Host ""
+    Write-Host ("  " + [char]0x2570 + $line * 2 + [char]0x2572 + "_" * 9 + [char]0x2571 + $line * 2 + [char]0x256F + "   ") -NoNewline
+  } else {
+    Write-Host "  .-----------------."
+    Write-Host ""
+    Write-Host "  '---\_________/---'   " -NoNewline
+  }
+  Write-Host $tagline -ForegroundColor DarkGray
+  Write-Host ""
+  $Look.Row = 3
+  Show-Reels 0 0
+}
+
+function Write-Blue([string]$Text) {
+  if ($Look.Utf8) { Write-Host "$([char]27)[38;5;27m$Text$([char]27)[0m" -NoNewline } else { Write-Host $Text -NoNewline -ForegroundColor Cyan }
+}
+
+function Show-Reels([int]$Turn, [int]$Filled) {
+  if (-not $Look.Cassette) { return }
+  try {
+    if ([Console]::WindowWidth -ne $Look.Width) { $Look.Cassette = $false; return }
+    $below = [Console]::CursorTop
+    $column = [Console]::CursorLeft
+    [Console]::SetCursorPosition(0, $below - $Look.Row)
+    $wall = if ($Look.Utf8) { [string][char]0x2502 } else { "|" }
+    $gap = if ($Look.Utf8) { "  " } else { " " }
+    $reel = if ($Turn -lt 0) { $Look.Done } else { $Look.Reels[$Turn % 4] }
+    Write-Host "  $wall$gap" -NoNewline
+    Write-Blue "$reel $($Look.Tape * $Filled)"
+    Write-Host ($Look.Empty * (7 - $Filled)) -NoNewline -ForegroundColor DarkGray
+    Write-Blue " $reel"
+    Write-Host "$gap$wall   $($Look.Label)" -NoNewline
+    [Console]::SetCursorPosition($column, $below)
+  } catch { $Look.Cassette = $false }
+}
+
+function Clear-Doing {
+  if ($Look.On) { Write-Host ("`r" + " " * 40 + "`r") -NoNewline }
+}
+
+function Write-Tick([string]$What, [string]$More) {
+  if (-not $Look.On) { return }
+  Clear-Doing
+  Write-Host "  " -NoNewline
+  Write-Host $Look.Ok -NoNewline -ForegroundColor Green
+  Write-Host (" " + $What.PadRight(12)) -NoNewline
+  Write-Host $More -ForegroundColor DarkGray
+  $Look.Row++
+}
+
+function Stop-Look {
+  if (-not $Look.On) { return }
+  Clear-Doing
+  $Look.On = $false
+  $global:ProgressPreference = $Look.Progress
+  try { [Console]::CursorVisible = $true } catch { return }
+}
+
+# why: the download runs beside the script, because PowerShell can't draw while Invoke-WebRequest works
+function Get-File([string]$Uri, [string]$OutFile, [string]$Doing) {
+  if (-not $Look.On) {
+    # why: Windows PowerShell 5.1 redraws its progress bar for every small piece, which makes the download take seconds longer
+    $ProgressPreference = "SilentlyContinue"
+    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
+    return
+  }
+  Clear-Doing
+  Write-Host "  $Doing" -NoNewline -ForegroundColor DarkGray
+  $state = [hashtable]::Synchronized(@{ Total = 0; Error = $null })
+  $worker = [PowerShell]::Create()
+  try {
+    [void]$worker.AddScript({
+      param($Uri, $OutFile, $State)
+      $ErrorActionPreference = "Stop"
+      $ProgressPreference = "SilentlyContinue"
+      try {
+        if ($OutFile -like "*.zip") {
+          try {
+            $head = Invoke-WebRequest -UseBasicParsing -Method Head -Uri $Uri
+            $State.Total = [long]("$($head.Headers['Content-Length'])")
+          } catch { $State.Total = 0 }
+        }
+        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
+      } catch { $State.Error = $_.Exception.Message }
+    }).AddArgument($Uri).AddArgument($OutFile).AddArgument($state)
+    $running = $worker.BeginInvoke()
+    $turn = 0
+    $filled = 0
+    while (-not $running.IsCompleted) {
+      if ($state.Total -gt 0 -and (Test-Path -LiteralPath $OutFile)) {
+        $filled = [Math]::Min(6, [Math]::Floor((Get-Item -LiteralPath $OutFile).Length * 6 / $state.Total))
+      }
+      Show-Reels $turn $filled
+      $turn++
+      [void]$running.AsyncWaitHandle.WaitOne(200)
+    }
+    [void]$worker.EndInvoke($running)
+  } finally {
+    $worker.Dispose()
+  }
+  if ($state.Error) { throw "$Uri could not be downloaded: $($state.Error)" }
+}
+
+function Read-Yes([string]$Question) {
+  try {
+    while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
+    $answer = Read-Host "  $Question [Y/n]"
+  } catch { return $false }
+  return $null -ne $answer -and $answer.Trim() -match "^(y|yes)?$"
+}
+
+# why: `up` makes this computer's own archive the target, which would take somebody away from their team
+function Get-TeamServer {
+  $config = Join-Path (Get-DataDir $env:XDG_CONFIG_HOME ".config") "config.toml"
+  if (-not (Test-PlainFile $config)) { return $null }
+  foreach ($line in @(Get-Content -LiteralPath $config)) {
+    if ($line -match '^server_url = "(.*)"$' -and $Matches[1] -notlike "http://127.0.0.1:*") { return $Matches[1] }
+  }
+  return $null
 }
 
 $sshKeygen = Get-Command ssh-keygen -ErrorAction SilentlyContinue
@@ -154,10 +314,20 @@ foreach ($b in $WindowsBins) {
 }
 Assert-NotRunning
 
+$startNow = $false
 $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("$Slug-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
 function Verify-SshSig([string]$DataFile, [string]$SigFile, [string]$SignersFile) {
+  # why: Start-Process can add a newline to the signed bytes on Unix
+  if ($PSVersionTable.PSVersion -ge [version]"7.4") {
+    Get-Content -LiteralPath $DataFile -AsByteStream -Raw |
+      & $sshKeygen.Source -Y verify -f $SignersFile -I $SignerIdentity -n $SignNamespace -s $SigFile > "$SigFile.out" 2> "$SigFile.err"
+    if ($LASTEXITCODE -ne 0) {
+      throw "OpenSSH signature verification failed for ${DataFile}: $(Get-Content -Raw -LiteralPath "$SigFile.err")"
+    }
+    return
+  }
   # why: piping through .NET puts a byte order mark first when the console uses UTF-8, and the signature then never matches
   $opts = @{
     FilePath = $sshKeygen.Source
@@ -175,12 +345,13 @@ function Verify-SshSig([string]$DataFile, [string]$SigFile, [string]$SignersFile
 try {
   $SignersFile = Join-Path $WorkDir "allowed_signers"
   Set-Content -Path $SignersFile -Value $AllowedSigners -Encoding Ascii
+  if (Test-PersonIsHere) { Start-Look }
 
   if ($Version -eq "latest") {
     $RelJson = Join-Path $WorkDir "releases.json"
     $RelSig = Join-Path $WorkDir "releases.json.sig"
-    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/releases.json" -OutFile $RelJson
-    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/releases.json.sig" -OutFile $RelSig
+    Get-File "$BaseUrl/releases.json" $RelJson "looking for the newest version"
+    Get-File "$BaseUrl/releases.json.sig" $RelSig "looking for the newest version"
     Verify-SshSig $RelJson $RelSig $SignersFile
     $doc = Get-Content -Raw $RelJson | ConvertFrom-Json
     $Version = $doc.latest
@@ -196,12 +367,16 @@ try {
   $SumsSig = Join-Path $WorkDir "SHA256SUMS.sig"
   $ArchiveFile = Join-Path $WorkDir $Archive
 
-  Write-Host "Downloading $Archive ($Version) from $BaseUrl..."
-  Invoke-WebRequest -UseBasicParsing -Uri "$RelUrl/SHA256SUMS" -OutFile $SumsFile
-  Invoke-WebRequest -UseBasicParsing -Uri "$RelUrl/SHA256SUMS.sig" -OutFile $SumsSig
-  Invoke-WebRequest -UseBasicParsing -Uri "$RelUrl/$Archive" -OutFile $ArchiveFile
+  $Look.Label = "$Slug $($Version.TrimStart("v"))"
+  if (-not $Look.On) { Write-Host "Downloading $Archive ($Version) from $BaseUrl..." }
+  Get-File "$RelUrl/SHA256SUMS" $SumsFile "downloading"
+  Get-File "$RelUrl/SHA256SUMS.sig" $SumsSig "downloading"
+  Get-File "$RelUrl/$Archive" $ArchiveFile "downloading"
+  Show-Reels 0 6
+  Write-Tick "downloaded" "$([Math]::Floor((Get-Item -LiteralPath $ArchiveFile).Length / 1000000)) MB from $($BaseUrl -replace '^https?://', '')"
 
   Verify-SshSig $SumsFile $SumsSig $SignersFile
+  Write-Tick "signature" "signed by $SignerIdentity"
 
   $ExpectedSha = $null
   foreach ($line in Get-Content $SumsFile) {
@@ -217,13 +392,18 @@ try {
   if ($ActualSha -ne $ExpectedSha) {
     throw "SHA-256 mismatch for $Archive (expected $ExpectedSha, got $ActualSha)."
   }
+  Write-Tick "checksum" "matches the signed list"
 
   $UnpackDir = Join-Path $WorkDir "unpack"
   Expand-Archive -Path $ArchiveFile -DestinationPath $UnpackDir -Force
   New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
   $previous = @()
-  if (Test-Path -LiteralPath $Receipt) { $previous = @(Get-Content -LiteralPath $Receipt | Where-Object { $_ -notlike "# $Slug-receipt*" }) }
+  $oldVersion = $null
+  if (Test-Path -LiteralPath $Receipt) {
+    $previous = @(Get-Content -LiteralPath $Receipt | Where-Object { $_ -notlike "# $Slug-receipt*" })
+    $oldVersion = "$(@(Get-Content -LiteralPath $Receipt -TotalCount 1))" -replace "^# $Slug-receipt v1 ", ""
+  }
   $current = @()
   foreach ($b in $WindowsBins) {
     $src = Join-Path $UnpackDir $b
@@ -243,19 +423,54 @@ try {
     $newPath = if ($userPath) { "$userPath;$BinDir" } else { $BinDir }
     [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     $pathLine = @("# path-added")
-    Write-Host "Added $BinDir to your user PATH."
+    if (-not $Look.On) { Write-Host "Added $BinDir to your user PATH." }
   }
+  $pathBefore = $env:Path
   if ($env:Path -split ";" -notcontains $BinDir) { $env:Path = "$env:Path;$BinDir" }
   Set-Content -LiteralPath $Receipt -Value (@($header) + $pathLine + $current) -Encoding Ascii
 
-  Write-Host "Verified OpenSSH signature + SHA-256 and installed $Slug $Version into $BinDir"
-  if (-not $NoRunDemo) {
-    & (Join-Path $BinDir "$Slug.exe") --version
-    Write-Host "`nNext steps:"
-    Write-Host "  $Slug audit              # read-only local scan (0 bytes uploaded)"
-    Write-Host "  $Slug up                 # start local vault + watcher (keep this window open)"
-    Write-Host "  $Slug demo               # try an ephemeral seeded team demo"
+  if ($Look.On) {
+    $said = "$(& (Join-Path $BinDir "$Slug.exe") --version 2>&1)"
+    if ($LASTEXITCODE -ne 0) { throw "$Slug $Version is installed but does not start: $said" }
+    Show-Reels -1 7
+    if (-not $oldVersion) {
+      Write-Tick "installed" "$Slug and ${Slug}d in $BinDir"
+    } elseif ($oldVersion -eq $Version) {
+      Write-Tick "installed" "$($Version.TrimStart("v")) again in $BinDir"
+    } else {
+      Write-Tick "updated" "from $($oldVersion.TrimStart("v")) to $($Version.TrimStart("v")) in $BinDir"
+    }
+    # why: a PowerShell that was started from cmd ends after the install, and its window keeps the old PATH
+    $isPassing = [bool](@([Environment]::GetCommandLineArgs()) -match "^[-/](c|command|f|file|e|ec|enc|encodedcommand)$")
+    if ($isPassing -and $env:Path -ne $pathBefore) {
+      Write-Tick "PATH" "open a new window, this one doesn't know $Slug yet"
+    } elseif ($pathLine -and -not $oldVersion) {
+      Write-Tick "PATH" "new windows find $Slug"
+    }
+    Stop-Look
+    Write-Host ""
+    $joined = Get-TeamServer
+    if ($oldVersion) {
+      Write-Host "  To start it again, as before: $Slug up (or $Slug watch for a team)`n"
+    } elseif ($joined) {
+      Write-Host "  This computer is set up for $joined already.`n`n  To see how it is doing:  $Slug status`n"
+    } elseif (Read-Yes "Start Tapekeep now?") {
+      $startNow = $true
+    } else {
+      Write-Host "`n  Next step:  $Slug up`n"
+    }
+  } else {
+    Write-Host "Verified OpenSSH signature + SHA-256 and installed $Slug $Version into $BinDir"
+    if (-not $NoRunDemo) {
+      & (Join-Path $BinDir "$Slug.exe") --version
+      Write-Host "`nNext steps:"
+      Write-Host "  $Slug audit              # read-only local scan (0 bytes uploaded)"
+      Write-Host "  $Slug up                 # start local vault + watcher (keep this window open)"
+      Write-Host "  $Slug demo               # try an ephemeral seeded team demo"
+    }
   }
 } finally {
+  Stop-Look
   Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
 }
+if ($startNow) { & (Join-Path $BinDir "$Slug.exe") up }

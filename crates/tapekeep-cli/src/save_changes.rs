@@ -142,6 +142,9 @@ fn merged(
         token: changed!(token),
         read_token: changed!(read_token),
         local_archive: changed!(local_archive),
+        older_archive: changed!(older_archive),
+        older_port: changed!(older_port),
+        send_from: changed!(send_from),
         capture_all_repos: changed!(capture_all_repos),
         allowed_repos: list!(allowed_repos),
         workspace_roots: list!(workspace_roots),
@@ -165,6 +168,9 @@ fn merged(
         out.token.clone_from(&whole.token);
         out.read_token.clone_from(&whole.read_token);
         out.local_archive.clone_from(&whole.local_archive);
+        out.older_archive.clone_from(&whole.older_archive);
+        out.older_port = whole.older_port;
+        out.send_from = whole.send_from;
         out.capture_all_repos = whole.capture_all_repos;
         out.allowed_repos.clone_from(&whole.allowed_repos);
     }
@@ -249,6 +255,27 @@ mod tests {
         let kept = merged(&own, &with_folder, &to_b, Server::AsSaved);
         assert_eq!(pair(&kept), b);
         assert_eq!(kept.harness_dirs, with_folder.harness_dirs);
+    }
+
+    #[test]
+    fn the_border_stays_with_the_server_whoever_saves_last() {
+        let own = team("http://127.0.0.1:8273", "own");
+        let mut joined = team("https://team.example", "t");
+        joined.older_archive = Some("/data/archive.db".into());
+        joined.older_port = Some(8273);
+        joined.send_from = Some(chrono::Utc::now());
+        let mut with_repo = own.clone();
+        with_repo.allowed_repos.push("acme/web".into());
+        for (after, now, server) in [
+            (&joined, &with_repo, Server::Chosen),
+            (&with_repo, &joined, Server::AsSaved),
+        ] {
+            let out = merged(&own, after, now, server);
+            assert_eq!(pair(&out), pair(&joined));
+            assert_eq!(out.send_from, joined.send_from);
+            assert_eq!(out.older_archive, joined.older_archive);
+            assert_eq!(out.older_port, joined.older_port);
+        }
     }
 
     #[test]

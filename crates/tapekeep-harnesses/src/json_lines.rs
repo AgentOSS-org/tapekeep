@@ -11,6 +11,7 @@ use tapekeep_schema::{
 
 use crate::otlp;
 pub use crate::otlp::{OtlpMemory, Recall, Remembered, Unreadable};
+use crate::otlp_border::Told;
 use crate::parsers::{
     compact_preview, exit_code, extract_file_touches, extract_generic_usage, truncate_chars,
 };
@@ -47,6 +48,9 @@ pub struct JsonLines {
     pub skipped: Vec<SkippedLine>,
     pub held_back: usize,
     pub untimed: usize,
+    border: Option<DateTime<Utc>>,
+    pub older: usize,
+    pub older_chats: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -54,6 +58,7 @@ struct OpenSession {
     upsert: SessionUpsert,
     last_time: Option<DateTime<Utc>>,
     seq: i64,
+    has_begun: bool,
     repeats: HashMap<String, usize>,
     tool_names: HashMap<String, String>,
     left_allowed_repos: bool,
@@ -94,7 +99,15 @@ impl JsonLines {
             skipped: Vec::new(),
             held_back: 0,
             untimed: 0,
+            border: None,
+            older: 0,
+            older_chats: HashSet::new(),
         }
+    }
+
+    pub fn written_since(mut self, border: Option<DateTime<Utc>>) -> Self {
+        self.border = border;
+        self
     }
 
     pub fn unless_logged(mut self, has_log: HasLog) -> Self {
@@ -103,6 +116,8 @@ impl JsonLines {
     }
 
     pub fn remembering(mut self, recall: Recall) -> Self {
+        let nanos = self.border.and_then(|t| t.timestamp_nanos_opt());
+        self.otlp.border = nanos.and_then(|n| u64::try_from(n).ok());
         self.otlp.start(recall);
         self
     }
@@ -175,6 +190,19 @@ impl JsonLines {
         }
         for message in telemetry.messages {
             let (harness, id) = (message.harness, message.session_id);
+            match message.told {
+                Told::New => {}
+                Told::Repeated => {
+                    self.repeated += 1;
+                    continue;
+                }
+                Told::Older => {
+                    self.older += 1;
+                    let uid = derive_session_uid(&self.namespace, harness, &id);
+                    self.older_chats.insert(uid);
+                    continue;
+                }
+            }
             let from_log = &mut self.from_log;
             if harness != HarnessKind::Otlp
                 && *from_log
@@ -221,11 +249,19 @@ impl JsonLines {
         if open.upsert.repo_slug.is_none() {
             open.upsert.repo_slug = repo;
         }
-        open.upsert.started_at = match open.last_time {
-            Some(_) => open.upsert.started_at.min(time),
-            None => time,
-        };
         open.last_time = Some(time);
+        let role = fields.role();
+        let mut parts = message_parts(fields, role, &mut open.tool_names);
+        if self.border.is_some_and(|border| time < border) {
+            self.older += 1;
+            self.older_chats.insert(session_uid);
+            return;
+        }
+        open.upsert.started_at = match open.has_begun {
+            true => open.upsert.started_at.min(time),
+            false => time,
+        };
+        open.has_begun = true;
 
         let model = fields.text(&["model"]);
         if model.is_some() {
@@ -234,8 +270,6 @@ impl JsonLines {
         if let Some(branch) = fields.text(&["git_branch"]) {
             open.upsert.git_branch = Some(branch);
         }
-        let role = fields.role();
-        let mut parts = message_parts(fields, role, &mut open.tool_names);
         if open.upsert.title.is_none() {
             open.upsert.title = fields.text(&["title"]);
         }
@@ -309,6 +343,7 @@ impl OpenSession {
             upsert,
             last_time: None,
             seq: 0,
+            has_begun: false,
             repeats: HashMap::new(),
             tool_names: HashMap::new(),
             left_allowed_repos: false,

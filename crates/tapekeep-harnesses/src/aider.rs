@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,13 +51,15 @@ pub(crate) fn poll_history(
         sessions: Vec::new(),
         events: Vec::new(),
         current: None,
+        undated: HashSet::new(),
     };
     let waiting = reader.read(&raw, quiet);
     let mut out = only_new(source, prev, &ident, &raw, reader.sessions, reader.events);
+    out.undated = reader.undated;
     if waiting && let Some(cp) = &mut out.next_checkpoint {
         cp.mtime_ns = 0;
     }
-    Ok(out)
+    Ok(out.mark_retelling())
 }
 
 pub(crate) fn is_quiet(path: &Path, at_least: Duration) -> bool {
@@ -281,6 +283,7 @@ struct OpenSession {
     uid: String,
     external_id: String,
     now: DateTime<Utc>,
+    is_dated: bool,
     ends: Option<DateTime<Utc>>,
     model: Option<String>,
     index: usize,
@@ -297,6 +300,7 @@ struct HistoryReader<'a> {
     seen_labels: HashMap<String, u32>,
     sessions: Vec<SessionUpsert>,
     events: Vec<EventRecord>,
+    undated: HashSet<String>,
     current: Option<OpenSession>,
 }
 
@@ -347,10 +351,16 @@ impl HistoryReader<'_> {
         if *times > 1 {
             external_id = format!("{external_id}#{times}");
         }
+        let uid = derive_session_uid(self.namespace, HarnessKind::Aider, &external_id);
+        let told_start = local_time(label, SECONDS);
+        if told_start.is_none() {
+            self.undated.insert(uid.clone());
+        }
         self.current = Some(OpenSession {
-            uid: derive_session_uid(self.namespace, HarnessKind::Aider, &external_id),
+            uid,
             external_id,
-            now: local_time(label, SECONDS).unwrap_or_else(Utc::now),
+            now: told_start.unwrap_or_else(Utc::now),
+            is_dated: false,
             ends,
             model: None,
             index: self.sessions.len(),
@@ -406,7 +416,13 @@ impl HistoryReader<'_> {
                 .count();
             self.typed.drain(..=i + repeats);
         }
+        if let Some(open) = self.current.as_mut() {
+            open.is_dated = found.is_some();
+        }
         self.push(EventKind::UserMsg, "user", text, None, None);
+        if let Some(open) = self.current.as_mut() {
+            open.is_dated = false;
+        }
     }
 
     fn reply(&mut self, text: &str) {
@@ -488,6 +504,9 @@ impl HistoryReader<'_> {
         open.count += 1;
         let place = format!("aider:{}:{}", open.count, blake3_hex(text.as_bytes()));
         let event_uid = derive_event_uid(&open.uid, &place);
+        if !open.is_dated {
+            self.undated.insert(event_uid.clone());
+        }
         let files_touched = text
             .strip_prefix("Applied edit to ")
             .filter(|_| event_kind == EventKind::Meta)

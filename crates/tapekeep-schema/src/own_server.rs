@@ -174,6 +174,16 @@ pub fn life(db: &Path) -> Life {
     }
 }
 
+#[cfg(unix)]
+pub fn ask_to_stop(pid: u32) {
+    use rustix::process::{Pid, Signal, kill_process};
+    // why: 0 and negative numbers stand for whole groups of programs
+    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0);
+    if let Some(pid) = pid.and_then(Pid::from_raw) {
+        let _ = kill_process(pid, Signal::TERM);
+    }
+}
+
 pub fn random_hex() -> io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;

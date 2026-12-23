@@ -1,0 +1,264 @@
+# Tapekeep guide
+
+[Quick start](../README.md) · [Search and export](#search-and-export) · [Supported tools](#supported-coding-tools) · [JSONL](#import-your-own-sessions) · [OpenTelemetry](#collect-opentelemetry) · [Build from source](#build-from-source)
+
+## Excluding sessions
+
+**Use 1.0.0 locally.** Connecting or signing in to a team server can share older sessions and sessions from other repositories. [See known issues](../CHANGELOG.md#known-issues).
+
+Run `tapekeep audit` to check local logs for possible secrets and expiring chats. This leaves the files in place and sends nothing to a server. On a fresh setup, `tapekeep up` starts importing existing sessions from all repositories.
+
+### Skip folders
+
+Before collecting sessions, create a `.traceignore` file. For example, add these lines to `~/.traceignore` to skip any folder named `secret` under your home directory and the folder `~/clients/acme`.
+
+```gitignore
+secret
+/clients/acme/
+```
+
+- Tapekeep checks the session's working directory and every parent, including directories above the repository. A matching rule excludes the session. If a file is unreadable, Tapekeep skips that directory and reports the file in `tapekeep status`.
+- Rules ignore case. Use `clients/acme` to match at any depth, `/clients/acme/` to start at the directory containing the file, or `*` to skip everything below it. A leading `!` cannot undo an exclusion.
+- Rules leave existing archive entries in place. Explicit imports through `tapekeep ingest` and OpenTelemetry bypass `.traceignore`.
+
+### Choose repositories
+
+Use `tapekeep init` to choose repositories for `tapekeep watch`. By default, `watch` skips untracked repositories and repositories outside your list. Use `--all-repos` to include all repositories. Folder exclusions still apply.
+
+With a repository list, Tapekeep skips work outside repositories. The first time a session enters an unlisted repository, collection stops for the rest of the session because later replies could quote private material. Run `tapekeep status` to see the repository and the command to allow it and resume collection.
+
+Tapekeep relies on logged working directories. A command such as `cat /other/repo/file` can still appear in the archive when run from an allowed directory. Start Codex inside your project because it usually reports its starting directory.
+
+## Running locally
+
+Open the [console](http://127.0.0.1:7620/sessions) after starting `tapekeep up`. Recent sessions appear first while older ones load. Leave the terminal open while you work. **Ctrl+C** stops collection and preserves your archive. On Linux and macOS, `tapekeep up --background` runs the archive and collector as user services.
+
+For missing sessions, check `tapekeep status` for exclusions and run `tapekeep doctor` for diagnostics. If the shell cannot find `tapekeep` after installation, open a new terminal.
+
+## Search and export
+
+With the archive running, open a second terminal.
+
+```sh
+tapekeep search --harness claude-code --json
+tapekeep failures --limit 10 --json
+tapekeep export --format parquet --out ./traces.parquet
+```
+
+You can search full prompts and replies. For tool output, search and Parquet include the first 512 characters for Claude Code and Codex and the first 2,048 for Cline. To see the rest, open the console or run `tapekeep show --raw`. JSONL and `raw-bundle` exports include the full saved output.
+
+Tapekeep redacts recognized secrets locally. Review exports before sharing. Prompts, paths, code and unrecognized credentials can still be private.
+
+### Connect an agent
+
+Follow the [agent guide](../AGENT_GUIDE.md) for setup. To start the MCP bridge over standard input and output, use your local token.
+
+```sh
+tapekeep mcp --url http://127.0.0.1:7620 --token "$TAPEKEEP_TOKEN"
+```
+
+The server also supports Streamable HTTP at `/mcp`. The tools are `search_traces`, `get_trace`, `top_failures`, `trace_stats`, `export_slice` and `send_feedback`. Feedback is off by default.
+
+### Query the HTTP API
+
+The server publishes its OpenAPI 3.1 schema at `/v1/openapi.json`. This example lists up to 20 sessions.
+
+```sh
+curl -H "Authorization: Bearer $TAPEKEEP_TOKEN" \
+  -H "X-Tapekeep-Protocol: 1" \
+  "http://127.0.0.1:7620/v1/sessions?limit=20"
+```
+
+## Supported coding tools
+
+Tapekeep reads local files from 12 harnesses. Fetching remote Amp threads requires permission. Use [JSONL](#import-your-own-sessions) or [OpenTelemetry](#collect-opentelemetry) to import sessions from another agent.
+
+### Claude Code
+
+`~/.claude/projects/<cwd>/*.jsonl` and `subagents/`
+
+The reader counts repeated streaming usage once per `message.id`. Automatic context compression calls are absent from token and cost totals. Claude Code normally removes logs after 30 days. Run `tapekeep audit` to find sessions nearing expiry.
+
+### OpenAI Codex CLI
+
+`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
+
+Tapekeep calculates usage from differences between cumulative token totals. Version 1.0.0 skips logs from Codex CLI 0.31 and earlier.
+
+### Cursor and Grok Build desktop
+
+`globalStorage/state.vscdb`
+
+The desktop app kept the same chat folder after its rename. Tapekeep opens SQLite read-only and reads up to 128 rows at a time so checkpoints can proceed. It recovers after `VACUUM`. Avoid copying or locking this live database. Cursor sometimes omits token counts or reports the model as `default`.
+
+### GitHub Copilot
+
+- CLI logs live in `~/.copilot/session-state/*/events.jsonl`.
+- VS Code stores chats in `workspaceStorage/*/chatSessions/*.{jsonl,json}` and recent subagent transcripts in `workspaceStorage/*/GitHub.copilot-chat/transcripts/*.jsonl`.
+
+Tapekeep replays changes to recover replies, tool results, exit codes and tokens. VS Code classic chat keeps input tokens only for the last request per prompt, so the total can be low. Default mode keeps full counts. VS Code omits subagent token counts and retains transcripts of intermediate replies for about 20 recent chats per workspace.
+
+### OpenCode
+
+Tapekeep reads changes from `opencode.db` using a read-only SQLite connection.
+
+### Gemini CLI
+
+`~/.gemini/tmp/<hash>/chats/session-*.{jsonl,json}`
+
+Tapekeep records new messages when a file changes. It also checks the folder in `GEMINI_CLI_HOME` and the macOS sandbox at `~/.cache/.gemini`.
+
+### Cline, Roo Code and Kilo Code
+
+Tapekeep reads current and legacy tasks in `~/.cline/data/sessions/*` and `{claude-dev,roo-cline,kilo-code}/tasks/*`, plus Kilo CLI's `kilo.db`.
+
+### Pi Coding Agent
+
+`~/.pi/agent/sessions/--<path>--/*.jsonl`
+
+Tapekeep uses `parentId` to keep track of forks.
+
+### Amp
+
+`tapekeep up` asks once before using your signed-in `amp threads export` to fetch threads created on this computer. If you agree, Tapekeep fetches at startup and then every five minutes when there are changes. Switch this on or off with `tapekeep amp on` or `tapekeep amp off`. Tapekeep reads older local files at `~/.local/share/amp/threads/T-*.json` without that network permission.
+
+### Goose
+
+Tapekeep reads `~/.local/share/goose/sessions/sessions.db` in small, read-only batches and follows older `*.jsonl` files.
+
+### Grok in the terminal
+
+- Grok 1 writes `~/.grok/sessions/<folder>/<id>/updates.jsonl`.
+- Grok 2 writes `~/.grok/agent-host/sessions/<id>/session.sqlite`.
+
+Tapekeep reads prompts, replies, thinking, tool results, exit codes and tokens per prompt. It links helpers to their parent chats, saves copied fork history once and keeps a Grok 1 chat continued in Grok 2 together.
+
+### Antigravity
+
+`~/.gemini/antigravity{-cli,}/brain/<id>/.system_generated/logs/transcript_full.jsonl`
+
+Tapekeep reads the working directory, title and parent from `conversations/<id>.db` and `conversation_summaries.db`. A `/fork` transcript begins at the fork. Earlier messages remain in the original chat and the two chats stay separate.
+
+### Unsupported tools
+
+Windsurf stores Cascade chats in `~/.codeium/windsurf/cascade/*.pb`. Tapekeep cannot read that format. `tapekeep discover` reports it as unsupported.
+
+## Import your own sessions
+
+Save the messages from your agent or script as JSON Lines in `sessions.jsonl`. This sample shows a user prompt, a tool call and the tool's reply.
+
+```jsonl
+{"session_id":"run-42","timestamp":"2026-12-20T10:00:00Z","repo_slug":"github.com/acme/api","role":"user","content":"Fix the parser"}
+{"session_id":"run-42","timestamp":"2026-12-20T10:00:05Z","role":"assistant","model":"my-model","content":"Looking.","tool_calls":[{"id":"c1","name":"Read","input":{"path":"src/parser.rs"}}],"usage":{"input_tokens":900,"output_tokens":40}}
+{"session_id":"run-42","timestamp":"2026-12-20T10:00:06Z","role":"tool","tool_call_id":"c1","name":"Read","content":"fn parse() {}"}
+```
+
+With the archive running, import the file.
+
+```bash
+tapekeep ingest --flush < sessions.jsonl
+```
+
+| Field | Meaning |
+|---|---|
+| `session_id` | Lines with the same ID form one session. |
+| `timestamp` | RFC 3339 or a Unix timestamp. Without a zone it is read as UTC. |
+| `role`, `content` | `user`, `assistant`, `tool` or `system`, and the text (or a list of OpenAI or Anthropic content blocks). |
+| `repo_slug` | `host/owner/name` or the remote's URL. With an allowlist, sessions that name no allowed repo are held back. |
+| `model`, `title`, `git_branch` | Optional. The title is otherwise the first prompt. |
+| `usage` | Optional. `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`. OpenAI's names work too. |
+| `tool_calls` | Optional, on an assistant line. Include `id`, `name`, `input` (or OpenAI's `function`). |
+| `tool_call_id`, `name`, `is_error`, `exit_code` | On a tool line, specify which call it answers, the tool, and whether it failed. |
+| `id` | Optional. Tells two otherwise identical lines apart. An `id` alone doesn't make two lines the same. |
+
+**Give each line a `timestamp` or an `id`.** Without either, each import stores the line again. When you import a growing file, Tapekeep compares all fields, ignoring field order and formatting. It preserves identical lines that occur twice in the same file.
+
+The maximum line size is 3 MiB. If a line cannot be read, the command reports its number and exits with an error.
+
+## Collect OpenTelemetry
+
+For Claude Code, Codex and Gemini CLI, local logs contain more detail than telemetry. Use telemetry when logs are unavailable, for example with `claude -p --no-session-persistence`.
+
+Run a local OTLP listener for logs and traces.
+
+```bash
+tapekeep watch --otlp-listen 127.0.0.1:4318
+```
+
+Keep the listener running. It can run alongside `tapekeep up --background`. You can also pass `--otlp-listen` to `tapekeep up`. If the port is busy, the command exits.
+
+The listener accepts protobuf or JSON over HTTP, with optional gzip compression. It discards metrics and does not support gRPC.
+
+### Claude Code telemetry
+
+The final four settings enable collection of prompts, replies, tool input and the repository. Consider what those messages may contain before enabling them.
+
+```bash
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_LOGS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_LOG_USER_PROMPTS=1
+export OTEL_LOG_ASSISTANT_RESPONSES=1
+export OTEL_LOG_TOOL_DETAILS=1
+export OTEL_METRICS_INCLUDE_REPOSITORY=1
+```
+
+### Codex
+
+In `~/.codex/config.toml`, configure the log exporter.
+
+```toml
+[otel]
+log_user_prompt = true
+exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/logs", protocol = "binary" } }
+```
+
+### Gemini CLI telemetry
+
+Add the telemetry settings to `~/.gemini/settings.json`.
+
+```json
+{
+  "telemetry": {
+    "enabled": true,
+    "target": "local",
+    "otlpProtocol": "http",
+    "otlpEndpoint": "http://127.0.0.1:4318",
+    "logPrompts": true
+  }
+}
+```
+
+### What reaches the archive
+
+- Claude Code and Gemini CLI omit tool output. Codex omits replies. Gemini CLI also omits command failure status.
+- Codex and Gemini CLI omit the repository. To supply it, set `OTEL_RESOURCE_ATTRIBUTES=vcs.repository.url.full=https://github.com/acme/api`. With an allowlist, Tapekeep holds back sessions that lack an allowed repository.
+- For other agents, send the [standard GenAI fields](https://github.com/open-telemetry/semantic-conventions-genai) such as `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.usage.*` and `gen_ai.tool.*`. Set `gen_ai.conversation.id` to group traces into one session. Otherwise each trace becomes a session.
+- Some libraries require explicit permission to capture message text. For OpenAI's Python instrumentation the setting is `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`. Check the receiver's response for discarded data.
+
+### Ordering and duplicates
+
+When Tapekeep finds a local log first, it skips telemetry for that session. When telemetry arrives first, it continues using telemetry and lists the session under **Logs Not Read** in `tapekeep status`.
+
+Tapekeep stores a repeated batch once. If a model call repeats the whole conversation, Tapekeep adds messages after the last reply and fills gaps in earlier history.
+
+Imports and telemetry appear in arrival order. Out-of-order events can duplicate tool results. An agent and its model can also report the same prompt twice if their events lack a common identifier. Initial messages can repeat when the sender replays individual log events and a request ends before the first reply or contains only one message.
+
+## Build from source
+
+Install the [pinned Rust toolchain](../rust-toolchain.toml) with [rustup](https://rustup.rs/). Run the following commands in a Unix shell. The final command starts the sample archive. To run other commands from this checkout, use `./target/release/tapekeep` in place of `tapekeep`.
+
+```sh
+git clone https://github.com/AgentOSS-org/tapekeep.git
+cd tapekeep
+cargo build --release --locked -p tapekeep-cli --bin tapekeep \
+  -p tapekeep-server --bin tapekeepd
+./target/release/tapekeep demo
+```
+
+## How the archive works
+
+`tapekeep` collects and redacts sessions, queues them locally when offline and sends them to `tapekeepd`. The server listens on `127.0.0.1:7620` by default and stores sessions in SQLite or PostgreSQL. Only explicit loopback addresses (`127.0.0.1`, `localhost` and `[::1]`) accept HTTP. Remote hosts require HTTPS.
+
+See the [architecture](DESIGN.md) and the [agent guide](../AGENT_GUIDE.md). Use invented examples when you [report a bug](../CONTRIBUTING.md). [Report security issues privately](../SECURITY.md).

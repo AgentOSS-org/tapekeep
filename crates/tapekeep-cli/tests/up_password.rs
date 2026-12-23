@@ -1,6 +1,6 @@
 #[cfg(unix)]
 #[cfg(test)]
-mod up_password {
+mod up_shows_the_sign_in {
     use std::fs;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;

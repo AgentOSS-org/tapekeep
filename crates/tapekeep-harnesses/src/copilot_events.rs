@@ -311,7 +311,10 @@ impl EventLog {
     ) -> Option<ParsedBatchFragment> {
         let event: Value = serde_json::from_str(line.text).ok()?;
         self.observe(&event, repos);
-        let at = parse_timestamp(event.get("timestamp")).unwrap_or(line.fallback_time);
+        let own_time = parse_timestamp(event.get("timestamp"));
+        let at = own_time.unwrap_or(line.fallback_time);
+        // why: this one gives the tokens of the whole run, which may have begun long before
+        let is_total = event["type"] == "session.shutdown";
         let helper_id = helper_id(&event).map(str::to_string);
         let session_uid = self.session_of(helper_id.as_deref());
         let events = self.line_events(&session_uid, line.num, at, event);
@@ -359,7 +362,8 @@ impl EventLog {
         Some(ParsedBatchFragment {
             sessions: BTreeMap::from([(session_uid, session)]),
             events,
-            command_folder: None,
+            is_undated: own_time.is_none() || is_total,
+            ..ParsedBatchFragment::default()
         })
     }
 

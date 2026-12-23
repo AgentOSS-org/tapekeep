@@ -12,6 +12,7 @@ use tapekeep_spool::SourceCheckpoint;
 use crate::parsers::ParsedBatchFragment;
 use crate::safe_fs::{is_left_out, open_regular_path, resolve_repo_context};
 use crate::shorten::shorten_json_line;
+use crate::undated::{is_well_before, retells};
 use crate::{HarnessError, PollOutput};
 
 // why: an upload grows to about three times its log, and the server takes 16 MiB
@@ -66,6 +67,8 @@ impl Place {
 struct SoFar<R> {
     time: Option<DateTime<Utc>>,
     sessions: BTreeMap<String, SessionUpsert>,
+    #[serde(default)]
+    copied_chats: BTreeSet<String>,
     // why: a removed worktree no longer names its repo, so what it was is kept
     folders: BTreeMap<String, Place>,
     outside: Option<bool>,
@@ -116,8 +119,16 @@ impl<R> SoFar<R> {
         frag: ParsedBatchFragment,
         repos: &mut RepoLookup,
         events: &mut Vec<EventRecord>,
+        undated: &mut HashSet<String>,
     ) {
         self.folders.append(&mut repos.in_this_line);
+        // why: events of one line share its raw text, so what one of them retells all of them do
+        if frag.is_undated || frag.is_copy || frag.events.iter().any(retells) {
+            undated.extend(frag.events.iter().map(|e| e.event_uid.clone()));
+        }
+        if frag.is_copy {
+            self.copied_chats.extend(frag.sessions.keys().cloned());
+        }
         if let Some(place) = repos.moved_to.take() {
             self.outside = Some(place == Place::NoRepo);
         }
@@ -156,6 +167,14 @@ impl<R> SoFar<R> {
                     old.cwd_hash = old.cwd_hash.take().or(new.cwd_hash);
                     old.git_branch = new.git_branch.or(old.git_branch.take());
                     old.primary_model = new.primary_model.or(old.primary_model.take());
+                }
+            }
+        }
+        if !frag.is_undated {
+            for ev in &frag.events {
+                let chat = self.sessions.get(&ev.session_uid);
+                if chat.is_some_and(|s| is_well_before(ev.occurred_at, s.started_at)) {
+                    self.copied_chats.insert(ev.session_uid.clone());
                 }
             }
         }
@@ -294,6 +313,7 @@ where
     let mut repos = RepoLookup::default();
     let mut so_far = SoFar::<R>::default();
     let mut events = Vec::new();
+    let mut undated = HashSet::new();
     if let Some(cp) = resume.filter(|_| start > 0) {
         if let Ok(saved) = serde_json::from_str(&cp.snapshot_hash) {
             so_far = saved;
@@ -306,8 +326,9 @@ where
             {
                 if let Some(text) = lines.take(len)? {
                     let frag = so_far.parse(&mut parse_line, &mut repos, lines.num, &text);
-                    so_far.add(frag, &mut repos, &mut events);
+                    so_far.add(frag, &mut repos, &mut events, &mut undated);
                     events.clear();
+                    undated.clear();
                 }
             }
         }
@@ -335,7 +356,7 @@ where
                 break;
             }
             touched.extend(frag.sessions.keys().cloned());
-            so_far.add(frag, &mut repos, &mut events);
+            so_far.add(frag, &mut repos, &mut events, &mut undated);
         }
     }
     if lines.at == start {
@@ -349,6 +370,13 @@ where
         so_far.date_untimed(DateTime::from_timestamp_nanos(ident.mtime_ns), &mut events);
     }
 
+    let has_no_time = so_far.time.is_none();
+    undated.extend(
+        touched
+            .iter()
+            .filter(|uid| has_no_time || so_far.copied_chats.contains(*uid))
+            .cloned(),
+    );
     let sessions = so_far
         .sessions
         .iter()
@@ -381,6 +409,7 @@ where
         more,
         waiting: 0,
         outside_any_repo: so_far.outside == Some(true),
+        undated,
         repos: so_far.repos(),
     })
 }

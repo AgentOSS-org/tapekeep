@@ -14,6 +14,8 @@ use tapekeep_schema::{
 
 pub const DEFAULT_FEEDBACK_URL: &str = "https://tapekeep.dev/api/feedback";
 
+const STOPPED: &str = "E_STOPPED";
+
 #[derive(Debug)]
 pub struct CliError {
     pub code: String,
@@ -42,7 +44,15 @@ impl CliError {
         }
     }
 
+    // why: somebody who changed their mind has made no error
+    pub fn stopped(message: &str) -> Self {
+        Self::new(STOPPED, message, "")
+    }
+
     pub fn exit_code(&self) -> i32 {
+        if self.code == STOPPED {
+            return 130;
+        }
         exit_code_for_error_code(&self.code)
     }
 
@@ -53,6 +63,10 @@ impl CliError {
                 eprintln!("{s}");
                 return;
             }
+        }
+        if self.code == STOPPED {
+            eprintln!("{}", self.message);
+            return;
         }
         eprintln!("error [{}]: {}", self.code, self.message);
         if !self.hint.is_empty() {

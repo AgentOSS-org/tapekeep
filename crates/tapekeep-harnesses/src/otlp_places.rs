@@ -230,6 +230,41 @@ impl Places {
         self.of(&said).iter().any(|p| p.has_exactly(&said))
     }
 
+    // why: 0 stands for a message that was only ever seen in a history
+    pub fn find(
+        &mut self,
+        session: &str,
+        key: &str,
+        content: Option<&str>,
+        nth: usize,
+    ) -> Option<u64> {
+        let said = Said {
+            session,
+            key,
+            content,
+            nth,
+            after: None,
+        };
+        let mut same = self.of(&said).iter().filter(|p| p.has_exactly(&said));
+        let place = same.nth(nth - 1)?;
+        let first = place.told_by.iter().map(|(t, _)| t.start).min();
+        Some(first.unwrap_or(0))
+    }
+
+    // why: a message can wait while a later call with the same id is told, and it answers an earlier one
+    pub fn last_told(&mut self, session: &str, call_id: &str, before: u64) -> Option<u64> {
+        let said = Said {
+            session,
+            key: &format!("call:{call_id}"),
+            content: None,
+            nth: 1,
+            after: None,
+        };
+        let first_told = |p: &Place| p.told_by.iter().map(|(t, _)| t.start).min().unwrap_or(0);
+        let mut calls = self.of(&said).iter().map(first_told);
+        calls.rfind(|start| *start < before)
+    }
+
     // why: a result can come without its call, and the ids of calls repeat
     pub fn call_before(&mut self, session: &str, id: &str, by: &Teller) -> Option<usize> {
         let said = |key| Said {

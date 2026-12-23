@@ -1,4 +1,8 @@
 #[cfg(test)]
+#[cfg(unix)]
+mod ports;
+
+#[cfg(test)]
 mod upload_queue {
     use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
@@ -225,9 +229,18 @@ mod upload_queue {
     }
 
     fn line(session: &str, n: usize, body: &str) -> String {
+        let time = format!("2026-12-20T10:{:02}:{:02}.000Z", n / 60 % 60, n % 60);
+        line_at(&time, session, n, body)
+    }
+
+    fn line_of_now(session: &str, n: usize, body: &str) -> String {
+        line_at(&chrono::Utc::now().to_rfc3339(), session, n, body)
+    }
+
+    fn line_at(time: &str, session: &str, n: usize, body: &str) -> String {
         let v = json!({
             "type": "user", "uuid": format!("{session}-{n}"), "sessionId": session,
-            "timestamp": format!("2026-12-20T10:{:02}:{:02}.000Z", n / 60 % 60, n % 60),
+            "timestamp": time,
             "message": { "role": "user", "content": format!("{n} {body}") },
         });
         format!("{v}\n")
@@ -470,7 +483,10 @@ mod upload_queue {
 
         let login = |s: &Server| home.run(&["--url", &s.url, "--token", "tk_ing_test", "login"]);
         assert!(login(&new).status.success());
-        home.append("s0", line("s0", 100, "for the new server").as_bytes());
+        home.append(
+            "s0",
+            line_of_now("s0", 100, "for the new server").as_bytes(),
+        );
         home.collect_once();
         assert_eq!((old.count(), new.count()), (0, 1));
         let said = text(&home.run(&["status"]));
@@ -502,9 +518,9 @@ mod upload_queue {
         for command in [
             &["watch", "--once", "--all-repos"][..],
             &["login"],
-            &["connect", "--no-service"],
+            &["connect", "--no-service", "--all-repos"],
             &["init"],
-            &["up", "--once", "--port", "1"],
+            &["up", "--once", "--port", "1", "--leave-team"],
         ] {
             let is_up = command[0] == "up";
             let args: Vec<_> = to_new
@@ -539,13 +555,20 @@ mod upload_queue {
         fs::write(&daemon, include_str!("fake_tapekeepd.py")).unwrap();
         fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
         let up = |server: &Server| {
-            let free = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = free.local_addr().unwrap().port().to_string();
-            drop(free);
+            let (port, _held) = super::ports::reserve();
+            let port = port.to_string();
             let backend = server.url.rsplit(':').next().unwrap();
             fs::write(home.0.path().join(format!("backend-{port}")), backend).unwrap();
             let daemon = daemon.to_str().unwrap();
-            let out = home.run(&["up", "--once", "--port", &port, "--tapekeepd", daemon]);
+            let args = [
+                "up",
+                "--once",
+                "--leave-team",
+                "--port",
+                &port,
+                "--tapekeepd",
+            ];
+            let out = home.run(&[&args[..], &[daemon]].concat());
             assert!(out.status.success(), "{}", text(&out));
         };
         let _stop = StopServers(home.0.path().to_path_buf());
@@ -554,7 +577,7 @@ mod upload_queue {
         let for_local = home.sessions(2, 3);
         up(&first_port);
         assert!(login().status.success());
-        home.append("s0", line("s0", 100, "for the team").as_bytes());
+        home.append("s0", line_of_now("s0", 100, "for the team").as_bytes());
         home.collect_once();
         up(&second_port);
         assert_eq!((second_port.count(), tunnel.count()), (for_local, 0));
@@ -640,7 +663,14 @@ mod upload_queue {
             let home = Home::new(&server);
             for args in [
                 &["watch", "--all-repos"][..],
-                &["up", "--tapekeepd", "/nonexistent"],
+                &[
+                    "up",
+                    "--leave-team",
+                    "--port",
+                    "1",
+                    "--tapekeepd",
+                    "/nonexistent",
+                ],
             ] {
                 let out = home.run(&[args, &["--otlp-listen", &listen]].concat());
                 assert!(!out.status.success(), "{}", text(&out));
