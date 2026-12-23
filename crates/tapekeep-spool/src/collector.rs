@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -5,7 +6,7 @@ use std::time::Duration;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use tapekeep_schema::BatchEnvelope;
+use tapekeep_schema::{BatchEnvelope, SessionUpsert};
 
 use crate::pieces::{Piece, cut, regroup};
 use crate::queue::{Limits, Queue, Row, made_by, unpack};
@@ -88,35 +89,6 @@ impl Collector {
         Ok(Some(collector))
     }
 
-    pub fn position(&self, source_id: &str) -> Result<Option<SourceCheckpoint>, SpoolError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT source_id, harness, path, dev_id, inode, header_blake3, byte_offset,
-                        line_num, last_rowid, last_updated_ts, snapshot_hash, mtime_ns, size_bytes
-                 FROM source_checkpoints WHERE source_id = ?1",
-                params![source_id],
-                |r| {
-                    Ok(SourceCheckpoint {
-                        source_id: r.get(0)?,
-                        harness: r.get(1)?,
-                        path: r.get(2)?,
-                        dev_id: r.get::<_, i64>(3)?.cast_unsigned(),
-                        inode: r.get::<_, i64>(4)?.cast_unsigned(),
-                        header_blake3: r.get(5)?,
-                        byte_offset: r.get::<_, i64>(6)?.cast_unsigned(),
-                        line_num: r.get::<_, i64>(7)?.cast_unsigned(),
-                        last_rowid: r.get(8)?,
-                        last_updated_ts: r.get(9)?,
-                        snapshot_hash: r.get(10)?,
-                        mtime_ns: r.get(11)?,
-                        size_bytes: r.get::<_, i64>(12)?.cast_unsigned(),
-                    })
-                },
-            )
-            .optional()?)
-    }
-
     pub fn save(
         &mut self,
         batch: Option<BatchEnvelope>,
@@ -129,7 +101,6 @@ impl Collector {
 
     // why: the BETWEEN bounds also make a row due when the clock was set back
     pub fn next_upload(&mut self, server: &str, now_ms: i64) -> Result<Option<Upload>, SpoolError> {
-        self.claim_rows_without_server(server)?;
         let paused = self
             .pause()?
             .is_some_and(|p| (now_ms + 1..=now_ms + HOUR).contains(&p.until_ms));
@@ -163,7 +134,7 @@ impl Collector {
     }
 
     // why: once a request has left, its row may never go to another server, even if the answer is lost
-    fn claim_rows_without_server(&mut self, server: &str) -> Result<(), SpoolError> {
+    pub fn claim_rows_without_server(&mut self, server: &str) -> Result<(), SpoolError> {
         let any: bool = self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM uploads WHERE server = '')",
             [],
@@ -176,6 +147,50 @@ impl Collector {
                 params![server],
             )?;
             tx.execute("DELETE FROM uploads WHERE server = ''", [])?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    // why: what was read before a server was known goes only where the choice of repos allows it
+    pub fn share_out_rows_without_server(
+        &mut self,
+        server: &str,
+        own_archive: &str,
+        may_go: impl Fn(&SessionUpsert) -> bool,
+    ) -> Result<(), SpoolError> {
+        while let Some((id, origin, payload)) = self.next_row_without_server(0)? {
+            let known: Vec<String> = {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached("SELECT source_id FROM source_checkpoints WHERE path = ?1")?;
+                let ids = stmt.query_map(params![origin], |r| r.get(0))?;
+                ids.collect::<Result<_, _>>()?
+            };
+            if !known.is_empty() && Path::new(&origin).exists() {
+                let tx = self.queue.write()?;
+                tx.execute(
+                    "DELETE FROM uploads WHERE server = '' AND source_path = ?1",
+                    params![origin],
+                )?;
+                tx.execute(
+                    "DELETE FROM source_checkpoints WHERE path = ?1",
+                    params![origin],
+                )?;
+                tx.commit()?;
+                continue;
+            }
+            let (goes, stays) = divide(unpack(&payload)?, &may_go);
+            let tx = self.queue.write()?;
+            tx.execute("DELETE FROM uploads WHERE id = ?1", params![id])?;
+            for (batch, server) in [(goes, server), (stays, own_archive)] {
+                if batch.events.is_empty() {
+                    continue;
+                }
+                for piece in cut(batch)? {
+                    Row::pack(&piece)?.insert(&tx, &origin, server)?;
+                }
+            }
             tx.commit()?;
         }
         Ok(())
@@ -301,6 +316,24 @@ pub(crate) fn read_pause(conn: &rusqlite::Connection) -> Result<Option<Pause>, S
         })
         .optional()?;
     Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+
+fn divide(
+    mut batch: BatchEnvelope,
+    may_go: impl Fn(&SessionUpsert) -> bool,
+) -> (BatchEnvelope, BatchEnvelope) {
+    let allowed: HashSet<String> = batch
+        .sessions
+        .iter()
+        .filter(|s| may_go(s))
+        .map(|s| s.session_uid.clone())
+        .collect();
+    let mut rest = batch.clone();
+    batch.sessions.retain(|s| allowed.contains(&s.session_uid));
+    batch.events.retain(|e| allowed.contains(&e.session_uid));
+    rest.sessions.retain(|s| !allowed.contains(&s.session_uid));
+    rest.events.retain(|e| !allowed.contains(&e.session_uid));
+    (batch, rest)
 }
 
 fn backoff(tries: i64, max_secs: i64) -> i64 {

@@ -13,6 +13,7 @@ use tapekeep_spool::SourceCheckpoint;
 
 use crate::parsers::{compact_preview, exit_code, extract_file_touches, truncate_chars};
 use crate::safe_fs::{open_regular_path, resolve_repo_context};
+use crate::undated::is_well_before;
 use crate::{DiscoveredSource, HarnessError, PollOutput, SQLITE_MICRO_BATCH_LIMIT};
 
 // why: the server refuses a batch over 10 MiB, and a batch holds the text and the raw JSON
@@ -159,6 +160,7 @@ pub(crate) fn poll_opencode_db(
 
     let mut sessions = BTreeMap::new();
     let mut events = Vec::new();
+    let mut undated = HashSet::new();
     for msg in &ready {
         let ses = match sessions.entry(msg.session_id.clone()) {
             Entry::Occupied(known) => known.into_mut(),
@@ -171,6 +173,10 @@ pub(crate) fn poll_opencode_db(
             ses.primary_model = Some(model);
         }
         let mut found = message_events(namespace, ses, layout, msg);
+        // why: 1.x keeps the summary of a compaction as an ordinary reply
+        if msg.data["summary"] == true || msg.data["mode"] == "compaction" {
+            undated.extend(found.iter().map(|e| e.event_uid.clone()));
+        }
         // why: a fork copies the older chat's messages with their old times, and those tokens count there
         if at(msg.created_ms) < ses.started_at {
             found.retain(|e| e.event_kind != EventKind::Usage);
@@ -179,6 +185,13 @@ pub(crate) fn poll_opencode_db(
         events.extend(found);
     }
     sessions.retain(|_, ses| events.iter().any(|e| e.session_uid == ses.session_uid));
+    for (id, ses) in &sessions {
+        if first_message(&conn, layout, id)?
+            .is_some_and(|ms| is_well_before(at(ms), ses.started_at))
+        {
+            undated.insert(ses.session_uid.clone());
+        }
+    }
 
     let waiting = state.unfinished.len();
     if events.is_empty() && state == before {
@@ -207,8 +220,17 @@ pub(crate) fn poll_opencode_db(
         }),
         more: has_more,
         waiting,
+        undated,
         ..PollOutput::default()
-    })
+    }
+    .mark_retelling())
+}
+
+// why: a fork gets the old messages with their old times, but a later read only sees the new ones
+fn first_message(conn: &Connection, layout: Layout, id: &str) -> Result<Option<i64>, HarnessError> {
+    let table = layout.message_table();
+    let sql = format!("SELECT MIN(time_created) FROM {table} WHERE session_id = ?1");
+    Ok(conn.prepare_cached(&sql)?.query_row([id], |r| r.get(0))?)
 }
 
 fn still_present(

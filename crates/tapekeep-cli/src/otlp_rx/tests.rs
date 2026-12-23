@@ -2,8 +2,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tapekeep_redact::RedactionPolicy;
 use tapekeep_schema::{
-    BatchEnvelope, EventKind, EventRecord, HarnessKind, MAX_BATCH_BYTES, SessionUpsert,
-    zstd_decompress_bounded,
+    BatchEnvelope, EventKind, EventRecord, MAX_BATCH_BYTES, SessionUpsert, zstd_decompress_bounded,
 };
 use tapekeep_spool::{Answer, Collector, Limits};
 use tempfile::{TempDir, tempdir};
@@ -40,10 +39,11 @@ async fn rig_in(home: TempDir, allowed: Option<&[&str]>) -> Rig {
     discovery.claude_config_dir = None;
     discovery.codex_home = None;
     let receiver = OtlpReceiver {
-        namespace: "ns".into(),
         client_id: "cli_test".into(),
         host_label: "devbox".into(),
         settings: Arc::new(Mutex::new(CaptureSettings {
+            namespace: "ns".into(),
+            send_from: None,
             server: "http://archive".into(),
             allowed_repos: allowed.map(|a| a.iter().map(ToString::to_string).collect()),
             discovery,
@@ -1804,4 +1804,616 @@ async fn notes_that_cannot_be_read_stop_nothing_and_lose_nothing() {
     for (text, wanted) in [("continue", 3), ("next", 1), ("Done.", 4), ("ok", 2)] {
         assert!(count(text) >= wanted, "{text}: {texts:?}");
     }
+}
+
+fn joined_at(second: i64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(1_800_000_000 + second, 0)
+}
+
+impl Rig {
+    fn join_a_team(&self, second: i64) {
+        self.archive();
+        locked(&self.receiver.settings).send_from = joined_at(second);
+    }
+}
+
+#[tokio::test]
+async fn what_was_said_before_joining_a_team_never_goes_there() {
+    let long = |n: u64| said("user", &format!("question {n}"));
+    let short = |_: u64| said("user", "continue");
+    // why: the listener may have seen the chat before, or meet it only now
+    for (was_seen, which) in [(true, 0), (false, 0), (true, 1), (false, 1)] {
+        let ask = |n| if which == 0 { long(n) } else { short(n) };
+        let rig = rig(None).await;
+        let mut history = vec![said("system", "old rules")];
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for n in 1..=8 {
+            let run = [asked("ls"), found(&format!("files {n}"))];
+            history.push(ask(n));
+            let call = turn(n, &format!("t{n}"), &history, &format!("answer {n}"));
+            history.push(said("assistant", &format!("answer {n}")));
+            history.extend(run);
+            history.push(said("assistant", "Done."));
+            if n <= 4 {
+                before.push(call)
+            } else {
+                after.push(call)
+            }
+        }
+        for call in before.iter().filter(|_| was_seen) {
+            rig.post_ok("/v1/traces", JSON, call).await;
+        }
+        rig.join_a_team(5);
+        for call in after.iter().chain(after.iter().rev()).chain(&before) {
+            rig.post_ok("/v1/traces", JSON, call).await;
+            rig.restart();
+        }
+        let sent = rig.archive();
+        let texts = messages(&sent);
+        for old in ["old rules", "question 4", "answer 4", "files 4", "files 1"] {
+            assert!(!texts.contains(&old), "{old}: {texts:?}");
+        }
+        for new in ["answer 5", "answer 6", "answer 7", "answer 8"] {
+            assert_eq!(texts.iter().filter(|t| **t == new).count(), 1, "{texts:?}");
+        }
+        let prompts = sent
+            .events
+            .iter()
+            .filter(|e| e.event_kind == EventKind::UserMsg);
+        assert_eq!(prompts.count(), 4, "{texts:?}");
+        assert!(sent.session().started_at >= joined_at(5).unwrap());
+        let cfg = crate::ClientConfig {
+            send_from: joined_at(5),
+            ..crate::ClientConfig::default()
+        };
+        let older = OlderChats::of(&rig.home.path().join("state"), &cfg);
+        assert_eq!(older.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_short_first_call_does_not_open_the_old_part_of_a_chat() {
+    let rig = rig(None).await;
+    rig.join_a_team(5);
+    let old = [
+        said("user", "yes"),
+        said("assistant", "a secret"),
+        said("user", "yes"),
+    ];
+    let calls = [
+        turn(6, "t6", &old[..1], "This is an agreement"),
+        turn(7, "t7", &old, "Fine."),
+    ];
+    for call in &calls {
+        rig.post_ok("/v1/traces", JSON, call).await;
+    }
+    let sent = rig.archive();
+    assert_eq!(
+        messages(&sent),
+        ["yes", "This is an agreement", "yes", "Fine."]
+    );
+}
+
+#[tokio::test]
+async fn a_chat_that_begins_after_joining_a_team_is_sent_whole() {
+    let rig = rig(None).await;
+    rig.join_a_team(0);
+    let rules = |n: u64| said("system", &format!("rules at {n}"));
+    let (ask, more) = (
+        said("user", "hello, look at the parser"),
+        said("user", "go on"),
+    );
+    let missed = [
+        said("user", "missed question"),
+        said("assistant", "missed answer"),
+    ];
+    let first = [rules(1), ask.clone()];
+    let mut second = vec![
+        rules(2),
+        ask,
+        said("assistant", "Hi. The parser has two faults"),
+        more.clone(),
+    ];
+    rig.post_ok(
+        "/v1/traces",
+        JSON,
+        &turn(1, "t1", &first, "Hi. The parser has two faults"),
+    )
+    .await;
+    rig.post_ok("/v1/traces", JSON, &turn(2, "t2", &second, "Going."))
+        .await;
+    rig.restart();
+    second.push(said("assistant", "Going."));
+    second.extend(missed);
+    second.push(more);
+    // why: Tapekeep was off for a while, and only the history still has what was said then
+    rig.post_ok("/v1/traces", JSON, &turn(4, "t4", &second, "Gone."))
+        .await;
+    let sent = rig.archive();
+    let mut texts = messages(&sent);
+    texts.sort_unstable();
+    assert_eq!(
+        texts,
+        [
+            "Going.",
+            "Gone.",
+            "Hi. The parser has two faults",
+            "go on",
+            "go on",
+            "hello, look at the parser",
+            "missed answer",
+            "missed question",
+            "rules at 1",
+            "rules at 2",
+        ]
+    );
+}
+
+async fn old_history_in_pieces_of(sizes: [usize; 2]) {
+    let said = |role: &str, text: &str| json!({ "role": role, "content": text });
+    // why: the same words in the old and in the new part must not make the old part look new
+    let mut history: Vec<_> = [
+        ("user", "continue"),
+        ("assistant", "Done."),
+        ("user", "continue"),
+        ("assistant", "Done."),
+        ("user", "old question"),
+        ("assistant", "old answer"),
+    ]
+    .map(|(role, text)| said(role, text))
+    .into();
+    let mut calls = Vec::new();
+    for (n, ask) in (6..).zip(["continue", "continue", "new question", "continue"]) {
+        history.push(said("user", ask));
+        let events = (0..).zip(&history).map(|(k, m)| event_of(n, k, m));
+        let reply = said("assistant", "Done.");
+        calls.push(events.chain([choice_of(n, &reply)]).collect::<Vec<_>>());
+        history.push(reply);
+    }
+    let wanted = [
+        "continue",
+        "Done.",
+        "continue",
+        "Done.",
+        "new question",
+        "Done.",
+        "continue",
+        "Done.",
+    ];
+    let rig = rig(None).await;
+    rig.join_a_team(9 * 6);
+    for (n, call) in calls.iter().enumerate() {
+        for piece in call.chunks(sizes[n % 2]) {
+            rig.post_ok("/v1/logs", JSON, &logs(piece)).await;
+        }
+    }
+    rig.restart();
+    let sent = rig.archive();
+    let texts = messages(&sent);
+    let count = |texts: &[&str], text: &str| texts.iter().filter(|t| **t == text).count();
+    // why: with pieces of changing sizes equal words can be stored twice, but never lost
+    let is_exact = sizes[0] == sizes[1];
+    for text in ["continue", "Done.", "new question"] {
+        let (found, said) = (count(&texts, text), count(&wanted, text));
+        assert!(
+            found == said || (found > said && !is_exact),
+            "{sizes:?} {texts:?}"
+        );
+    }
+    assert!(
+        !texts.iter().any(|t| t.starts_with("old")),
+        "{sizes:?} {texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_old_history_in_log_events_stays_here_however_it_is_cut() {
+    for sizes in [
+        [1, 1],
+        [2, 2],
+        [3, 3],
+        [5, 5],
+        [8, 8],
+        [12, 12],
+        [1, 9],
+        [4, 7],
+        [7, 2],
+    ] {
+        old_history_in_pieces_of(sizes).await;
+    }
+}
+
+#[tokio::test]
+async fn a_history_in_events_without_a_span_stays_here() {
+    let rig = rig(None).await;
+    rig.join_a_team(1);
+    let said = |role: &str, text: &str| json!({ "role": role, "content": text });
+    let history = [
+        said("user", "old question"),
+        said("assistant", "old answer"),
+        said("user", "new question"),
+    ];
+    let events = (0..).zip(&history).map(|(k, m)| event_of(1, k, m));
+    let mut events: Vec<_> = events
+        .chain([choice_of(1, &said("assistant", "new answer"))])
+        .collect();
+    for event in &mut events {
+        event["spanId"] = "".into();
+    }
+    rig.post_ok("/v1/logs", JSON, &logs(&events)).await;
+    rig.restart();
+    assert_eq!(messages(&rig.archive()), ["new question", "new answer"]);
+}
+
+#[tokio::test]
+async fn lines_and_records_with_an_older_time_stay_here() {
+    let rig = rig(None).await;
+    locked(&rig.receiver.settings).send_from = Some("2026-12-22T12:00:00Z".parse().unwrap());
+    let line = |time: &str, text: &str| {
+        json!({ "session_id": "s", "timestamp": time, "title": text, "role": "user", "content": text })
+            .to_string()
+    };
+    let untimed = json!({ "session_id": "s", "role": "user", "content": "old too" }).to_string();
+    let lines = [
+        line("2026-12-22T11:59:59Z", "old"),
+        untimed,
+        line("2026-12-22T12:00:00Z", "new"),
+    ];
+    let answer = rig
+        .post_ok("/v1/events", JSON, lines.join("\n").as_bytes())
+        .await;
+    assert!(answer.contains(r#""older_than_connection":2"#), "{answer}");
+    let sent = rig.archive();
+    assert_eq!(messages(&sent), ["new"]);
+    assert_eq!(sent.session().title.as_deref(), Some("new"));
+    assert_eq!(
+        sent.session().started_at,
+        "2026-12-22T12:00:00Z".parse::<DateTime<Utc>>().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn telemetry_follows_a_new_server_while_it_is_received() {
+    let rig = rig(None).await;
+    rig.post_ok(
+        "/v1/traces",
+        JSON,
+        &turn(1, "t1", &[said("user", "one")], "1"),
+    )
+    .await;
+    let old = rig.archive().session().session_uid.clone();
+    locked(&rig.receiver.settings).namespace = "default".into();
+    rig.join_a_team(2);
+    let history = [
+        said("user", "one"),
+        said("assistant", "1"),
+        said("user", "two"),
+    ];
+    rig.post_ok("/v1/traces", JSON, &turn(3, "t3", &history, "2"))
+        .await;
+    let sent = rig.archive();
+    assert_eq!(messages(&sent), ["two", "2"]);
+    let uid = derive_session_uid("default", HarnessKind::Otlp, "conv-1");
+    assert_eq!(sent.session().session_uid, uid);
+    assert_ne!(old, uid);
+}
+
+fn as_events(call: u64, input: &[Value], reply: Option<&Value>) -> Vec<u8> {
+    let plain = |m: &Value| {
+        let part = &m["parts"][0];
+        let id = &part["id"];
+        match part["type"].as_str() {
+            Some("tool_call") => {
+                let run =
+                    json!({ "name": part["name"], "arguments": part["arguments"].to_string() });
+                let run = json!({ "id": id, "type": "function", "function": run });
+                json!({ "role": "assistant", "tool_calls": [run] })
+            }
+            Some("tool_call_response") => {
+                json!({ "role": "tool", "id": id, "content": part["response"] })
+            }
+            _ => json!({ "role": m["role"], "content": part["content"] }),
+        }
+    };
+    let events = (0..).zip(input).map(|(k, m)| event_of(call, k, &plain(m)));
+    let reply = reply.map(|m| choice_of(call, &plain(m)));
+    logs(&events.chain(reply).collect::<Vec<_>>())
+}
+
+#[tokio::test]
+async fn nothing_old_goes_to_the_team_when_a_chat_broke_off_before() {
+    let user = |text: &str| said("user", text);
+    let bot = |text: &str| said("assistant", text);
+    let ran = [
+        user("OLD do it"),
+        asked("cat OLD.env"),
+        found("OLD file content"),
+    ];
+    let both = json!({ "role": "user", "parts": [
+        { "type": "tool_call_response", "id": "call_0", "response": "OLD file content" },
+        { "type": "text", "content": "NEW q" },
+    ] });
+    let start = [user("OLD q1"), bot("OLD a1")];
+    let cases: [(&str, Vec<Value>, usize); 8] = [
+        ("answered", vec![user("NEW q")], 2),
+        ("no answer", vec![user("OLD open"), user("NEW q")], 2),
+        (
+            "two without an answer",
+            vec![user("OLD open"), user("OLD too"), user("NEW q")],
+            2,
+        ),
+        ("a tool ran", [&ran[..], &[user("NEW q")]].concat(), 2),
+        ("tool output last", ran.to_vec(), 1),
+        (
+            "tool output and question in one",
+            [&ran[..2], &[both]].concat(),
+            2,
+        ),
+        ("reply last", vec![user("OLD q2"), bot("OLD a2")], 1),
+        (
+            "reply, then more",
+            vec![
+                user("OLD q2"),
+                bot("OLD a2"),
+                user("OLD open"),
+                user("NEW q"),
+            ],
+            2,
+        ),
+    ];
+    for (name, rest, new) in &cases {
+        for (was_seen, is_event) in [(true, false), (false, false), (true, true), (false, true)] {
+            // why: the plain form of an event has only one part
+            if is_event && rest.iter().any(|m| m["parts"][1].is_object()) {
+                continue;
+            }
+            let rig = rig(None).await;
+            let send = async |n: u64, input: &[Value], reply: Value| {
+                let trace = format!("t{n}");
+                let (path, body) = match is_event {
+                    true => ("/v1/logs", as_events(n, input, Some(&reply))),
+                    false => {
+                        let (input, output) = (json!(input), json!([reply]));
+                        let span = chat(&format!("{n:016x}"), &trace, n, &input, &output);
+                        ("/v1/traces", spans(&[span]))
+                    }
+                };
+                rig.post_ok(path, JSON, &body).await;
+                rig.restart();
+            };
+            let mut history = [&start[..], rest].concat();
+            if was_seen {
+                send(1, &start[..1], bot("OLD a1")).await;
+                let is_new = |m: &Value| m.to_string().contains("NEW");
+                let old = rest.iter().take_while(|m| !is_new(m)).cloned();
+                let old: Vec<_> = start.iter().cloned().chain(old).collect();
+                if old.len() > 2 {
+                    send(2, &old, bot("")).await;
+                }
+            }
+            rig.join_a_team(if is_event { 9 * 5 } else { 5 });
+            send(6, &history, bot("NEW a")).await;
+            history.extend([bot("NEW a"), user("NEW context"), user("NEW q2")]);
+            send(7, &history, asked("ls")).await;
+            history.extend([asked("ls"), found("NEW file"), user("NEW q3")]);
+            send(8, &history, bot("NEW a3")).await;
+            let sent = rig.archive();
+            let rows = sent
+                .events
+                .iter()
+                .map(|e| (&e.text_body, &e.raw_verbatim_json));
+            let is_old =
+                |(text, raw): &(&String, &String)| text.contains("OLD") || raw.contains("OLD");
+            let old: Vec<_> = rows.clone().filter(is_old).collect();
+            assert!(old.is_empty(), "{name} {was_seen} {is_event}: {old:?}");
+            let mut texts: Vec<_> = messages(&sent);
+            texts.retain(|t| t.contains("NEW") && *t != "NEW context");
+            texts.sort_unstable();
+            let first = &["NEW a", "NEW q"][..*new];
+            let later = ["NEW a3", "NEW file", "NEW q2", "NEW q3"];
+            let mut wanted = [first, &later].concat();
+            wanted.sort_unstable();
+            assert_eq!(texts, wanted, "{name} {was_seen} {is_event}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_old_output_does_not_count_as_that_of_a_later_call_with_its_id() {
+    let rig = rig(None).await;
+    rig.join_a_team(9 * 5);
+    let mut history = vec![
+        said("user", "OLD do it"),
+        asked("cat OLD.env"),
+        found("OLD file content"),
+        said("user", "NEW q"),
+    ];
+    let unanswered = as_events(6, &history, None);
+    rig.post_ok("/v1/logs", JSON, &unanswered).await;
+    history.push(said("user", "NEW q2"));
+    let answered = as_events(7, &history, Some(&asked("ls")));
+    rig.post_ok("/v1/logs", JSON, &answered).await;
+    rig.restart();
+    let sent = rig.archive();
+    let mut texts = messages(&sent);
+    texts.sort_unstable();
+    assert_eq!(texts, ["NEW q", "NEW q2", r#"shell({"command":"ls"})"#]);
+    let is_old = |e: &&_| format!("{e:?}").contains("OLD");
+    assert_eq!(sent.events.iter().filter(is_old).count(), 0);
+}
+
+#[tokio::test]
+async fn an_agent_that_ran_over_the_joining_sends_only_its_last_reply() {
+    let rig = rig(None).await;
+    rig.join_a_team(5);
+    let input = json!([said("user", "OLD q")]);
+    let output = json!([said("assistant", "OLD a"), said("assistant", "NEW a")]);
+    let mut agent = chat("0000000000000009", "ta", 1, &input, &output);
+    agent["name"] = "invoke_agent x".into();
+    agent["endTimeUnixNano"] = "1800000008000000000".into();
+    agent["attributes"][0] = attr("gen_ai.operation.name", "invoke_agent");
+    rig.post_ok("/v1/traces", JSON, &spans(&[agent])).await;
+    assert_eq!(messages(&rig.archive()), ["NEW a"]);
+}
+
+#[tokio::test]
+async fn short_calls_with_the_first_words_of_a_chat_do_not_open_it() {
+    let rig = rig(None).await;
+    rig.join_a_team(5);
+    let [yes, ok] = [said("user", "yes"), said("assistant", "ok")];
+    let old = [said("user", "OLD secret"), said("assistant", "OLD answer")];
+    let whole = [
+        &[yes.clone(), ok.clone()],
+        &old[..],
+        &[yes.clone(), ok, said("user", "NEW q")],
+    ];
+    for call in [
+        turn(6, "t6", &[yes], "ok"),
+        turn(7, "t7", &[said("user", "go")], "fine"),
+        turn(8, "t8", &whole.concat(), "NEW a"),
+    ] {
+        rig.post_ok("/v1/traces", JSON, &call).await;
+        rig.restart();
+    }
+    assert_eq!(
+        messages(&rig.archive()),
+        ["yes", "ok", "go", "fine", "NEW q", "NEW a"]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_sends_no_history_loses_nothing_after_joining_a_team() {
+    let rig = rig(None).await;
+    let go = [said("user", "continue")];
+    rig.post_ok("/v1/traces", JSON, &turn(1, "t1", &go, "Done."))
+        .await;
+    let run = json!([asked("cat OLD.env")]);
+    let ran = chat("0000000000000002", "t2", 2, &json!(go), &run);
+    rig.post_ok("/v1/traces", JSON, &spans(&[ran])).await;
+    rig.join_a_team(5);
+    rig.restart();
+    rig.post_ok(
+        "/v1/traces",
+        JSON,
+        &turn(6, "t6", &[found("OLD output")], "I see."),
+    )
+    .await;
+    rig.post_ok("/v1/traces", JSON, &turn(7, "t7", &go, "Done."))
+        .await;
+    let ran = chat(
+        "0000000000000008",
+        "t8",
+        8,
+        &json!(go),
+        &json!([asked("ls")]),
+    );
+    rig.post_ok("/v1/traces", JSON, &spans(&[ran])).await;
+    rig.post_ok(
+        "/v1/traces",
+        JSON,
+        &turn(9, "t9", &[found("new.txt")], "One file."),
+    )
+    .await;
+    let sent = rig.archive();
+    let ls = r#"shell({"command":"ls"})"#;
+    let wanted = [
+        "I see.",
+        "continue",
+        "Done.",
+        "continue",
+        ls,
+        "new.txt",
+        "One file.",
+    ];
+    assert_eq!(messages(&sent), wanted);
+}
+
+#[tokio::test]
+async fn what_waits_when_somebody_joins_a_team_stays_in_the_old_archive() {
+    let rig = rig(None).await;
+    let said = |role: &str, text: &str| json!({ "role": role, "content": text });
+    let (ask, done) = (said("user", "continue"), said("assistant", "Done."));
+    let first = [event_of(1, 0, &ask), choice_of(1, &done)];
+    let second = [&ask, &done, &ask];
+    let second: Vec<_> = (0..).zip(second).map(|(k, m)| event_of(2, k, m)).collect();
+    rig.post_ok("/v1/logs", JSON, &logs(&first)).await;
+    rig.post_ok("/v1/logs", JSON, &logs(&second)).await;
+    let mut team = rig.receiver.settings();
+    team.server = "https://team.example.com".into();
+    team.send_from = joined_at(9 * 3);
+    rig.receiver.take_over(team);
+    assert_eq!(messages(&rig.archive()), ["continue", "Done.", "continue"]);
+    assert_eq!(rig.receiver.settings().send_from, joined_at(9 * 3));
+}
+
+// why: a separate process keeps Ctrl+C from interrupting other tests
+#[cfg(unix)]
+#[test]
+fn accepted_telemetry_survives_import_ctrl_c() {
+    let home = tempdir().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "otlp_rx::tests::import_ctrl_c_child",
+            "--nocapture",
+        ])
+        .env("TAPEKEEP_SHUTDOWN_TEST_STATE", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut collector = Collector::open(home.path(), Limits::default())
+        .unwrap()
+        .unwrap();
+    let upload = collector
+        .next_upload("http://archive", 1)
+        .unwrap()
+        .expect("accepted telemetry must be durable after Ctrl+C");
+    let raw = zstd_decompress_bounded(&upload.payload, MAX_BATCH_BYTES, usize::MAX).unwrap();
+    let batch: BatchEnvelope = serde_json::from_slice(&raw).unwrap();
+    assert!(batch.redaction_proof.checked);
+    assert!(
+        String::from_utf8(raw)
+            .unwrap()
+            .contains("shutdown pending prompt")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_ctrl_c_child() {
+    let Some(state) = std::env::var_os("TAPEKEEP_SHUTDOWN_TEST_STATE") else {
+        return;
+    };
+    let state = std::path::PathBuf::from(state);
+    let rig = rig(None).await;
+    rig.join_a_team(0);
+    *locked(&rig.receiver.queue) = Queue::open(&state, Limits::default()).unwrap();
+    let pending = as_events(1, &[said("user", "shutdown pending prompt")], None);
+    rig.post_ok("/v1/logs", JSON, &pending).await;
+    assert!(
+        locked(&rig.receiver.memory)
+            .lines
+            .is_waiting(Duration::ZERO)
+    );
+    let mut amp = crate::amp::AmpServer::new(&state, &state, true);
+    let receiver = rig.receiver.clone();
+    amp.stop_with("Import stopped".into(), move || receiver.store_the_rest());
+    amp.stop_in_time();
+    // why: sending Ctrl+C before the signal listener starts would terminate the test process
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-INT", &std::process::id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    tokio::time::timeout(Duration::from_secs(10), amp.stop_now())
+        .await
+        .unwrap();
 }

@@ -222,9 +222,15 @@ def journey(pc):
     if WINDOWS:
         watcher = pc.start(up)
         wait_for("up started the archive", serving)
-    else:
+    elif MACOS:
         pc.run(up)
         check(serving(), "up started the archive")
+    else:
+        # why: this machine deliberately makes systemctl fail, but the archive must still work
+        out = pc.run(up, want=2)
+        check("NOT recorded in the background" in out, "up reports the unavailable service")
+        check("tapekeep up" in out and "keep it open" in out, "up explains how to record in the foreground")
+        check(serving(), "the archive started without a background service")
     wait_for("the session can be searched", lambda: found(pc, "firstmarker"))
     if watcher:
         with open(pc.log, "a", encoding="utf-8", newline="\n") as log:

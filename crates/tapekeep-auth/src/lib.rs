@@ -8,6 +8,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tapekeep_schema::account::{MIN_PASSWORD_BYTES, is_valid_handle};
 use tapekeep_schema::new_ulid;
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -139,12 +140,7 @@ impl TokenScope {
 
 pub fn validate_handle(handle: &str) -> Result<String, AuthError> {
     let norm = handle.trim().to_ascii_lowercase();
-    if norm.len() < 2
-        || norm.len() > 32
-        || !norm.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        })
-    {
+    if !is_valid_handle(&norm) {
         return Err(AuthError::InvalidHandle(handle.to_string()));
     }
     Ok(norm)
@@ -196,7 +192,7 @@ impl PasswordHasher {
     }
 
     pub async fn hash_password(&self, password: String) -> Result<String, AuthError> {
-        if password.len() < 10 {
+        if password.len() < MIN_PASSWORD_BYTES {
             return Err(AuthError::WeakPassword);
         }
         let _permit = Arc::clone(&self.slots)
@@ -236,7 +232,7 @@ impl PasswordHasher {
 }
 
 pub fn hash_password_sync(mut password: String, hp: HashParams) -> Result<String, AuthError> {
-    if password.len() < 10 {
+    if password.len() < MIN_PASSWORD_BYTES {
         password.zeroize();
         return Err(AuthError::WeakPassword);
     }

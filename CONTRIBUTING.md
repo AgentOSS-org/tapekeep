@@ -101,13 +101,13 @@ Signed-off-by: Your Name <you@example.com>
 To check before you push:
 
 ```sh
-python3 tests/change-form.py range origin/develop..HEAD
+python3 tests/change-form.py range origin/main..HEAD
 python3 tests/change-form.py pr --title "fix(cli): ..." --body description.md
 ```
 
 ### Maintainer pull requests
 
-- Open pull requests against `develop` (never push directly to `main`).
+- Open pull requests against `main` (never push directly to it).
 - Keep changes focused and add regression tests for every bug fix.
 - Follow the project comment policy: write zero narrative or trailing comments;
   use standalone `// why:` / `# why:` lines only for counter-intuitive

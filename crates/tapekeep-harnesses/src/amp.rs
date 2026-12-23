@@ -38,7 +38,9 @@ pub(crate) fn poll_thread(
         .unwrap_or("amp-thread");
     let session_uid = derive_session_uid(namespace, HarnessKind::Amp, thread_id);
     let messages: &[Value] = thread["messages"].as_array().map_or(&[], Vec::as_slice);
-    let started_at = parse_timestamp(thread.get("created").or_else(|| thread.get("createdAt")))
+    let told_start = parse_timestamp(thread.get("created").or_else(|| thread.get("createdAt")))
+        .or_else(|| message_time(messages.first()?));
+    let started_at = told_start
         .or_else(|| messages.iter().find_map(message_time))
         .or_else(|| {
             Some(
@@ -57,6 +59,7 @@ pub(crate) fn poll_thread(
             session_id: thread_id,
             tool_names: HashMap::new(),
             events: Vec::new(),
+            undated: HashSet::new(),
         },
         ledger: &thread["usageLedger"]["events"],
         seen: HashSet::new(),
@@ -95,12 +98,16 @@ pub(crate) fn poll_thread(
         session_uid: session_uid.clone(),
     };
     let events = reader.inner.events;
+    let mut undated = reader.inner.undated;
+    if told_start.is_none() {
+        undated.insert(session_uid.clone());
+    }
     let mut out = only_new(source, prev, &ident, &raw, vec![session], events);
     out.waiting = usize::from(waiting);
     if waiting && let Some(cp) = &mut out.next_checkpoint {
         cp.mtime_ns = 0;
     }
-    Ok(out)
+    Ok(PollOutput { undated, ..out }.mark_retelling())
 }
 
 fn message_time(msg: &Value) -> Option<DateTime<Utc>> {
@@ -161,6 +168,7 @@ impl<'a> ThreadReader<'a> {
             ts: self.now,
             usage,
             is_notice: false,
+            is_dated: at.is_some(),
         };
         let text;
         let blocks = match &raw["content"] {

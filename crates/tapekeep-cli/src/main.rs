@@ -1,16 +1,25 @@
 mod amp;
 mod audit;
+mod background;
+mod before_sending;
 mod collect;
+mod first_run;
+mod joining;
 mod json_import;
+mod keyboard;
 mod local_server;
 mod mcp_config;
+mod older_chats;
 mod onboarding;
+mod open;
 mod otlp_rx;
 mod otlp_wire;
+mod own_password;
 mod own_server;
 mod prices;
 mod quoting;
 mod save_changes;
+mod tables;
 mod uninstall;
 
 use std::collections::BTreeMap;
@@ -25,29 +34,34 @@ use std::time::{Duration, Instant, SystemTime};
 
 use amp::AmpServer;
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use before_sending::{ReposToSend, Sending};
+use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use collect::{
-    ClosedFolder, Collected, Collecting, LeftOut, Progress, describe_stops, load_allowlist_stops,
-    load_amp_status, load_closed_folders, load_last_poll_errors, load_left_out,
-    missing_from_archive, open_collector, printable, server_id, still_being_written,
-    upload_waiting,
+    ClosedFolder, Collected, Collecting, LeftOut, Progress, address_waiting, describe_stops,
+    load_allowlist_stops, load_amp_status, load_closed_folders, load_last_poll_errors,
+    load_left_out, logs_to_read, missing_from_archive, open_collector, printable, server_id,
+    still_being_written, upload_waiting,
 };
 use http_body_util::BodyExt;
+use joining::{OldArchive, command_to_leave, may_leave_team, usual_archive, what_goes_to};
 use local_server::{
     DEFAULT_PORT, INSTALL, Patience, Places, ServiceStart, UP, give_up_on, moved,
     needs_enable_to_move, service_starts, stop_server_of,
 };
 use mcp_config::{McpClient, McpEntry, TokenSource, Written, same_server};
+use older_chats::OlderChats;
 use onboarding::{
     CliError, DEFAULT_FEEDBACK_URL, build_redacted_feedback, render_completions,
     run_stdio_mcp_bridge, submit_feedback,
 };
+use own_password::Choice;
 use own_server::{NotOurs, proven_url};
 use quoting::{plist_string, systemd_program, systemd_refuses, systemd_word};
 pub(crate) use reqwest::{Body, Client, Response as HttpResponse, header::HeaderMap, redirect};
 use save_changes::{READ_WAIT, SAVE_WAIT, Server, is_in_use, save_changes, while_in_use};
 use serde::{Deserialize, Serialize};
+use tables::Window;
 use tapekeep_harnesses::{
     AdapterTier, DiscoveryConfig, HarnessInventoryItem, adapter_for, discover_all,
     inspect_harness_inventory, json_lines::JsonLines,
@@ -97,6 +111,8 @@ const UP_CMD: &str = if cfg!(windows) {
     "tapekeep up --background"
 };
 const NO_WINDOWS_SERVICE: &str = "Tapekeep cannot install a background service on Windows yet. Run `tapekeep up` (archive on this computer) or `tapekeep watch` (team server) and keep that window open.";
+
+const NO_REPO_CHOSEN: &str = "No repo is sent to this server yet. Choose with `tapekeep init --allow-repo <github.com/owner/repo>` or `tapekeep init --all-repos`.";
 
 const NAMESPACE: &str = "Part of the ids of your chats. If you change it, chats that the archive already has can appear a second time [without this option it stays as it is: `local` for your own archive, `default` for a team]";
 const WHEN_IT_IS_READ: &str = "A running Tapekeep takes it over within seconds, or as soon as the import it is busy with has ended.";
@@ -197,10 +213,9 @@ enum Command {
         expiring_within_days: u64,
         #[arg(
             long,
-            default_value_t = 30,
-            help = "Claude Code cleanupPeriodDays retention threshold"
+            help = "Claude Code cleanupPeriodDays retention threshold (default: what your Claude Code settings say, or 30)"
         )]
-        claude_retention_days: u64,
+        claude_retention_days: Option<u64>,
     },
     #[command(
         about = "List supported harnesses and standard paths, or add/remove custom profile folders (interactive when called with `add`)"
@@ -256,16 +271,8 @@ enum Command {
         about = "One-command team onboarding: verify server and token, backfill discovered harnesses, and enable background watcher"
     )]
     Connect {
-        #[arg(
-            long,
-            help = "Restrict capture to explicit --allow-repo slugs only (default captures all repos while honoring .traceignore)"
-        )]
-        opt_in_only: bool,
-        #[arg(
-            long,
-            help = "Explicit repo slug allowlist (repeatable, implies opt-in allowlist mode)"
-        )]
-        allow_repo: Vec<String>,
+        #[command(flatten)]
+        repos: ReposToSend,
         #[arg(
             long,
             help = "Explicit workspace root(s) to scan for repo-local session logs"
@@ -366,6 +373,16 @@ enum Command {
             help = "Install and enable persistent user services (tapekeepd + tapekeep-watch via systemd --user / launchd) and exit cleanly"
         )]
         background: bool,
+        #[arg(
+            long,
+            help = "Do not open the web page in the browser at the first start"
+        )]
+        no_open: bool,
+        #[arg(
+            long,
+            help = "Stop sending to your team's server without asking, if `tapekeep connect` has set one"
+        )]
+        leave_team: bool,
     },
     #[command(
         about = "Stop the local tapekeepd archive daemon and any running Tapekeep user services"
@@ -414,6 +431,8 @@ enum Command {
             help = "Scoped read/export/MCP token (tk_rd_..., tk_exp_..., tk_mcp_...) stored alongside your ingest token"
         )]
         read_token: Option<String>,
+        #[command(flatten)]
+        repos: ReposToSend,
     },
     #[command(
         about = "Search archived sessions on tapekeepd",
@@ -652,6 +671,12 @@ struct ClientConfig {
     read_token: Option<String>,
     #[serde(default)]
     local_archive: Option<PathBuf>,
+    #[serde(default)]
+    older_archive: Option<PathBuf>,
+    #[serde(default)]
+    older_port: Option<u16>,
+    #[serde(default)]
+    send_from: Option<DateTime<Utc>>,
     capture_all_repos: bool,
     allowed_repos: Vec<String>,
     #[serde(default)]
@@ -681,6 +706,9 @@ impl Default for ClientConfig {
             token: None,
             read_token: None,
             local_archive: None,
+            older_archive: None,
+            older_port: None,
+            send_from: None,
             capture_all_repos: false,
             allowed_repos: Vec::new(),
             workspace_roots: Vec::new(),
@@ -720,7 +748,15 @@ impl ClientConfig {
                 ),
             ));
         }
+        // why: what was written before somebody joined a team never goes there, whatever is read again later
+        if self.server_url.is_some() && !same {
+            self.send_from = Some(Utc::now());
+        }
         if !same {
+            // why: "all repos" was said for the archive on this computer, not for a team
+            if self.local_archive.is_some() || self.is_unnamed_local_archive() {
+                self.capture_all_repos = false;
+            }
             self.token = None;
             self.read_token = None;
             self.local_archive = None;
@@ -741,6 +777,11 @@ impl ClientConfig {
     ) -> std::result::Result<bool, CliError> {
         let mut next = self.clone();
         let dropped = next.move_to(url, has_new_token)?;
+        if let Some(old) = OldArchive::left_by(self, &next, state_dir) {
+            next.older_archive = Some(old.db);
+            next.older_port = Some(old.port);
+            next.send_from = Some(Utc::now());
+        }
         finish_old_queue_first(state_dir, &server_id(self), &server_id(&next))
             .map_err(map_anyhow_error)?;
         *self = next;
@@ -1055,7 +1096,7 @@ fn config_file_mtime(config_dir: &Path) -> Option<SystemTime> {
 fn refresh_live_watch_config(
     config_dir: &Path,
     cfg: &mut ClientConfig,
-    force_all_repos: bool,
+    all_repos_on: Option<&str>,
     cli_harness_dirs: &BTreeMap<String, Vec<PathBuf>>,
     last_mtime: &mut Option<SystemTime>,
 ) {
@@ -1064,16 +1105,18 @@ fn refresh_live_watch_config(
         return;
     }
     if let Ok(mut fresh) = load_config(config_dir) {
-        if force_all_repos {
-            fresh.capture_all_repos = true;
-        }
         merge_harness_dirs(&mut fresh.harness_dirs, cli_harness_dirs);
         if fresh.server_url.is_none()
             || (fresh.token.is_none() && fresh.server_url == cfg.server_url)
         {
             fresh.server_url = cfg.server_url.clone();
             fresh.local_archive = cfg.local_archive.clone();
+            fresh.send_from = cfg.send_from;
             fresh.token = cfg.token.clone();
+        }
+        // why: "all repos" was said for the server at the start, and another one has its own choice
+        if all_repos_on.is_some_and(|server| server == server_id(&fresh)) {
+            fresh.capture_all_repos = true;
         }
         let custom_count: usize = fresh.harness_dirs.values().map(Vec::len).sum();
         *cfg = fresh;
@@ -1477,11 +1520,27 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             "Run `tapekeep watch --otlp-listen <address>` and leave it running. It also works next to the background service.",
         ));
     }
-    if let Command::Up { port, db, .. } = &mut cmd {
-        let default_db = state_dir.join("local-archive.db");
+    if let Command::Up {
+        port,
+        db,
+        leave_team,
+        ..
+    } = &mut cmd
+    {
+        let default_db = usual_archive(&state_dir);
         let db_path =
             std::path::absolute(db.as_ref().unwrap_or(&default_db)).map_err(map_anyhow_error)?;
         let cfg = load_config(&config_dir).map_err(map_anyhow_error)?;
+        let leave = command_to_leave(&cfg, &state_dir, db.as_ref().map(|_| db_path.as_path()));
+        let has_person = !json_mode && io::stdin().is_terminal() && io::stdout().is_terminal();
+        let may_go_on = {
+            let mut keyboard = has_person.then(|| io::stdin().lock());
+            let keyboard = keyboard.as_mut().map(|k| k as &mut dyn BufRead);
+            may_leave_team(&cfg, &leave, *leave_team, keyboard, &mut io::stdout())?
+        };
+        if !may_go_on {
+            return Ok(());
+        }
         let places = Places {
             config_dir: &config_dir,
             db_path: &db_path,
@@ -1840,8 +1899,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
         },
 
         Command::Connect {
-            opt_in_only,
-            allow_repo,
+            repos,
             workspace,
             namespace,
             no_service,
@@ -1860,6 +1918,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             let valid = validate_server_url(&raw_url).map_err(map_anyhow_error)?;
             let base_url = valid.as_str().trim_end_matches('/').to_string();
             cfg.switch_server(&state_dir, &base_url, cli.token.is_some())?;
+            let old = OldArchive::left_by(&before, &cfg, &state_dir);
+            let is_new_border = cfg.send_from != before.send_from;
             let tok = cli
                 .token
                 .or_else(|| cfg.token.clone())
@@ -1873,6 +1933,12 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     )
                 })?;
 
+            cfg.token = Some(tok.clone());
+            let is_told = repos.are_named();
+            repos.save_in(&mut cfg);
+            let sending = Sending::new(&before, &cfg, is_told);
+            let has_person = !json_mode && io::stdin().is_terminal() && io::stdout().is_terminal();
+            sending.needs_a_person(has_person)?;
             let http = build_pinned_client().map_err(map_anyhow_error)?;
             let archive = cfg.local_archive.as_deref().filter(|_| !is_given);
             let server = proven_url(&http, &base_url, archive).await?;
@@ -1923,13 +1989,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 cfg.read_token = read_token;
             }
             cfg.server_url = Some(base_url.clone());
-            cfg.token = Some(tok.clone());
             if let Some(name) = namespace {
                 cfg.namespace = name;
-            }
-            cfg.capture_all_repos = !opt_in_only && allow_repo.is_empty();
-            if !allow_repo.is_empty() {
-                cfg.allowed_repos = allow_repo;
             }
             for root in workspace {
                 if !cfg.workspace_roots.contains(&root) {
@@ -1938,18 +1999,39 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             }
             merge_harness_dirs(&mut cfg.harness_dirs, &cli_harness_dirs);
             keep_folders_from_the_shell(&mut cfg);
+            let global_ignore = load_global_traceignore(&config_dir).map_err(map_anyhow_error)?;
+            let Some(old_chats) = sending.ask(&cfg, &global_ignore, &state_dir)? else {
+                return Ok(());
+            };
             let saved = save_changes(&config_dir, &before, &cfg, Server::Chosen)?;
             cfg = saved.config;
             let saved = saved.path;
+            let older = match &old {
+                Some(old) => old.look(&http).await,
+                None => None,
+            };
+            // why: the next step may send chats to the team, and that can't be taken back
+            if !json_mode {
+                println!("Connected to {base_url} as @{actor} (scope: {scope})");
+                let what_goes = what_goes_to(&cfg, &base_url);
+                if let Some(older) = &older {
+                    println!("{}", older.stays_here(&what_goes));
+                } else if is_new_border {
+                    println!("What was written before now isn't sent there.\n{what_goes}");
+                }
+                if let Some(line) = &old_chats.line {
+                    println!("{line}");
+                }
+            }
             explain_namespace(&before, &cfg);
 
             let redactor = load_redactor(&config_dir, &state_dir).map_err(map_anyhow_error)?;
-            let global_ignore = load_global_traceignore(&config_dir).map_err(map_anyhow_error)?;
             let collecting = Collecting {
                 state_dir: &state_dir,
                 redactor: &redactor,
                 ignore: &global_ignore,
                 http: &http,
+                facts: None,
             };
             let resumed = Queue::open(&state_dir, Limits::default())
                 .and_then(|mut q| q.resume())
@@ -1974,6 +2056,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             };
             let queue =
                 QueueStatus::read(&state_dir, &server_id(&cfg)).map_err(map_anyhow_error)?;
+            let older_chats = OlderChats::of(&state_dir, &cfg);
 
             let service_outcome = if no_service || cfg!(windows) {
                 None
@@ -2019,11 +2102,14 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                         "closed_folders": load_closed_folders(&state_dir),
                         "queue": queue,
                         "service": service_outcome,
+                        "older_sessions": older,
+                        "send_from": cfg.send_from,
+                        "chats_not_sent": older_chats.count(),
+                        "older_chats_sent": old_chats.count,
                     }))
                     .unwrap_or_default()
                 );
             } else {
-                println!("Connected to {base_url} as @{actor} (scope: {scope})");
                 println!("  Config   : {} (mode 0600)", saved.display());
                 println!(
                     "  Search   : {}",
@@ -2048,7 +2134,13 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     let extra_count: usize = cfg.harness_dirs.values().map(Vec::len).sum();
                     println!("  Profiles : {extra_count} custom harness dir(s) saved");
                 }
-                print_import(collected.as_ref(), &queue);
+                print_import(collected.as_ref(), &queue, &cfg);
+                if let Some(line) = older_chats.describe() {
+                    let leave = command_to_leave(&cfg, &state_dir, None);
+                    println!(
+                        "  Not Sent : {line} If some of it isn't in your own archive yet, run `{leave}`, then connect again."
+                    );
+                }
                 print_amp("  Amp      : ", &cfg, &state_dir);
                 if let Some(svc) = service_outcome {
                     if svc.enabled {
@@ -2413,6 +2505,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 "token_configured": cli.token.is_some() || cfg.token.is_some(),
                 "server_configured": url.is_some(),
                 "server_ready": server_ready,
+                "recording": background::is_recording(&state_dir),
                 "server_protocol": server_protocol,
                 "queue": queue.as_ref().ok(),
                 "queue_error": queue.as_ref().err().map(ToString::to_string),
@@ -2445,6 +2538,10 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 println!(
                     "  Server ready     : {}",
                     if server_ready { "yes" } else { "no" }
+                );
+                println!(
+                    "  Recording        : {}",
+                    background::describe(&cfg, &state_dir)
                 );
                 match &queue {
                     Ok(q) => {
@@ -2556,7 +2653,9 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     }
                     if !purge_data {
                         println!(
-                            "User config and local archive data preserved (pass --purge-data to delete)."
+                            "Your settings and your archive are kept in {} and {}. To delete them too, delete these two folders.",
+                            config_dir.display(),
+                            state_dir.display()
                         );
                     }
                 }
@@ -2564,8 +2663,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             if !kept.is_empty() {
                 return Err(CliError::new(
                     E_INTERNAL,
-                    "some files were kept because Tapekeep could not prove it created them",
-                    "Check the paths listed as kept, and delete them yourself if you want them gone.",
+                    "some files were kept",
+                    "The reason stands beside each of them. Delete them yourself if you want them gone.",
                 ));
             }
             Ok(())
@@ -2615,7 +2714,13 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     serde_json::to_string_pretty(&body).unwrap_or_default()
                 );
             } else {
-                print!("{}", format_search_table(&body));
+                let shown = match Window::of_a_person() {
+                    Some(window) => window.search(&body),
+                    None => {
+                        tables::for_reader(format_search_table(&body), io::stdout().is_terminal())
+                    }
+                };
+                print!("{shown}");
             }
             Ok(())
         }
@@ -2676,7 +2781,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     serde_json::to_string_pretty(&body).unwrap_or_default()
                 );
             } else {
-                print!("{}", format_session_detail(&body, raw, all));
+                let shown = format_session_detail(&body, raw, all);
+                print!("{}", tables::for_reader(shown, io::stdout().is_terminal()));
             }
             Ok(())
         }
@@ -2716,7 +2822,13 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     serde_json::to_string_pretty(&body).unwrap_or_default()
                 );
             } else {
-                print!("{}", format_failures_table(&body));
+                let shown = match Window::of_a_person() {
+                    Some(window) => window.failures(&body),
+                    None => {
+                        tables::for_reader(format_failures_table(&body), io::stdout().is_terminal())
+                    }
+                };
+                print!("{shown}");
             }
             Ok(())
         }
@@ -2740,7 +2852,13 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     serde_json::to_string_pretty(&body).unwrap_or_default()
                 );
             } else {
-                print!("{}", format_stats_report(&body));
+                let shown = match Window::of_a_person() {
+                    Some(window) => window.stats(&body),
+                    None => {
+                        tables::for_reader(format_stats_report(&body), io::stdout().is_terminal())
+                    }
+                };
+                print!("{shown}");
             }
             Ok(())
         }
@@ -3064,6 +3182,13 @@ async fn run_legacy_commands(
                     format!("opt-in allowlist: {}", cfg.allowed_repos.join(", "))
                 }
             );
+            let ignore = load_global_traceignore(&config_dir)?;
+            // why: init never sends every repo without --all-repos, and that is the yes
+            let sending = Sending::new(&before, &cfg, true);
+            let old_chats = sending.ask(&cfg, &ignore, &state_dir)?;
+            if let Some(line) = old_chats.and_then(|old| old.line) {
+                println!("{line}");
+            }
         }
 
         Command::Watch {
@@ -3088,6 +3213,7 @@ async fn run_legacy_commands(
             if all_repos {
                 cfg.capture_all_repos = true;
             }
+            let all_repos_on = all_repos.then(|| server_id(&cfg));
             for root in workspace {
                 if !cfg.workspace_roots.contains(&root) {
                     cfg.workspace_roots.push(root);
@@ -3115,17 +3241,15 @@ async fn run_legacy_commands(
             };
             let http = build_pinned_client()?;
 
-            let otlp_settings = Arc::new(Mutex::new(capture_settings(&cfg)));
             let otlp_task = if let Some(listening) = listening {
                 let bound = listening.address;
                 eprintln!(
                     "tapekeep watch: OTLP HTTP receiver listening on http://{bound} (POST /v1/logs, /v1/traces, /v1/metrics, /v1/events)"
                 );
                 let receiver = otlp_rx::OtlpReceiver {
-                    namespace: cfg.namespace.clone(),
                     client_id: cfg.client_id.clone(),
                     host_label: cfg.host_label.clone(),
-                    settings: Arc::clone(&otlp_settings),
+                    settings: Arc::new(Mutex::new(capture_settings(&cfg))),
                     redactor: Arc::clone(&redactor),
                     queue: Arc::new(Mutex::new(Queue::open(&state_dir, limits)?)),
                     memory: Arc::default(),
@@ -3140,6 +3264,7 @@ async fn run_legacy_commands(
                 redactor: &redactor,
                 ignore: &global_ignore,
                 http: &http,
+                facts: None,
             };
             if once {
                 let Some(mut collector) = collecting.start(limits).await? else {
@@ -3168,15 +3293,16 @@ async fn run_legacy_commands(
                             refresh_live_watch_config(
                                 &config_dir,
                                 cfg,
-                                all_repos,
+                                all_repos_on.as_deref(),
                                 cli_harness_dirs,
                                 &mut last_cfg_mtime,
                             );
-                            *otlp_settings.lock().unwrap_or_else(|e| e.into_inner()) =
-                                capture_settings(cfg);
+                            if let Some(serving) = &otlp_task {
+                                serving.take_over(capture_settings(cfg));
+                            }
                         },
                     )
-                    .await;
+                    .await?;
                 eprintln!("tapekeep watch: shutting down cleanly");
             }
             if let Some(serving) = otlp_task {
@@ -3194,6 +3320,8 @@ async fn run_legacy_commands(
             interval_secs,
             once,
             background,
+            no_open,
+            leave_team: _,
         } => {
             let port = port.unwrap_or(DEFAULT_PORT);
             if background && cfg!(windows) {
@@ -3201,11 +3329,27 @@ async fn run_legacy_commands(
             }
             let listening = otlp_rx::listen(otlp_listen).await?;
             let has_person = !json_mode && io::stdin().is_terminal() && io::stdout().is_terminal();
+            let db_path = db.unwrap_or_else(|| state_dir.join("local-archive.db"));
+            if first_run::is_shown(has_person) && first_run::is_first(&state_dir, &db_path) {
+                let cfg = load_config(&config_dir)?;
+                let places = build_discovery_config(
+                    &cfg.workspace_roots,
+                    &workspace,
+                    &cfg.harness_dirs,
+                    cli_harness_dirs,
+                );
+                let ignore = load_global_traceignore(&config_dir)?;
+                first_run::introduce(has_person, &logs_to_read(&places, &ignore));
+            }
             let program = amp::ready().filter(|_| has_person);
             let is_new_question = load_config(&config_dir)?.amp_chats.is_none();
+            if program.is_some() && is_new_question && first_run::is_shown(has_person) {
+                println!();
+            }
             let amp_answer = program
+                .as_ref()
                 .filter(|_| is_new_question)
-                .and_then(|program| amp::ask_at_the_keyboard(&program));
+                .and_then(|program| amp::ask_at_the_keyboard(program));
             fs::create_dir_all(&state_dir)?;
             #[cfg(unix)]
             {
@@ -3214,28 +3358,38 @@ async fn run_legacy_commands(
             }
             let only_up = lock_the_start(&state_dir)?;
             let daemon_bin = resolve_tapekeepd_bin(tapekeepd);
-            let db_path = db.unwrap_or_else(|| state_dir.join("local-archive.db"));
             let user_name = system_user_name();
-            let is_typed = handle.is_some();
-            let op_handle = handle.unwrap_or_else(|| handle_from_user_name(&user_name));
+            // why: after a question that got no answer, nobody sits there to answer another one
+            let has_answered = program.is_none() || !is_new_question || amp_answer.is_some();
+            let sign_in = SignIn {
+                user_name: &user_name,
+                typed: handle.as_deref(),
+                may_ask: !json_mode && has_answered && open::is_person_there(),
+            };
             let local_url = format!("http://127.0.0.1:{port}");
             let mut cfg = load_config(&config_dir)?;
             let db_path = std::path::absolute(&db_path)?;
             let mut local = cfg.clone();
             local.local_archive = Some(db_path.clone());
+            let own_server_id = server_id(&local);
             let is_unnamed = cfg.is_unnamed_local_archive();
             if !is_unnamed {
                 finish_old_queue_first(&state_dir, &server_id(&cfg), &server_id(&local))?;
             }
-            if !db_path.exists() {
-                eprintln!(
-                    "Creating the archive and importing your existing sessions. With hundreds of sessions this takes a few minutes."
-                );
+            let is_shown = first_run::is_shown(has_person);
+            if !is_shown && !sign_in.may_ask && !db_path.exists() {
+                eprintln!("{FIRST_IMPORT}");
             }
-            let is_new = create_local_archive(&daemon_bin, &db_path, &op_handle)?;
-            if is_new && !is_typed {
-                explain_handle(&user_name, &op_handle);
+            let new_handle = create_local_archive(&daemon_bin, &db_path, &sign_in)?;
+            let is_new = new_handle.is_some();
+            if !is_shown && sign_in.may_ask && is_new {
+                eprintln!("{FIRST_IMPORT}");
             }
+            if is_new {
+                first_run::first_import_begins(&state_dir);
+            }
+            let show = first_run::Show::begin(has_person, &state_dir, is_new);
+            let token_handle = new_handle.as_deref().or(handle.as_deref());
             // why: another server's tokens mean nothing to the archive on this machine
             if is_new || (!is_unnamed && cfg.local_archive != local.local_archive) {
                 local.token = None;
@@ -3245,15 +3399,16 @@ async fn run_legacy_commands(
                 local.namespace = "local".into();
             }
             if local.token.is_none() {
-                let tok = mint_local_scoped_token(&daemon_bin, &db_path, &op_handle, "ingest")?;
+                let tok = mint_local_scoped_token(&daemon_bin, &db_path, token_handle, "ingest")?;
                 local.token = Some(tok);
             }
             if local.read_token.is_none() {
                 let read_tok =
-                    mint_local_scoped_token(&daemon_bin, &db_path, &op_handle, "export")?;
+                    mint_local_scoped_token(&daemon_bin, &db_path, token_handle, "export")?;
                 local.read_token = Some(read_tok);
             }
             local.server_url = Some(local_url.clone());
+            local.send_from = None;
             local.capture_all_repos = true;
             if amp_answer.is_some() {
                 local.amp_chats = amp_answer;
@@ -3276,7 +3431,7 @@ async fn run_legacy_commands(
             };
             let use_service = background || places.starts_elsewhere_at_login(port);
             if let Some(old) = places.move_to(&http, port).await? {
-                println!("{}", moved(old, port));
+                first_run::tell(&moved(old, port));
             }
             if use_service {
                 places.hand_over_to_service(&http).await;
@@ -3316,8 +3471,8 @@ async fn run_legacy_commands(
             if !is_up && let Some(service) = bg_service.as_ref().filter(|s| s.enabled) {
                 match service_starts(&http, &db_path, port, &service.unit_names[0]).await {
                     ServiceStart::Up => is_up = true,
-                    ServiceStart::Ended => eprintln!(
-                        "The background service ended before its server answered. Starting the server directly."
+                    ServiceStart::Ended => first_run::say(
+                        "The background service ended before its server answered. Starting the server directly.",
                     ),
                     ServiceStart::Silent => bail!(
                         "the background service runs, but its server does not answer on {local_url} yet.\nRun this again in a few minutes. To see what the server says: `tapekeep down`, then `{UP_CMD}`."
@@ -3363,7 +3518,7 @@ async fn run_legacy_commands(
                     // why: an interrupted `up` can leave a server that was still starting until now
                     if has_ended && life(&db_path) == Life::Running {
                         if let Some(old) = places.move_to(&http, port).await? {
-                            println!("{}", moved(old, port));
+                            first_run::tell(&moved(old, port));
                             log_start = log_file.metadata()?.len();
                             child = spawn()?;
                             patience = Patience::new();
@@ -3374,7 +3529,7 @@ async fn run_legacy_commands(
                     if !upgrading
                         && let Some(notice) = said.lines().find(|l| l.starts_with(UPGRADE_NOTICE))
                     {
-                        eprintln!("{notice}");
+                        first_run::say(notice);
                         upgrading = true;
                     }
                     // why: a big archive is copied before its upgrade, which takes minutes
@@ -3401,21 +3556,32 @@ async fn run_legacy_commands(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 if upgrading {
-                    eprintln!("The archive is upgraded.");
+                    first_run::say("The archive is upgraded.");
                 }
             }
             drop(only_up);
+            let page = format!("{local_url}/login");
+            if !is_shown && is_new && sign_in.may_ask {
+                let is_open = !no_open && open::show_in_browser(&page);
+                let what = if is_open {
+                    "Your browser opens"
+                } else {
+                    "Sign in at"
+                };
+                println!("{what} {page}\n");
+            }
 
             let redactor = Arc::new(load_redactor(&config_dir, &state_dir)?);
             let global_ignore = load_global_traceignore(&config_dir)?;
-            let otlp_settings = Arc::new(Mutex::new(capture_settings(&cfg)));
+            if let Some(show) = &show {
+                show.import_begins((!no_open && sign_in.may_ask).then_some(page));
+            }
             let otlp_task = if let Some(listening) = listening {
                 let bound = listening.address;
                 let receiver = otlp_rx::OtlpReceiver {
-                    namespace: cfg.namespace.clone(),
                     client_id: cfg.client_id.clone(),
                     host_label: cfg.host_label.clone(),
-                    settings: Arc::clone(&otlp_settings),
+                    settings: Arc::new(Mutex::new(capture_settings(&cfg))),
                     redactor: Arc::clone(&redactor),
                     queue: Arc::new(Mutex::new(Queue::open(&state_dir, Limits::default())?)),
                     memory: Arc::default(),
@@ -3430,14 +3596,36 @@ async fn run_legacy_commands(
                 redactor: &redactor,
                 ignore: &global_ignore,
                 http: &http,
+                facts: show.as_ref().map(first_run::Show::facts),
             };
+            let import_began = Utc::now();
             let mut collector = collecting.start(Limits::default()).await?;
             let mut amp_server = AmpServer::new(&state_dir, &config_dir, once);
             let import = match &mut collector {
                 Some(collector) => {
                     let mut said = ImportProgress::new(&local_url);
-                    let import = collecting.run(&cfg, collector, &mut amp_server, |p| said.show(p));
-                    import.await.map(Some)
+                    let has_ended = Arc::clone(&amp_server.has_ended);
+                    let receiver = otlp_task.as_ref().map(|(_, serving)| serving.receiver());
+                    amp_server.stop_with(
+                        format!("Import stopped, `tapekeep up` continues it later. The server keeps running at {local_url} (`tapekeep down` stops it)."),
+                        move || {
+                            if let Some(receiver) = receiver {
+                                receiver.store_the_rest();
+                            }
+                        },
+                    );
+                    let import = collecting.run(&cfg, collector, &mut amp_server, |p| {
+                        let ended = otlp_rx::locked(&has_ended);
+                        if !*ended {
+                            match &show {
+                                Some(show) => show.progress(p),
+                                None => said.show(p),
+                            }
+                        }
+                    });
+                    let import = import.await;
+                    amp_server.stop_as_before();
+                    import.map(Some)
                 }
                 None => Ok(None),
             };
@@ -3461,60 +3649,92 @@ async fn run_legacy_commands(
                 None
             };
             let collected = import?;
-
-            println!("Tapekeep local archive is live:");
-            println!("  Console  : {local_url}/sessions");
-            println!("  Database : {}", db_path.display());
-            if let Some(pid) = spawned_pid {
-                println!(
-                    "  Daemon   : tapekeepd pid {pid} (log {})",
-                    log_path.display()
-                );
-            } else if bg_service.as_ref().is_some_and(|s| s.enabled) {
-                println!("  Daemon   : managed by user service on {local_url}");
-            } else {
-                println!("  Daemon   : attached to existing tapekeepd on {local_url}");
+            if collected.is_some() {
+                first_run::import_is_done(&state_dir, import_began);
             }
-            for svc in bg_service.iter().chain(&watcher_service) {
-                if svc.enabled {
+
+            if let Some(show) = &show {
+                let services = bg_service.iter().chain(&watcher_service);
+                let mut notes: Vec<_> = services.filter_map(service_note).collect();
+                let amp = load_amp_status(&state_dir);
+                notes.extend(amp::describe(&cfg, amp.as_ref()).map(|line| format!("Amp: {line}")));
+                notes.extend(claude_folders_hint(&claude_folders_not_read(
+                    &cfg,
+                    cli_harness_dirs,
+                )));
+                if let Some((bound, _)) = &otlp_task {
+                    notes.push(format!("OpenTelemetry is received on http://{bound}"));
+                }
+                show.finish(first_run::Finished {
+                    collected: collected.as_ref(),
+                    queue: &QueueStatus::read(&state_dir, &server_id(&cfg))?,
+                    notes,
+                    http: &http,
+                    url: &local_url,
+                    read_token: cfg.read_token.as_deref(),
+                    username: new_handle.as_deref(),
+                    is_background: watcher_service.as_ref().is_some_and(|s| s.enabled),
+                    is_once: once || background,
+                })
+                .await;
+            } else {
+                println!("Tapekeep local archive is live:");
+                println!("  Console  : {local_url}/sessions");
+                println!("  Database : {}", db_path.display());
+                if let Some(pid) = spawned_pid {
                     println!(
-                        "  Services : enabled & running ({})",
-                        svc.unit_names.join(", ")
+                        "  Daemon   : tapekeepd pid {pid} (log {})",
+                        log_path.display()
                     );
+                } else if bg_service.as_ref().is_some_and(|s| s.enabled) {
+                    println!("  Daemon   : managed by user service on {local_url}");
                 } else {
+                    println!("  Daemon   : attached to existing tapekeepd on {local_url}");
+                }
+                for svc in bg_service.iter().chain(&watcher_service) {
+                    if svc.enabled {
+                        println!(
+                            "  Services : enabled & running ({})",
+                            svc.unit_names.join(", ")
+                        );
+                    } else {
+                        println!(
+                            "  Services : units written ({}); note: {}",
+                            svc.written_paths
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            svc.enable_note
+                                .as_deref()
+                                .unwrap_or("enable manually with systemctl --user / launchctl")
+                        );
+                    }
+                }
+                if let Some((bound, _)) = &otlp_task {
                     println!(
-                        "  Services : units written ({}); note: {}",
-                        svc.written_paths
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        svc.enable_note
-                            .as_deref()
-                            .unwrap_or("enable manually with systemctl --user / launchctl")
+                        "  OTLP RX  : http://{bound} (POST /v1/logs, /v1/traces, /v1/metrics, /v1/events)"
                     );
                 }
-            }
-            if let Some((bound, _)) = &otlp_task {
-                println!(
-                    "  OTLP RX  : http://{bound} (POST /v1/logs, /v1/traces, /v1/metrics, /v1/events)"
+                print_import(
+                    collected.as_ref(),
+                    &QueueStatus::read(&state_dir, &server_id(&cfg))?,
+                    &cfg,
                 );
+                print_amp("  Amp      : ", &cfg, &state_dir);
+                println!(
+                    "  Query    : tapekeep search <words> | tapekeep stats | tapekeep down (to stop)"
+                );
+                print_claude_folders(&claude_folders_not_read(&cfg, cli_harness_dirs));
             }
-            print_import(
-                collected.as_ref(),
-                &QueueStatus::read(&state_dir, &server_id(&cfg))?,
-            );
-            print_amp("  Amp      : ", &cfg, &state_dir);
-            println!(
-                "  Query    : tapekeep search <words> | tapekeep stats | tapekeep down (to stop)"
-            );
-            print_claude_folders(&claude_folders_not_read(&cfg, cli_harness_dirs));
 
             if !once && !background {
-                println!(
-                    "\nWatching local harnesses every {}s (Ctrl+C to stop watcher; tapekeepd stays running)...",
-                    interval_secs.max(1)
-                );
+                if show.is_none() {
+                    println!(
+                        "\nWatching local harnesses every {}s (Ctrl+C to stop watcher; tapekeepd stays running)...",
+                        interval_secs.max(1)
+                    );
+                }
                 collecting
                     .keep_watching(
                         &mut cfg,
@@ -3525,21 +3745,25 @@ async fn run_legacy_commands(
                             refresh_live_watch_config(
                                 &config_dir,
                                 cfg,
-                                true,
+                                Some(&own_server_id),
                                 cli_harness_dirs,
                                 &mut last_cfg_mtime,
                             );
-                            *otlp_settings.lock().unwrap_or_else(|e| e.into_inner()) =
-                                capture_settings(cfg);
+                            if let Some((_, serving)) = &otlp_task {
+                                serving.take_over(capture_settings(cfg));
+                            }
                         },
                     )
-                    .await;
+                    .await?;
                 eprintln!(
                     "tapekeep up: watcher stopped cleanly (tapekeepd still serving at {local_url})"
                 );
             }
             if let Some((_, serving)) = otlp_task {
                 serving.stop();
+            }
+            if let Some(service) = &watcher_service {
+                background::after_the_start(service.enabled)?;
             }
         }
 
@@ -3586,9 +3810,12 @@ async fn run_legacy_commands(
                     let daemon_bin = resolve_tapekeepd_bin(tapekeepd.clone());
                     fs::create_dir_all(&state_dir)?;
                     let user_name = system_user_name();
-                    let own_handle = handle_from_user_name(&user_name);
-                    if create_local_archive(&daemon_bin, &db_path, &own_handle)? {
-                        explain_handle(&user_name, &own_handle);
+                    let sign_in = SignIn {
+                        user_name: &user_name,
+                        typed: None,
+                        may_ask: !json_mode && open::is_person_there(),
+                    };
+                    if create_local_archive(&daemon_bin, &db_path, &sign_in)?.is_some() {
                         println!("Run `{UP_CMD}` to collect your sessions into this archive.\n");
                     }
                     if enable {
@@ -3599,6 +3826,7 @@ async fn run_legacy_commands(
                             let old = cfg.clone();
                             cfg.server_url = Some(url);
                             cfg.local_archive = Some(db_path.clone());
+                            cfg.send_from = None;
                             if old.is_unnamed_local_archive() {
                                 Queue::open(&state_dir, Limits::default())?
                                     .move_uploads(&server_id(&old), &server_id(&cfg))?;
@@ -3684,6 +3912,7 @@ async fn run_legacy_commands(
                     serde_json::to_string_pretty(&serde_json::json!({
                         "queue": queue,
                         "installed_services": installed,
+                        "recording": background::is_recording(&state_dir),
                         "closed_folders": load_closed_folders(&state_dir),
                         "last_poll_errors": poll_errors,
                     }))?
@@ -3725,6 +3954,7 @@ async fn run_legacy_commands(
             if flush && let (Some(u), Some(t)) = (cfg.server_url.as_deref(), cfg.token.as_deref()) {
                 if let Some(mut collector) = open_collector(&state_dir, Limits::default()).await? {
                     let http = build_pinned_client()?;
+                    address_waiting(&cfg, &state_dir, &mut collector)?;
                     let sent =
                         upload_waiting(&http, u, t, &server_id(&cfg), &mut collector).await?;
                     println!("Sent {sent} upload(s) to {u}.");
@@ -3770,12 +4000,18 @@ async fn run_legacy_commands(
                 false
             };
             let not_read = claude_folders_not_read(&cfg, cli_harness_dirs);
+            let older = match OldArchive::left_for_a_team(&cfg) {
+                Some(old) => old.look(&build_pinned_client()?).await,
+                None => None,
+            };
+            let older_chats = OlderChats::of(&state_dir, &cfg);
             if json_mode {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "server_url": url,
                         "server_reachable": server_ok,
+                        "recording": background::is_recording(&state_dir),
                         "capture_all_repos": cfg.capture_all_repos,
                         "allowed_repos": cfg.allowed_repos,
                         "harness_dirs": cfg.harness_dirs,
@@ -3786,6 +4022,9 @@ async fn run_legacy_commands(
                         "amp": {"amp_chats": cfg.amp_chats, "last": load_amp_status(&state_dir)},
                         "last_poll_errors": poll_errors,
                         "claude_folders_not_read": not_read,
+                        "older_sessions": older,
+                        "send_from": cfg.send_from,
+                        "chats_not_sent": older_chats.count(),
                     }))?
                 );
             } else {
@@ -3797,12 +4036,25 @@ async fn run_legacy_commands(
                     "Server Reachable : {}",
                     if server_ok { "yes" } else { "no" }
                 );
+                println!(
+                    "Recording        : {}",
+                    background::describe(&cfg, &state_dir)
+                );
                 println!("Capture Policy   : {}", describe_capture_policy(&cfg));
                 if !cfg.harness_dirs.is_empty() {
                     let total_dirs: usize = cfg.harness_dirs.values().map(Vec::len).sum();
                     println!("Custom Profiles  : {total_dirs} configured dir(s)");
                 }
                 print_missing("Archive          : ", &queue, poll_errors.len(), &closed);
+                if let Some(older) = &older {
+                    println!(
+                        "Older Sessions   : on this computer. To look at them, {}",
+                        older.how_to_look()
+                    );
+                }
+                if let Some(line) = older_chats.describe() {
+                    println!("Not Sent         : {line}");
+                }
                 for line in describe_stops(&stops, &cfg.allowed_repos) {
                     println!("                   {line}");
                 }
@@ -3850,7 +4102,7 @@ async fn run_legacy_commands(
             }
         }
 
-        Command::Login { read_token } => {
+        Command::Login { read_token, repos } => {
             let before = load_config(&config_dir)?;
             let mut cfg = before.clone();
             let url = cli.url.or_else(|| cfg.server_url.clone()).ok_or_else(|| {
@@ -3866,13 +4118,7 @@ async fn run_legacy_commands(
             if clean_tok.is_none() && clean_read.is_none() {
                 bail!("pass --token <tk_ing_...> and/or --read-token <tk_rd_...>");
             }
-            let old_server = cfg.server_url.clone();
-            if cfg.switch_server(&state_dir, &url, true)? {
-                println!(
-                    "Removed the tokens saved for {}.",
-                    old_server.as_deref().unwrap_or("an unknown server")
-                );
-            }
+            let has_dropped = cfg.switch_server(&state_dir, &url, true)?;
             let mut updated_ingest = false;
             let mut updated_read = false;
             if let Some(tok) = clean_tok {
@@ -3899,6 +4145,23 @@ async fn run_legacy_commands(
                 cfg.read_token = Some(rt);
                 updated_read = true;
             }
+            let is_told = repos.are_named();
+            if is_told {
+                repos.save_in(&mut cfg);
+            }
+            let sending = Sending::new(&before, &cfg, is_told);
+            let has_person = !json_mode && io::stdin().is_terminal() && io::stdout().is_terminal();
+            sending.needs_a_person(has_person)?;
+            let ignore = load_global_traceignore(&config_dir)?;
+            let Some(old_chats) = sending.ask(&cfg, &ignore, &state_dir)? else {
+                return Ok(());
+            };
+            if has_dropped {
+                println!(
+                    "Removed the tokens saved for {}.",
+                    before.server_url.as_deref().unwrap_or("an unknown server")
+                );
+            }
             let saved = save_changes(&config_dir, &before, &cfg, Server::Chosen)?.path;
             let resumed = if updated_ingest {
                 Queue::open(&state_dir, Limits::default())?.resume()?
@@ -3915,6 +4178,12 @@ async fn run_legacy_commands(
                 "Saved {kinds} to {} (mode 0600); {resumed} held upload(s) will be tried again.",
                 saved.display()
             );
+            if updated_ingest && !cfg.capture_all_repos && cfg.allowed_repos.is_empty() {
+                println!("{NO_REPO_CHOSEN}");
+            }
+            if let Some(line) = old_chats.line {
+                println!("{line}");
+            }
         }
     }
 
@@ -4005,7 +4274,7 @@ impl<'a> ImportProgress<'a> {
     }
 }
 
-fn print_import(collected: Option<&Collected>, queue: &QueueStatus) {
+fn print_import(collected: Option<&Collected>, queue: &QueueStatus, cfg: &ClientConfig) {
     match collected {
         Some(c) => println!(
             "  Backfill : {} redacted event(s) read from {} log(s)",
@@ -4015,7 +4284,21 @@ fn print_import(collected: Option<&Collected>, queue: &QueueStatus) {
     }
     let unread_files = collected.map_or(0, |c| c.errors.len());
     let closed = collected.map_or(&[][..], |c| &c.closed);
-    print_missing("  Archive  : ", queue, unread_files, closed);
+    let is_all_there = unread_files == 0 && closed.is_empty() && queue.all_archived();
+    let has_no_repo = !cfg.capture_all_repos && cfg.allowed_repos.is_empty();
+    // why: "everything is in the archive" would sound as if the team had the older sessions too
+    if is_all_there && has_no_repo {
+        println!("  Archive  : nothing goes there until you name a repo with `--allow-repo`");
+    } else if is_all_there && cfg.send_from.is_some() {
+        let from = if cfg.capture_all_repos {
+            ""
+        } else {
+            " from the repos above"
+        };
+        println!("  Archive  : new messages{from} go to your team");
+    } else {
+        print_missing("  Archive  : ", queue, unread_files, closed);
+    }
     if let Some(line) = collected.and_then(|c| still_being_written(c.waiting)) {
         println!("  Waiting  : {line}");
     }
@@ -4180,43 +4463,55 @@ fn format_search_table(body: &serde_json::Value) -> String {
     ));
     out.push_str(&format!("{}\n", "-".repeat(120)));
     for s in rows {
-        let uid = s.get("session_uid").and_then(|v| v.as_str()).unwrap_or("-");
-        let harness = s.get("harness").and_then(|v| v.as_str()).unwrap_or("-");
-        let actor = s
-            .get("actor_handle")
-            .and_then(|v| v.as_str())
-            .unwrap_or("-");
-        let repo = s.get("repo_slug").and_then(|v| v.as_str()).unwrap_or("-");
-        let ev = s.get("event_count").and_then(|v| v.as_i64()).unwrap_or(0);
-        let err = s.get("error_count").and_then(|v| v.as_i64()).unwrap_or(0);
-        let tok = s.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0)
-            + s.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0)
-            + s.get("cache_read_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-        let title = match link_label(s) {
-            Some(label) => format!("[{label}] {}", title_of(s)),
-            None => title_of(s).to_string(),
-        };
+        let [uid, harness, dev, repo, ev, err, tokens, title] = session_cells(s);
+        let (repo, title) = (trunc_cell(&repo, 18), trunc_cell(&title, 34));
         out.push_str(&format!(
-            "{:<36} {:<12} {:<10} {:<18} {:>5} {:>4} {:>7}  {}\n",
-            uid,
-            trunc_cell(harness, 12),
-            trunc_cell(&format!("@{actor}"), 10),
-            trunc_cell(repo, 18),
-            ev,
-            err,
-            format_compact_count(tok),
-            trunc_cell(&title, 34),
+            "{uid:<36} {harness:<12} {dev:<10} {repo:<18} {ev:>5} {err:>4} {tokens:>7}  {title}\n"
         ));
     }
-    if let Some(first_uid) = rows[0].get("session_uid").and_then(|v| v.as_str()) {
-        out.push_str(&format!(
+    out.push_str(&how_to_inspect(rows));
+    out
+}
+
+fn how_to_inspect(rows: &[serde_json::Value]) -> String {
+    match rows[0].get("session_uid").and_then(|v| v.as_str()) {
+        Some(first_uid) => format!(
             "\n{} session(s). Inspect one: tapekeep show {first_uid}\n",
             rows.len()
-        ));
+        ),
+        None => String::new(),
     }
-    out
+}
+
+fn session_cells(s: &serde_json::Value) -> [String; 8] {
+    let uid = s.get("session_uid").and_then(|v| v.as_str()).unwrap_or("-");
+    let harness = s.get("harness").and_then(|v| v.as_str()).unwrap_or("-");
+    let actor = s
+        .get("actor_handle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let repo = s.get("repo_slug").and_then(|v| v.as_str()).unwrap_or("-");
+    let ev = s.get("event_count").and_then(|v| v.as_i64()).unwrap_or(0);
+    let err = s.get("error_count").and_then(|v| v.as_i64()).unwrap_or(0);
+    let tok = s.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0)
+        + s.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0)
+        + s.get("cache_read_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+    let title = match link_label(s) {
+        Some(label) => format!("[{label}] {}", title_of(s)),
+        None => title_of(s).to_string(),
+    };
+    [
+        uid.to_string(),
+        trunc_cell(harness, 12),
+        trunc_cell(&format!("@{actor}"), 10),
+        repo.to_string(),
+        ev.to_string(),
+        err.to_string(),
+        format_compact_count(tok),
+        title,
+    ]
 }
 
 const SHOW_EVENTS_PER_REQUEST: usize = 2500;
@@ -4443,27 +4738,37 @@ fn format_failures_table(body: &serde_json::Value) -> String {
     ));
     out.push_str(&format!("{}\n", "-".repeat(100)));
     for f in rows {
-        let count = f.get("occurrences").and_then(|v| v.as_i64()).unwrap_or(0);
-        let harness = f.get("harness").and_then(|v| v.as_str()).unwrap_or("-");
-        let tool = f.get("tool_name").and_then(|v| v.as_str()).unwrap_or("-");
-        let fp = f
-            .get("error_fingerprint")
-            .and_then(|v| v.as_str())
-            .unwrap_or("-");
-        let sample = f
-            .get("sample_summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let [count, harness, tool, fingerprint, sample] = failure_cells(f);
         out.push_str(&format!(
-            "{:>4}x  {:<14} {:<18} {:<16} {}\n",
-            count,
-            trunc_cell(harness, 14),
-            trunc_cell(tool, 18),
-            trunc_cell(fp, 16),
-            trunc_cell(sample, 48),
+            "{count:>5}  {:<14} {:<18} {:<16} {}\n",
+            trunc_cell(&harness, 14),
+            trunc_cell(&tool, 18),
+            trunc_cell(&fingerprint, 16),
+            trunc_cell(&sample, 48),
         ));
     }
     out
+}
+
+fn failure_cells(f: &serde_json::Value) -> [String; 5] {
+    let count = f.get("occurrences").and_then(|v| v.as_i64()).unwrap_or(0);
+    let harness = f.get("harness").and_then(|v| v.as_str()).unwrap_or("-");
+    let tool = f.get("tool_name").and_then(|v| v.as_str()).unwrap_or("-");
+    let fp = f
+        .get("error_fingerprint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let sample = f
+        .get("sample_summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    [
+        format!("{count}x"),
+        harness.to_string(),
+        tool.to_string(),
+        fp.to_string(),
+        sample.to_string(),
+    ]
 }
 
 fn format_stats_report(body: &serde_json::Value) -> String {
@@ -4557,6 +4862,17 @@ struct ServiceInstallOptions {
     port: u16,
     db_path: Option<PathBuf>,
     tapekeepd_bin: Option<PathBuf>,
+}
+
+fn service_note(service: &ServiceInstallOutcome) -> Option<String> {
+    let note = service.enable_note.as_deref();
+    (!service.enabled).then(|| {
+        format!(
+            "The background service {} is not running: {}",
+            service.unit_names.join(", "),
+            note.unwrap_or("enable it with systemctl --user or launchctl")
+        )
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -5021,9 +5337,21 @@ fn handle_from_user_name(user_name: &str) -> String {
     handle
 }
 
-fn create_local_archive(daemon_bin: &Path, db_path: &Path, handle: &str) -> Result<bool> {
+struct SignIn<'a> {
+    user_name: &'a str,
+    typed: Option<&'a str>,
+    may_ask: bool,
+}
+
+const FIRST_IMPORT: &str = "Creating the archive and importing your existing sessions. With hundreds of sessions this takes a few minutes.";
+
+fn create_local_archive(
+    daemon_bin: &Path,
+    db_path: &Path,
+    sign_in: &SignIn<'_>,
+) -> Result<Option<String>> {
     if db_path.exists() {
-        return Ok(false);
+        return Ok(None);
     }
     let beside = |suffix: &str| {
         let mut name = db_path.file_name().unwrap_or_default().to_os_string();
@@ -5036,7 +5364,7 @@ fn create_local_archive(daemon_bin: &Path, db_path: &Path, handle: &str) -> Resu
     let lock = fs::File::create(beside(".lock"))?;
     lock.lock()?;
     if db_path.exists() {
-        return Ok(false);
+        return Ok(None);
     }
     let unfinished_start = beside(".new-");
     if let Some(folder) = db_path.parent() {
@@ -5051,11 +5379,30 @@ fn create_local_archive(daemon_bin: &Path, db_path: &Path, handle: &str) -> Resu
     }
     // why: an interrupted `up` can leave its tapekeepd running, so every try has its own file
     let unfinished = beside(&format!(".new-{}", new_ulid()));
-    let password = format!("tk-{}-{}", new_ulid(), new_ulid());
+    let suggested = sign_in.typed.map_or_else(
+        || handle_from_user_name(sign_in.user_name),
+        ToString::to_string,
+    );
+    let choice = match sign_in.may_ask {
+        true => own_password::choose(&suggested, sign_in.typed.is_some())?,
+        false => Choice::NobodyThere,
+    };
+    let was_asked = choice != Choice::NobodyThere;
+    let (handle, own) = match choice {
+        Choice::Of(handle, own) => (handle, own),
+        Choice::NobodyThere => (suggested, None),
+        Choice::Stopped => {
+            return Err(
+                CliError::stopped("Nothing was created. The next start asks again.").into(),
+            );
+        }
+    };
+    let has_own = own.is_some();
+    let password = own.unwrap_or_else(|| format!("tk-{}-{}", new_ulid(), new_ulid()));
     let init_out = ProcessCommand::new(daemon_bin)
         .arg("--db")
         .arg(&unfinished)
-        .args(["init", "--handle", handle, "--team", "local"])
+        .args(["init", "--handle", &handle, "--team", "local"])
         .env("TAPEKEEP_INIT_PASSWORD", &password)
         .output()
         .with_context(|| {
@@ -5090,36 +5437,45 @@ fn create_local_archive(daemon_bin: &Path, db_path: &Path, handle: &str) -> Resu
         bail!("tapekeepd init failed: {}", said.trim());
     }
     // why: nothing can show this password again, so it comes before the archive counts as created
-    println!("Sign-in for the web app (save it now, it is shown only once):");
-    println!("  handle   : {handle}");
-    println!("  password : {password}");
-    let reset = quoting::command(&[
-        &daemon_bin.to_string_lossy(),
-        "--db",
-        &db_path.to_string_lossy(),
-        "reset-password",
-        "--handle",
-        handle,
-        "--password",
-        quoting::NEW_PASSWORD,
-    ]);
-    println!("  (Reset anytime via: {reset})\n");
+    if has_own {
+        println!("Your sign-in: {handle}, with the password you chose.\n");
+    } else {
+        println!("Sign-in for the web app (save it now, it is shown only once):");
+        println!("  handle   : {handle}");
+        println!("  password : {password}");
+        let reset = quoting::command(&[
+            &daemon_bin.to_string_lossy(),
+            "--db",
+            &db_path.to_string_lossy(),
+            "reset-password",
+            "--handle",
+            &handle,
+            "--password",
+            quoting::NEW_PASSWORD,
+        ]);
+        println!("  (Reset anytime via: {reset})\n");
+    }
     fs::rename(&unfinished, db_path)?;
-    Ok(true)
+    if !was_asked && sign_in.typed.is_none() {
+        explain_handle(sign_in.user_name, &handle);
+    }
+    Ok(Some(handle))
 }
 
 fn mint_local_scoped_token(
     daemon_bin: &Path,
     db_path: &Path,
-    handle: &str,
+    handle: Option<&str>,
     scope: &str,
 ) -> Result<String> {
+    // why: without a name the token gets the one that the archive's owner chose
+    let handle = handle.into_iter().flat_map(|handle| ["--handle", handle]);
     let out = ProcessCommand::new(daemon_bin)
         .arg("--db")
         .arg(db_path)
-        .args([
-            "token", "mint", "--handle", handle, "--scope", scope, "--team", "local",
-        ])
+        .args(["token", "mint"])
+        .args(handle)
+        .args(["--scope", scope, "--team", "local"])
         .output()
         .with_context(|| format!("invoke {} token mint", daemon_bin.display()))?;
     if !out.status.success() {
@@ -5145,7 +5501,9 @@ fn logs_after_telemetry(cfg: &ClientConfig, imported: &[String]) -> Vec<String> 
 fn capture_settings(cfg: &ClientConfig) -> otlp_rx::CaptureSettings {
     let (roots, dirs) = (&cfg.workspace_roots, &cfg.harness_dirs);
     otlp_rx::CaptureSettings {
+        namespace: cfg.namespace.clone(),
         server: server_id(cfg),
+        send_from: cfg.send_from,
         allowed_repos: (!cfg.capture_all_repos).then(|| cfg.allowed_repos.clone()),
         discovery: build_discovery_config(roots, &[], dirs, &BTreeMap::new()),
     }
@@ -5517,6 +5875,38 @@ allowed_repos = []
     }
 
     #[test]
+    fn all_repos_is_not_taken_along_to_another_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = |feedback_enabled| ClientConfig {
+            server_url: Some("https://team.example".into()),
+            token: Some("t".into()),
+            allowed_repos: vec!["acme/app".into()],
+            feedback_enabled,
+            ..ClientConfig::default()
+        };
+        let mut own = ClientConfig {
+            server_url: Some("http://127.0.0.1:7620".into()),
+            local_archive: Some("/data/archive.db".into()),
+            token: Some("own".into()),
+            ..ClientConfig::default()
+        };
+        let own_id = server_id(&own);
+        let mut live = own.clone();
+        let mut reload = |saved: &ClientConfig| {
+            save_config(dir.path(), saved).unwrap();
+            let folders = BTreeMap::new();
+            refresh_live_watch_config(dir.path(), &mut live, Some(&own_id), &folders, &mut None);
+            live.capture_all_repos
+        };
+        assert_eq!(
+            [team(false), team(true)].each_ref().map(&mut reload),
+            [false; 2]
+        );
+        own.feedback_enabled = true;
+        assert!(reload(&own));
+    }
+
+    #[test]
     fn harnesses_add_remove_and_live_watch_config_hot_reload() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = ClientConfig::default();
@@ -5545,7 +5935,7 @@ allowed_repos = []
         refresh_live_watch_config(
             dir.path(),
             &mut live,
-            false,
+            None,
             &BTreeMap::new(),
             &mut last_mtime,
         );
@@ -5578,7 +5968,7 @@ allowed_repos = []
             };
             save_config(dir.path(), &pair(url, token)).unwrap();
             let mut live = pair(Some("https://cli.example"), Some("cli"));
-            refresh_live_watch_config(dir.path(), &mut live, false, &BTreeMap::new(), &mut None);
+            refresh_live_watch_config(dir.path(), &mut live, None, &BTreeMap::new(), &mut None);
             (live.server_url.unwrap(), live.token)
         };
         let cli = ("https://cli.example".to_string(), Some("cli".to_string()));

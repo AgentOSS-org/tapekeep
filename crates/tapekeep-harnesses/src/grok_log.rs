@@ -91,11 +91,13 @@ impl Chats {
         } else {
             parent.map(Origin::ForkOf)
         };
+        let created_at = parse_timestamp(summary.get("created_at"));
         Some(Chat {
             id: id.to_string(),
             title: text(&summary["generated_title"]).or_else(|| text(&summary["session_summary"])),
             folder: text(&summary["info"]["cwd"]),
-            created_at: parse_timestamp(summary.get("created_at")),
+            created_at,
+            is_start_told: created_at.is_some(),
             is_listed: !is_helper || origin.is_some(),
             origin: origin.unwrap_or(Origin::Own),
         })
@@ -176,7 +178,7 @@ pub(crate) fn poll_grok_log(
         prev,
         |state: &mut LogState, line, repos| {
             let mut out = Writer::new(namespace);
-            read_line(&mut out, &mut chats, id, state, line)?;
+            let is_undated = read_line(&mut out, &mut chats, id, state, line)?;
             for (uid, folder) in &out.folders {
                 if let Some(session) = out.sessions.get_mut(uid) {
                     session.repo_slug = repos.slug(folder);
@@ -185,7 +187,8 @@ pub(crate) fn poll_grok_log(
             Some(ParsedBatchFragment {
                 sessions: out.sessions,
                 events: out.events,
-                command_folder: None,
+                is_undated,
+                ..ParsedBatchFragment::default()
             })
         },
     )?;
@@ -199,6 +202,7 @@ pub(crate) fn poll_grok_log(
             out.add_session(&own, DateTime::from_timestamp_nanos(prev.mtime_ns), None);
             out.name_repos();
             read.sessions = out.sessions.into_values().collect();
+            read.undated = out.undated;
             read.next_checkpoint = Some(SourceCheckpoint {
                 mtime_ns: named_ns,
                 ..prev.clone()
@@ -214,14 +218,15 @@ fn read_line(
     own_id: &str,
     state: &mut LogState,
     line: &Line<'_>,
-) -> Option<()> {
+) -> Option<bool> {
     let mut raw: Value = serde_json::from_str(line.text).ok()?;
     show_bytes_as_text(&mut raw);
     let (update, meta) = (&raw["params"]["update"], &raw["params"]["_meta"]);
     let kind = update["sessionUpdate"].as_str()?;
     let at = parse_timestamp(meta.get("agentTimestampMs"))
-        .or_else(|| parse_timestamp(raw.get("timestamp")))
-        .unwrap_or(line.fallback_time);
+        .or_else(|| parse_timestamp(raw.get("timestamp")));
+    let is_undated = at.is_none();
+    let at = at.unwrap_or(line.fallback_time);
     let at_ms = at.timestamp_millis();
 
     let is_asked = kind == "user_message_chunk";
@@ -247,6 +252,7 @@ fn read_line(
         title: None,
         folder: None,
         created_at: None,
+        is_start_told: false,
         origin: Origin::Own,
         is_listed: true,
     });
@@ -345,7 +351,7 @@ fn read_line(
             let reason = update["stop_reason"].as_str().unwrap_or("end_turn");
             if reason == "end_turn" {
                 out.add_session(&turn.owner, at, turn.model.as_deref());
-                return Some(());
+                return Some(is_undated);
             }
             let kind = if reason == "error" {
                 EventKind::Error
@@ -368,7 +374,7 @@ fn read_line(
         }
         _ => return None,
     }
-    Some(())
+    Some(is_undated)
 }
 
 // why: Grok writes command output as a list of byte values, in which no secret would be recognised

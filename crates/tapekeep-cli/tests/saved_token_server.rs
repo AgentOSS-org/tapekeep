@@ -124,7 +124,7 @@ mod saved_token_server {
         (&["mcp"], INIT),
         (&["ingest", "--flush"], EVENT),
         (&["watch", "--once"], ""),
-        (&["connect", "--no-service"], ""),
+        (&["connect", "--no-service", "--all-repos"], ""),
         (&["init", "--all-repos"], ""),
         (&["login", "--read-token", "tk_rd_new"], ""),
     ];
@@ -207,6 +207,34 @@ mod saved_token_server {
             run(home.path(), &args, stdin).unwrap();
             assert!(own.requests().contains("saved"), "{args:?}");
             assert_eq!(elsewhere.requests(), "", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn login_to_a_team_does_not_take_all_repos_along_from_the_own_archive() {
+        const TEAM_CONFIG: &str = "namespace = \"default\"";
+        for (own, all_repos) in [
+            (
+                "namespace = \"local\"\nlocal_archive = \"/data/archive.db\"",
+                false,
+            ),
+            ("namespace = \"local\"", false),
+            (TEAM_CONFIG, true),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            save(home.path(), "http://127.0.0.1:7620").unwrap();
+            let saved = || fs::read_to_string(config(home.path())).unwrap();
+            fs::write(config(home.path()), saved().replace(TEAM_CONFIG, own)).unwrap();
+            let login = |url| {
+                let args = ["login", "--url", url, "--token", "tk_ing_team"];
+                let (out, said) = run(home.path(), &args, "").unwrap();
+                assert!(out.status.success(), "{said}");
+                (saved().contains("capture_all_repos = true"), said)
+            };
+            assert!(login("http://127.0.0.1:7620").0, "{own}");
+            let (sends_all, said) = login("https://team.example");
+            assert_eq!(sends_all, all_repos, "{own}");
+            assert_eq!(said.contains("No repo is sent"), !all_repos, "{said}");
         }
     }
 }

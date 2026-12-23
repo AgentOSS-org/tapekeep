@@ -395,6 +395,7 @@ mod queue {
             c.save(Some(range(0, 2)), "log", server, None).unwrap();
         }
         c.save(Some(range(2, 5)), "log", "", None).unwrap();
+        c.claim_rows_without_server(OTHER).unwrap();
 
         let mut sent = Vec::new();
         while let Some(u) = c.next_upload(OTHER, 0).unwrap() {
@@ -417,13 +418,20 @@ mod queue {
     }
 
     #[test]
-    fn a_row_made_without_a_server_belongs_to_the_first_one_it_is_offered_to() {
+    fn a_row_made_without_a_server_belongs_to_the_first_one_that_claims_it() {
         const OTHER: &str = "https://b.example";
         let dir = tempdir().unwrap();
         let mut c = collector(dir.path());
         c.save(Some(range(0, 2)), "log", "", None).unwrap();
         c.save(Some(range(0, 2)), "stdin", SERVER, None).unwrap();
         c.save(Some(range(2, 4)), "log", "", None).unwrap();
+        c.claim_rows_without_server("").unwrap();
+        assert!(
+            c.next_upload(OTHER, 0).unwrap().is_none(),
+            "nobody claimed it"
+        );
+        c.claim_rows_without_server(SERVER).unwrap();
+        c.claim_rows_without_server(OTHER).unwrap();
         assert!(c.next_upload(SERVER, 0).unwrap().is_some());
         assert!(c.next_upload(OTHER, 0).unwrap().is_none());
         assert_eq!(take_all(&mut c).len(), 2);
@@ -434,6 +442,41 @@ mod queue {
         c.move_uploads(SERVER, OTHER).unwrap();
         assert!(c.next_upload(SERVER, 0).unwrap().is_none());
         assert!(c.next_upload(OTHER, 0).unwrap().is_some());
+    }
+
+    #[test]
+    fn rows_without_a_server_are_read_again_or_shared_out() {
+        const OWN: &str = "/home/tester/local-archive.db";
+        let dir = tempdir().unwrap();
+        let mut c = collector(dir.path());
+        let log = dir.path().join("a.jsonl");
+        fs::write(&log, "{}").unwrap();
+        let log = log.to_str().unwrap();
+        let at = |source_id: &str, path: &str| SourceCheckpoint {
+            source_id: source_id.into(),
+            path: path.into(),
+            ..position(1)
+        };
+        c.save(Some(range(0, 2)), log, "", Some(&at("here", log)))
+            .unwrap();
+        let gone = at("gone", "/gone/b.jsonl");
+        c.save(Some(range(3, 6)), "/gone/b.jsonl", "", Some(&gone))
+            .unwrap();
+        c.save(Some(range(6, 7)), "log", SERVER, None).unwrap();
+
+        c.share_out_rows_without_server(SERVER, OWN, |s| s.session_uid == "ses_1")
+            .unwrap();
+        assert!(c.position("here").unwrap().is_none(), "it is read again");
+        assert!(
+            c.position("gone").unwrap().is_some(),
+            "it can't be read again"
+        );
+        let sent: Vec<_> = take_all(&mut c).iter().flat_map(uids).collect();
+        assert_eq!(sent, ["evt_6", "evt_4"]);
+        let kept = c.next_upload(OWN, 0).unwrap().unwrap();
+        let kept = decode(&kept.payload);
+        assert_eq!(uids(&kept), ["evt_3", "evt_5"]);
+        assert!(kept.sessions.iter().all(|s| s.session_uid != "ses_1"));
     }
 
     #[test]
@@ -503,6 +546,7 @@ mod queue {
         );
         let mut c = collector(dir.path());
         assert!(c.position("log").unwrap().is_some());
+        c.claim_rows_without_server(SERVER).unwrap();
         assert_eq!(take_all(&mut c).len(), 2);
         assert!(!dir.path().join("spool").exists());
     }
@@ -515,6 +559,7 @@ mod queue {
             fs::write(dir.path().join("spool/mine.txt"), "keep").unwrap();
             let mut c = collector(dir.path());
             assert!(c.position("log").unwrap().is_none());
+            c.claim_rows_without_server(SERVER).unwrap();
             assert_eq!(take_all(&mut c).len(), 1);
             assert!(dir.path().join("spool/mine.txt").exists());
             assert!(!dir.path().join("spool/b.zst").exists());

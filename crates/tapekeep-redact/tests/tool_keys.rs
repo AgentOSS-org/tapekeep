@@ -19,6 +19,10 @@ const PLACES: &[(&str, &str)] = &[
         "{\"arguments\":\"{\\\"cmd\\\":\\\"login\\\\n{}\\\\n\\\"}\"}",
     ),
     ("in true colour", "\u{1b}[38;2;155;187;187m{}\u{1b}[K"),
+    (
+        "in two true colours",
+        "\u{1b}[1;4;38;2;155;187;187;48;2;100;110;120m{}\u{1b}[K",
+    ),
     ("after a cleared line", "\u{1b}[K{}"),
     ("after an escaped sign", "{\"html\":\"\\u0022{}\\u0022\"}"),
     ("in a web address", "https:~~a.example/?q=%22{}%22"),
@@ -101,6 +105,38 @@ fn keys(m: &mut Made) -> Vec<(&'static str, String)> {
         ("Goose with Databricks", key(["da", "pi"], HEX, 32)),
         ("Grok", key(["xa", "i-"], LETTERS, 80)),
     ];
+    for (service, start, from, len) in [
+        ("Codex renewal", ["r", "t_"], DASHED, 90),
+        ("Google sign-in code", ["4/", "0A"], DASHED, 70),
+        ("Google renewal, another", ["1/", "/1"], DASHED, 95),
+        (
+            "Google sign-in code in an address",
+            ["4%2F", "0A"],
+            DASHED,
+            70,
+        ),
+        ("Google renewal in an address", ["1%2F", "%2F0"], DASHED, 95),
+        ("Groq", ["gs", "k_"], LETTERS, 52),
+        ("Perplexity", ["ppl", "x-"], LETTERS, 48),
+        ("Fireworks", ["f", "w_"], LETTERS, 24),
+        ("Cerebras", ["cs", "k-"], LETTERS, 48),
+        ("NVIDIA", ["nva", "pi-"], DASHED, 64),
+        ("Replicate", ["r", "8_"], LETTERS, 37),
+        ("Vercel", ["vc", "p_"], LETTERS, 56),
+        ("Vercel gateway", ["vc", "k_"], LETTERS, 56),
+        ("Tavily", ["tvl", "y-"], LETTERS, 32),
+        ("Tavily, for development", ["tvly-", "dev-"], LETTERS, 32),
+        ("Notion", ["nt", "n_"], LETTERS, 46),
+        ("Linear", ["lin_", "api_"], LETTERS, 40),
+        ("Sentry", ["sntr", "yu_"], HEX, 64),
+        ("Figma", ["fig", "d_"], DASHED, 40),
+        ("Supabase", ["sb", "p_"], HEX, 40),
+        ("Supabase project", ["sb_", "secret_"], DASHED, 31),
+    ] {
+        all.push((service, key(start, from, len)));
+    }
+    let sentry = key(["sntr", "ys_"], LETTERS, 120);
+    all.push(("Sentry, company", key([&sentry, "_"], LETTERS, 43)));
     let id = key(["sgamp_", "user_"], LETTERS, 26);
     all.push(("Amp", key([&id, "_"], HEX, 64)));
     all.push(("Amp short", key(["sga", "mp_"], LETTERS, 40)));
@@ -186,6 +222,15 @@ fn ordinary_text_that_looks_a_little_like_a_key_stays() {
         "agent --api-key $env:CURSOR_API_KEY, --api-key authenticates-the-request",
         "GH_TOKEN: process.env.GITHUB_TOKEN_V2,",
         "a bearer authentication-scheme-description and set -x MY_TOKEN $OTHER_TOKEN",
+        "vercel, vercel_deploy_hook_for_the_preview_branch_2 and vck_...",
+        "gsk_your_groq_api_key_here, tvly-YOUR_API_KEY, tvly-your-api-key-from-the-dashboard-2026",
+        "model pplx-decider-flash-v1.3 or pplx-70b-online",
+        "rt_mutex_adjust_prio_chain_with_deadlock_detection_and_timeout_v2(lock, 1)",
+        "fw_download_progress_callback_v2 and r8_shrinker_rules_for_release_builds",
+        "sb_secret_key_for_the_edge_function_runtime_v2, sbp_table_partition_2",
+        "https://a.example/v1//a-long-name-of-a-page-about-many-things-2026.html",
+        "score 4/0 and 24/0A, lin_api_client, ntn_page_id, figd_plugin",
+        "mcp add x --client-secret (you are asked for it), --client-secret $MY_CLIENT_SECRET",
         "const openAiKey = config.get(\"openAiKey\")",
     ] {
         assert_eq!(r.scrub_text(ordinary, false).text, ordinary);
@@ -217,6 +262,7 @@ fn every_tools_sign_in_file_is_hidden() {
         ("Cursor, command line", "cursor-agent --api-key {} --print hi".into()),
         ("Cursor, saved command", r#"["cursor-agent","--api-key","{}"]"#.into()),
         ("Cline, commands", "cline auth -p x -k {}\ncline auth --apikey {}\n".into()),
+        ("Claude Code, MCP", "claude mcp add x --client-secret {}\nclaude mcp add x --client-secret={} --client-id y".into()),
         ("any tool, MCP", r#"{"headers":{"Authorization":"Bearer {}"}}"#.into()),
         ("Codex, MCP", "http_headers = { \"Authorization\" = \"Bearer {}\" }\nexperimental_bearer_token = \"{}\"\nenv = { \"MY_API_KEY\" = \"{}\" }".into()),
         ("Claude Code with Bedrock", r#"{"env":{"AWS_BEARER_TOKEN_BEDROCK":"{}"}}"#.into()),
@@ -248,4 +294,416 @@ fn every_tools_sign_in_file_is_hidden() {
         }
     }
     assert!(open.is_empty(), "shown:\n{}", open.join("\n"));
+}
+
+#[test]
+fn long_base64_that_holds_the_beginning_of_a_key_by_chance_stays_whole() {
+    let r = redactor().unwrap();
+    let mut m = Made(41);
+    let picture = [LETTERS, "01+/"].concat();
+    let signature = [LETTERS, "01-_"].concat();
+    let in_a_picture = [
+        ("1//0", LETTERS, 35),
+        ("1//1", LETTERS, 35),
+        ("4/0A", LETTERS, 45),
+        ("ABSK", LETTERS, 120),
+        ("AIza", LETTERS, 35),
+    ];
+    let in_a_signature = [
+        ("sk-", LETTERS, 48),
+        ("hf_", LETTERS, 34),
+        ("rt_", LETTERS, 70),
+        ("fw_", LETTERS, 24),
+        ("r8_", LETTERS, 37),
+        ("ghp_", LETTERS, 36),
+        ("npm_", LETTERS, 36),
+        ("AIza", LETTERS, 35),
+    ];
+    let both = [
+        (&picture, "/", &in_a_picture[..]),
+        (&picture, "+", &in_a_picture[..]),
+        (&signature, "-", &in_a_signature[..]),
+    ];
+    for (base64, joint, starts) in both {
+        for &(start, letters, length) in starts {
+            for (before, after) in [(8, 900), (900, 900), (900, 9), (700, 300)] {
+                let (left, right) = (m.text(base64, before), m.text(base64, after));
+                let key = m.text(letters, length);
+                let long = format!("{left}{joint}{start}{key}{joint}{right}");
+                for text in [
+                    format!("data:image/png;base64,{long}=="),
+                    format!("{{\"signature\":\"{long}\"}}"),
+                    format!("{{\\\"data\\\":\\\"{long}\\\"}}"),
+                ] {
+                    assert_eq!(r.scrub_text(&text, false).text, text, "{start}");
+                }
+            }
+        }
+    }
+    for (start, letters, length) in in_a_picture {
+        for width in [64, 76] {
+            let long = m.text(&picture, width * 20);
+            let key = format!("{start}{}/", m.text(letters, length));
+            if key.len() + 9 > width {
+                continue;
+            }
+            for at in [8, width * 9 + 9, width * 10 - key.len()] {
+                let mut long = long.clone();
+                long.replace_range(at..at + key.len(), &key);
+                long.replace_range(at - 1..at, "/");
+                for line_end in ["\n", "\r\n", "\\n", "\\\\n"] {
+                    let lines: Vec<&str> = (0..20).map(|i| &long[i * width..][..width]).collect();
+                    let text = format!("base64{line_end}{line_end}{}==", lines.join(line_end));
+                    assert_eq!(r.scrub_text(&text, false).text, text, "{start} {width}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_beside_long_base64_or_in_a_long_path_is_hidden() {
+    let r = redactor().unwrap();
+    let mut m = Made(42);
+    let capitals = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let keys = [
+        ["AK", "IA", &m.text(capitals, 16)].concat(),
+        ["AI", "za", &m.text(LETTERS, 35)].concat(),
+        ["da", "pi", &m.text(HEX, 32)].concat(),
+        ["1/", "/0", &m.text(LETTERS, 60)].concat(),
+        ["sk", "-", &m.text(LETTERS, 48)].concat(),
+        ["sk", "-", &m.text(LETTERS, 317)].concat(),
+        ["hf", "_", &m.text(LETTERS, 34)].concat(),
+    ];
+    let picture = m.text(&[LETTERS, "01+/"].concat(), 760);
+    let lines = |end: &str| {
+        let lines: Vec<&str> = (0..10).map(|i| &picture[i * 76..][..76]).collect();
+        lines.join(end)
+    };
+    for key in keys {
+        for text in [
+            format!("{picture}=={key}"),
+            format!("{picture}={key}={picture}"),
+            format!("{picture} {key} {picture}"),
+            format!("{picture}\n{key}"),
+            format!("{picture}\\n{key}"),
+            format!("{key}\n{picture}"),
+            format!("{}\n{key}", lines("\n")),
+            format!("{picture}\n{key}\n{picture}"),
+            format!("{picture}\\n{key}\\n{picture}"),
+            format!("{picture}\\u0022{key}\\u0022{picture}"),
+            format!("{}\n{key}\n{}", lines("\n"), lines("\n")),
+            format!("{}\\n{key}\\n{}", lines("\\n"), lines("\\n")),
+            format!("{}\nkeys/{key}\n", lines("\n")),
+            format!("{{\"image\":\"{picture}\",\"value\":\"{key}\"}}"),
+            format!("{key}\n{key}\n{key}\n{key}\n{key}\n{key}"),
+            format!("-{key}\n-{key}\n-{key}\n-{key}\n-{key}"),
+            format!("keys: {}", [key.as_str(); 12].join("/")),
+            format!("+{key}\n+{key}\n+{key}\n+{key}\n+{key}"),
+            format!("+{key}\\n+{key}\\n+{key}\\n+{key}\\n+{key}"),
+            format!(
+                "{ids}\n{key}\n{ids}",
+                ids = [(); 4].map(|()| m.text(LETTERS, key.len())).join("\n")
+            ),
+            format!(
+                "/files/{}/{key}",
+                [(); 5].map(|()| m.text(LETTERS, 43)).join("/")
+            ),
+            format!("MY_CI_2-Token4-{key}"),
+            format!(
+                "/home/tester/{}{key}/current/values",
+                "projects/website/".repeat(20)
+            ),
+            format!(
+                "https://a.example/{}{key}",
+                "Projects/myWebsite/".repeat(20)
+            ),
+            format!("https://a.example/?next=https%3A%2F%2Fb.example%2Fkey%3D{key}%26state%3Dabc"),
+        ] {
+            let hidden = r.scrub_text(&text, false).text;
+            assert!(!hidden.contains(&key[6..]), "{} in {text:.60}", &key[..4]);
+        }
+    }
+    for (start, letters, length, glue) in [
+        ("hf_", LETTERS, 34, "-"),
+        ("ghp_", LETTERS, 36, "-"),
+        ("gsk_", LETTERS, 52, "+"),
+        ("AIza", LETTERS, 35, ""),
+        ("AKIA", capitals, 16, ""),
+        ("dapi", HEX, 32, ""),
+    ] {
+        let keys: Vec<String> = (0..12)
+            .map(|_| [start, &m.text(letters, length)].concat())
+            .collect();
+        let hidden = r
+            .scrub_text(&format!("keys {}", keys.join(glue)), false)
+            .text;
+        assert!(
+            keys.iter().all(|key| !hidden.contains(&key[6..])),
+            "{start}"
+        );
+    }
+}
+
+#[test]
+fn a_line_that_completes_the_start_of_a_key_leaves_the_entry_valid() {
+    let r = redactor().unwrap();
+    let mut m = Made(41);
+    for (line_end, start, length) in [
+        ("\n", "pm_", 36),
+        ("\n", "tn_", 46),
+        ("\r", "t_", 90),
+        ("\r", "8_", 37),
+        ("\u{c}", "w_", 24),
+        ("\t", "vly-", 32),
+    ] {
+        let line = [start, &m.text(LETTERS, length)].concat();
+        let raw = serde_json::json!({"output": format!("first{line_end}{line}\nlast")}).to_string();
+        let hidden = r.scrub_json_str(&raw, false).unwrap().text;
+        let entry: serde_json::Value = serde_json::from_str(&hidden).expect(&hidden);
+        let output = entry["output"].as_str().unwrap();
+        assert!(output.starts_with(&format!("first{line_end}")), "{hidden}");
+        assert!(output.ends_with("\nlast"), "{hidden}");
+    }
+    for key in [
+        format!("npm_{}", m.text(LETTERS, 36)),
+        format!("ntn_{}", m.text(LETTERS, 46)),
+    ] {
+        for path in [format!("C:\\{key}"), format!("C:\\\\{key}\\\\x")] {
+            let hidden = r.scrub_text(&path, false).text;
+            assert!(!hidden.contains(&key[4..16]), "{hidden}");
+        }
+    }
+}
+
+#[test]
+fn a_named_secret_is_hidden_to_its_end_although_it_starts_with_a_key() {
+    let r = redactor().unwrap();
+    let mut m = Made(43);
+    for (start, length) in [("gsk_", 52), ("csk-", 48), ("ntn_", 46), ("rt_", 90)] {
+        for sign in ["|", ".", "/", "+", "!", "@", "$", "=", "%3A"] {
+            for named in [
+                "PASSWORD={}",
+                "SECRET_KEY: {}",
+                "{\"api_key\":\"{}\"}",
+                "os.environ['API_KEY'] = '{}'",
+                "MY_TOKEN={}",
+            ] {
+                let rest = m.text(LETTERS, 28);
+                let secret = [start, &m.text(LETTERS, length), sign, &rest].concat();
+                let hidden = r.scrub_text(&named.replace("{}", &secret), false).text;
+                assert!(!hidden.contains(&rest[4..12]), "{hidden}");
+            }
+        }
+    }
+}
+
+#[test]
+fn named_secret_tails_are_hidden_in_text_and_raw_json() {
+    let r = redactor().unwrap();
+    let mut m = Made(101);
+    let mut cases = 0;
+    for (start, len) in [
+        ("gsk_", 52),
+        ("pplx-", 48),
+        ("fw_", 24),
+        ("csk-", 48),
+        ("r8_", 37),
+        ("vck_", 48),
+        ("vcp_", 48),
+        ("vci_", 48),
+        ("ntn_", 46),
+        ("lin_api_", 40),
+        ("sbp_", 40),
+        ("tvly-", 32),
+        ("sb_secret_", 40),
+        ("figd_", 40),
+        ("nvapi-", 40),
+        ("4/0A", 50),
+        ("rt_", 90),
+    ] {
+        for sign in ["|", ".", "/", "+", "!", "@", "$", "=", "%3A"] {
+            for named in [
+                "PASSWORD={}",
+                "SECRET_KEY: {}",
+                "{\"api_key\":\"{}\"}",
+                "os.environ['API_KEY'] = '{}'",
+                "MY_TOKEN={}",
+                "{\"password\":\"{}\"}",
+                "export API_KEY={}",
+            ] {
+                for _ in 0..5 {
+                    let tail = m.text(LETTERS, 28);
+                    let secret = format!("{start}{}{sign}{tail}", m.text(LETTERS, len));
+                    let input = named.replace("{}", &secret);
+                    let raw = serde_json::json!({"output": input}).to_string();
+                    let text = r.scrub_text(&input, false).text;
+                    let json = r.scrub_json_str(&raw, false).unwrap().text;
+                    assert!(!text.contains(&tail), "{start} {sign} {named}");
+                    assert!(!json.contains(&tail), "raw: {start} {sign} {named}");
+                    serde_json::from_str::<serde_json::Value>(&json).unwrap();
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 5355);
+}
+
+#[test]
+fn url_passwords_with_empty_usernames_are_hidden_without_harming_urls() {
+    let r = redactor().unwrap();
+    let mut m = Made(103);
+    let random = [LETTERS, "01+/"].concat();
+    let embedded = format!(
+        "{}/AIza{}/{}",
+        m.text(&random, 400),
+        m.text(LETTERS, 35),
+        m.text(&random, 400)
+    );
+    // why: an unescaped slash would end the URL authority
+    let embedded = embedded.replace('/', "_").replace('+', "-");
+    let passwords = [
+        "InventedPassword7!".to_owned(),
+        "x".to_owned(),
+        "q7".to_owned(),
+        "a%40b%3Ac".to_owned(),
+        format!("gsk_{}|InventedTail7", m.text(LETTERS, 52)),
+        format!("sk-{}|InventedTail9", m.text(LETTERS, 48)),
+        embedded,
+    ];
+    for password in passwords {
+        for user in [
+            "",
+            "bob",
+            "synthetic-long-username-for-this-regression-that-exceeds-sixty-four-characters",
+        ] {
+            for scheme in ["https", "redis", "postgresql"] {
+                let input =
+                    format!("{scheme}://{user}:{password}@host.example:6379/db?mode=read#end");
+                let out = r.scrub_text(&input, false).text;
+                let hidden = out
+                    .strip_prefix(&format!("{scheme}://{user}:"))
+                    .and_then(|s| s.strip_suffix("@host.example:6379/db?mode=read#end"))
+                    .expect("URL structure must stay intact");
+                assert!(
+                    hidden.starts_with("[REDACTED:url_credentials:") && hidden.ends_with(']'),
+                    "{scheme}, username length {}",
+                    user.len()
+                );
+                assert!(!hidden.contains('|'));
+                if password.len() > 10 {
+                    assert!(!out.contains(&password));
+                }
+                let expected = out;
+                let raw = serde_json::json!({"output": input}).to_string();
+                let out = r.scrub_json_str(&raw, false).unwrap().text;
+                let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(value["output"].as_str().unwrap(), expected);
+            }
+        }
+    }
+    for ordinary in [
+        "https://host.example:8080/path",
+        "https://user@host.example/",
+        "https://host.example/?next=:ordinary@example",
+        "https://host.example/#:ordinary@example",
+    ] {
+        assert_eq!(r.scrub_text(ordinary, false).text, ordinary);
+    }
+}
+
+#[test]
+fn named_base64_secrets_are_hidden_while_image_data_stays_whole() {
+    let r = redactor().unwrap();
+    let mut m = Made(107);
+    let alphabet = [LETTERS, "01+/"].concat();
+    for (start, length) in [("AIza", 35), ("ABSK", 120), ("1//0", 40)] {
+        let value = format!(
+            "{}/{}{}/{}",
+            m.text(&alphabet, 400),
+            start,
+            m.text(LETTERS, length),
+            m.text(&alphabet, 400)
+        );
+        let picture = format!("data:image/png;base64,{value}==");
+        assert_eq!(r.scrub_text(&picture, false).text, picture);
+        for input in [
+            format!("PASSWORD={value}"),
+            format!("SECRET_KEY={value}"),
+            format!("{{\"api_key\":\"{value}\"}}"),
+            format!("Authorization: Bearer {value}"),
+        ] {
+            let out = r.scrub_text(&input, false).text;
+            assert!(!out.contains(&value[100..140]), "{start}");
+            assert!(
+                !out.contains(&value[value.len() - 140..value.len() - 100]),
+                "{start}"
+            );
+            let raw = serde_json::json!({"output": input}).to_string();
+            let out = r.scrub_json_str(&raw, false).unwrap().text;
+            serde_json::from_str::<serde_json::Value>(&out).unwrap();
+            assert!(!out.contains(&value[100..140]), "raw: {start}");
+        }
+    }
+}
+
+#[test]
+fn a_long_key_does_not_get_a_base64_exemption_from_length_alone() {
+    let r = redactor().unwrap();
+    let mut m = Made(109);
+    for (start, join) in [("sk-", "-"), ("ABSK", "/")] {
+        let secret = format!("{start}{}", m.text(LETTERS, 600));
+        let text = format!("ordinaryprefix{join}{secret}");
+        let hidden = r.scrub_text(&text, false).text;
+        assert!(!hidden.contains(&secret[100..140]), "{start}");
+    }
+}
+
+#[test]
+fn encoded_key_and_client_secret_prefilters_accept_the_rule_spellings() {
+    let r = redactor().unwrap();
+    let mut m = Made(113);
+    for slashes in ["%2F%2F", "%2f%2f", "%2F%2f", "%2f%2F"] {
+        let tail = m.text(LETTERS, 60);
+        let input = format!("returned 1{slashes}0{tail}");
+        assert!(
+            !r.scrub_text(&input, false).text.contains(&tail),
+            "{slashes}"
+        );
+        let raw = serde_json::json!({"output": input}).to_string();
+        assert!(!r.scrub_json_str(&raw, false).unwrap().text.contains(&tail));
+    }
+    for option in ["--client-secret", "--CLIENT-SECRET", "--Client-Secret"] {
+        let secret = m.text(LETTERS, 48);
+        let input = format!("tool {option} {secret}");
+        assert!(
+            !r.scrub_text(&input, false).text.contains(&secret),
+            "{option}"
+        );
+    }
+}
+
+#[test]
+fn an_older_key_rule_cannot_leave_a_named_secret_tail_visible() {
+    let r = redactor().unwrap();
+    let mut m = Made(127);
+    for (prefix, length) in [("sk-", 48), ("ghp_", 36), ("AIza", 35), ("ABSK", 120)] {
+        for separator in ["|", "!", "@", "$"] {
+            let tail = m.text(LETTERS, 28);
+            let secret = format!("{prefix}{}{separator}{tail}", m.text(LETTERS, length));
+            for input in [
+                format!("PASSWORD={secret}"),
+                format!("{{\"api_key\":\"{secret}\"}}"),
+                format!("MY_TOKEN={secret}"),
+            ] {
+                let out = r.scrub_text(&input, false).text;
+                assert!(!out.contains(&tail), "{prefix} {separator}");
+                let raw = serde_json::json!({"output": input}).to_string();
+                let out = r.scrub_json_str(&raw, false).unwrap().text;
+                serde_json::from_str::<serde_json::Value>(&out).unwrap();
+                assert!(!out.contains(&tail), "raw: {prefix} {separator}");
+            }
+        }
+    }
 }

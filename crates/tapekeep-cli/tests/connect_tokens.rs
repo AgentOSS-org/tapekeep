@@ -33,7 +33,11 @@ mod connect_tokens {
     fn connect(home: &Path, url: &str, tokens: &[&str]) -> Output {
         run(
             home,
-            &[&["connect", "--no-service", "--url", url], tokens].concat(),
+            &[
+                &["connect", "--no-service", "--all-repos", "--url", url],
+                tokens,
+            ]
+            .concat(),
         )
     }
 
@@ -111,7 +115,7 @@ mod connect_tokens {
         let token = "token = \"tk_ing_a\"\n";
         fs::write(&config, format!("server_url = \"{server}\"\n{token}{own}")).unwrap();
 
-        let same = ["connect", "--no-service"];
+        let same = ["connect", "--no-service", "--all-repos"];
         let new = [&same[..], &["--url", &other, "--token", "tk_ing_b"]].concat();
         let named = [&same[..], &["--namespace", "core", "--json"]].concat();
         let steps: [(&[&str], &str, bool); 8] = [

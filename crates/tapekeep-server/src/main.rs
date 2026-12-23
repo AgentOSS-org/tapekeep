@@ -15,7 +15,8 @@ use tapekeep_server::{
     AppState, build_router, current_binary_sha256, seed_demo_archive, tokens_css::render_tokens_css,
 };
 use tapekeep_store::{
-    ArchiveStore, CallerContext, PostgresStore, SqliteStore, TeamRecord, TokenSummary,
+    ArchiveStore, CallerContext, OperatorRecord, PostgresStore, SqliteStore, TeamRecord,
+    TokenSummary,
 };
 use tokio::net::TcpListener;
 
@@ -200,8 +201,11 @@ enum UserAction {
 enum TokenAction {
     #[command(about = "Mint a scoped bearer token (ingest, read, mcp_read, export, or admin)")]
     Mint {
-        #[arg(long, help = "Origin developer handle attributed to this token")]
-        handle: String,
+        #[arg(
+            long,
+            help = "Origin developer handle attributed to this token (default: the owner's)"
+        )]
+        handle: Option<String>,
         #[arg(
             long,
             default_value = "ingest",
@@ -262,6 +266,13 @@ fn known_team<'a>(teams: &'a [TeamRecord], slug: Option<&str>) -> anyhow::Result
     }
     let known: Vec<&str> = teams.iter().map(|t| t.slug.as_str()).collect();
     bail!("there is no team '{slug}', only: {}", known.join(", "))
+}
+
+fn first_owner(people: &[OperatorRecord]) -> Option<&OperatorRecord> {
+    let owners = people
+        .iter()
+        .filter(|p| p.role == OperatorRole::Owner && p.disabled_at.is_none());
+    owners.min_by_key(|p| &p.created_at).or(people.first())
 }
 
 fn print_tokens(tokens: &[TokenSummary], teams: &[TeamRecord]) {
@@ -554,9 +565,10 @@ async fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("invalid scope '{scope}'"))?;
                 let tm = store.ensure_team(&team, &team, Visibility::Team).await?;
                 let ops = store.list_operators(None).await?;
-                let Some(owner) = ops.first() else {
+                let (Some(owner), Some(first)) = (ops.first(), first_owner(&ops)) else {
                     bail!("no operators exist yet: run `tapekeepd init` first");
                 };
+                let handle = handle.unwrap_or_else(|| first.handle.clone());
                 let minted = mint_scoped_token(scope_enum);
                 let allowed = if repo.is_empty() {
                     None

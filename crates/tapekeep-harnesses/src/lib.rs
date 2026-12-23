@@ -15,20 +15,23 @@ pub mod json_lines;
 mod line_log;
 mod opencode;
 mod otlp;
+mod otlp_border;
 mod otlp_bursts;
 mod otlp_places;
 pub mod parsers;
 mod proto;
 pub mod safe_fs;
 mod shorten;
+mod undated;
 
 pub use copilot::without_terminal_codes;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tapekeep_schema::{EventRecord, HarnessKind, SessionUpsert, blake3_hex};
+use tapekeep_schema::{EventRecord, HarnessKind, SessionLink, SessionUpsert, blake3_hex};
 use tapekeep_spool::SourceCheckpoint;
 use thiserror::Error;
 
@@ -105,6 +108,8 @@ pub struct PollOutput {
     pub waiting: usize,
     pub repos: Vec<Option<String>>,
     pub outside_any_repo: bool,
+    // why: a border in time can judge only what the tool itself dated
+    pub undated: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +203,64 @@ impl PollOutput {
             .retain(|e| kept.contains(e.session_uid.as_str()));
         // why: one project in a shared database must not stop the others
         self.more &= found == 0 || !self.events.is_empty() || src.is_shared_database();
+    }
+
+    pub fn began_before(&self, border: DateTime<Utc>) -> HashSet<String> {
+        let sessions = self
+            .sessions
+            .iter()
+            .filter(|s| s.started_at < border || self.undated.contains(&s.session_uid));
+        let events = self.events.iter().filter(|e| e.occurred_at < border);
+        sessions
+            .map(|s| &s.session_uid)
+            .chain(events.map(|e| &e.session_uid))
+            .cloned()
+            .collect()
+    }
+
+    pub fn says_something_about_whole_chats(&self) -> bool {
+        !self.undated.is_empty() || self.sessions.iter().any(|s| s.title.is_some())
+    }
+
+    // why: a title or a summary of an old chat tells what was written before the border
+    pub fn leave_out_older(
+        &mut self,
+        border: DateTime<Utc>,
+        old_chats: &HashSet<String>,
+    ) -> HashSet<String> {
+        let mut left_out = HashSet::new();
+        self.events.retain(|e| {
+            let is_vague = self.undated.contains(&e.event_uid);
+            let is_new =
+                e.occurred_at >= border && !(is_vague && old_chats.contains(&e.session_uid));
+            if !is_new {
+                left_out.insert(e.session_uid.clone());
+            }
+            is_new
+        });
+        for s in &self.sessions {
+            if s.parent_session_uid.is_some() && s.parent_link != Some(SessionLink::Fork) {
+                left_out.remove(&s.session_uid);
+            }
+        }
+        let mut starts: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
+        for e in &self.events {
+            let start = starts.entry(&e.session_uid).or_insert(e.occurred_at);
+            *start = e.occurred_at.min(*start);
+        }
+        self.sessions.retain_mut(|s| {
+            if !old_chats.contains(&s.session_uid) {
+                return true;
+            }
+            let Some(start) = starts.get(s.session_uid.as_str()) else {
+                return false;
+            };
+            s.title = None;
+            s.title_from_tool = false;
+            s.started_at = *start;
+            true
+        });
+        left_out
     }
 
     pub fn has_unknown_repo(&self) -> bool {

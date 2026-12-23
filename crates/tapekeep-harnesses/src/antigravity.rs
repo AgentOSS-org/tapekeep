@@ -392,7 +392,8 @@ fn read_step(
 ) -> Option<ParsedBatchFragment> {
     let value: Value = serde_json::from_str(line.text).ok()?;
     let stamp = value.get("created_at").or_else(|| value.get("timestamp"));
-    let at = parse_timestamp(stamp).unwrap_or(line.fallback_time);
+    let own_time = parse_timestamp(stamp);
+    let at = own_time.unwrap_or(line.fallback_time);
     let index = value["step_index"].as_i64().unwrap_or(line.num);
     let session = about.session(namespace, value["model"].as_str().map(str::to_string), at);
     let mut step = Step {
@@ -457,7 +458,8 @@ fn read_step(
     Some(ParsedBatchFragment {
         sessions: BTreeMap::from([(session.session_uid.clone(), session)]),
         events,
-        command_folder: None,
+        is_undated: own_time.is_none(),
+        ..ParsedBatchFragment::default()
     })
 }
 

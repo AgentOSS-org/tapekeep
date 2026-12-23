@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -91,6 +91,7 @@ pub(crate) fn poll_task(
             session_id: task_id,
             tool_names: HashMap::new(),
             events: Vec::new(),
+            undated: HashSet::new(),
         },
         task: &task,
         model: None,
@@ -104,6 +105,10 @@ pub(crate) fn poll_task(
     }
     let model = reader.model.clone();
     let events = reader.inner.events;
+    let mut undated = reader.inner.undated;
+    if !task.is_start_told {
+        undated.insert(session_uid.clone());
+    }
 
     let cwd = task.folder(&messages);
     let title = events
@@ -132,14 +137,16 @@ pub(crate) fn poll_task(
         started_at: task.started_at,
         session_uid,
     };
-    Ok(only_new(source, prev, &ident, &raw, vec![session], events))
+    let out = only_new(source, prev, &ident, &raw, vec![session], events);
+    Ok(PollOutput { undated, ..out }.mark_retelling())
 }
 
 struct Task {
     history_item: Value,
     requests: Vec<Request>,
-    saved_at: Vec<DateTime<Utc>>,
+    saved_at: Vec<(DateTime<Utc>, bool)>,
     started_at: DateTime<Utc>,
+    is_start_told: bool,
 }
 
 enum Listed {
@@ -216,9 +223,8 @@ impl Task {
             .and_then(Value::as_array)
             .map_or(&[], Vec::as_slice);
         let first_ui = ui.iter().find_map(|m| parse_timestamp(m.get("ts")));
-        let first_api = messages
-            .iter()
-            .find_map(|m| parse_timestamp(m.get("ts").or_else(|| m.get("timestamp"))));
+        let time_of = |m: &Value| parse_timestamp(m.get("ts").or_else(|| m.get("timestamp")));
+        let first_api = messages.iter().find_map(time_of);
         let folder_time = path
             .parent()
             .and_then(|p| p.file_name())
@@ -226,11 +232,16 @@ impl Task {
             .and_then(|n| n.parse::<i64>().ok())
             .filter(|n| *n > 1_000_000_000_000)
             .and_then(DateTime::from_timestamp_millis);
-        let started_at = [first_ui, first_api]
+        let begins_with_a_time = [ui.first(), messages.first()]
+            .into_iter()
+            .flatten()
+            .any(|m| time_of(m).is_some());
+        let told_start = [first_ui, first_api]
             .into_iter()
             .flatten()
             .min()
-            .or(folder_time)
+            .or(folder_time);
+        let started_at = told_start
             .or_else(|| {
                 let changed = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
                 Some(changed.into())
@@ -261,10 +272,11 @@ impl Task {
             .iter()
             .enumerate()
             .map(|(idx, m)| {
-                last = parse_timestamp(m.get("ts").or_else(|| m.get("timestamp")))
-                    .or_else(|| last_ui_before.get(&(idx as i64)).copied())
-                    .unwrap_or(last);
-                last
+                let told = parse_timestamp(m.get("ts").or_else(|| m.get("timestamp")))
+                    // why: Cline writes a message after the lines it showed for the one before
+                    .or_else(|| last_ui_before.get(&(idx as i64)).copied());
+                last = told.unwrap_or(last);
+                (last, told.is_some())
             })
             .collect();
         let requests = ui
@@ -289,6 +301,8 @@ impl Task {
             requests,
             saved_at,
             started_at,
+            is_start_told: begins_with_a_time
+                || (first_ui.or(first_api).is_none() && folder_time.is_some()),
         })
     }
 
@@ -378,7 +392,7 @@ struct TaskReader<'a> {
 impl TaskReader<'_> {
     fn message(&mut self, idx: usize, raw: &Value) {
         self.message_start = self.inner.events.len();
-        let ts = self.task.saved_at[idx];
+        let (ts, is_dated) = self.task.saved_at[idx];
         let role = text_at(raw, "/role").unwrap_or("assistant");
         let has_time = raw.get("ts").or_else(|| raw.get("timestamp")).is_some();
         let mut key = if has_time {
@@ -414,6 +428,7 @@ impl TaskReader<'_> {
             ts,
             usage,
             is_notice: raw.get("isSummary").and_then(Value::as_bool) == Some(true),
+            is_dated: is_dated && raw.get("isSummary").and_then(Value::as_bool) != Some(true),
         };
         if let Some(thought) = text_at(raw, "/reasoning_content") {
             let body = Body::text(EventKind::Thinking, thought.to_string());

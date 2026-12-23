@@ -6,6 +6,39 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-23
+
+This patch changes how Tapekeep handles session history when you join a team. Keep 1.0.0 local. Update before connecting to a team server and review the repositories you share.
+
+### If you connected 1.0.0 to a team server
+
+Version 1.0.0 could send earlier chats and sessions from other repositories even with `--allow-repo`. Updating cannot recall those sessions. Ask the server administrator to review the archive and rotate any exposed credentials.
+
+Run `tapekeep status` to check the repositories you share. Existing settings that include all repositories stay in place. To select specific repositories, run `tapekeep init --allow-repo github.com/acme/api` with your own repository name. Repeat `--allow-repo` for each one.
+
+### Session privacy
+
+- Joining a team preserves your repository choices while the collector is running. `login` no longer silently carries a local archive’s all-repositories setting to a team.
+- `connect` asks which repositories to share and lists chats excluded by `.traceignore`. `up` asks before leaving a team.
+- The telemetry receiver filters repeated history when you join. A repeated question, an unseen history or a conversation split just after a prompt may still look new. Explicit `ingest` imports its input regardless of age.
+- Tapekeep recognizes more service keys, sign-in codes and credentials in URLs. Review the text before you share it. Some credentials can remain readable, including fragments after separators. Updating leaves existing archive contents unchanged.
+
+### Using the archive
+
+- The shell installer leaves linked startup files alone and prints a PATH command for the current terminal.
+- The installer on PowerShell 7.4 and later passes the original file bytes to OpenSSH. This fixes a signature check that could reject a valid download.
+- Interactive installers offer to start Tapekeep. The first run shows import progress and a summary. The audit counts distinct redaction matches. The count can differ from the number of actual credentials.
+- During import, **Ctrl+C** gives the collector time to save pending telemetry before it exits.
+- `status` and `doctor` report whether Tapekeep is recording new chats. Background startup reports unavailable recording services. `down` works without an external `kill` program.
+- `search` and `failures` fit their tables to the terminal width. Wide emoji and combining characters can still affect alignment.
+- The console displays long outputs in smaller sections and keeps the full text available for copying.
+
+### Updating from 1.0.0
+
+For an interactive collector, press **Ctrl+C** and run `tapekeep down` before replacing the programs. **Ctrl+C** alone leaves the server running. Restart the collector after installation.
+
+Restart managed services after replacing their programs. On a computer connected to a team, restart the existing collector service. Running `tapekeep up` starts a local archive.
+
 ## [1.0.0] - 2026-12-22
 
 The first release. Tapekeep records the sessions of your AI coding tools into one archive that you host and can search.
@@ -32,7 +65,7 @@ The first release. Tapekeep records the sessions of your AI coding tools into on
 - `tapekeep connect` sends sessions to a team server instead. Please read the first known issue above before you use it.
 - Offline, sessions wait on your disk, 512 MiB by default, and are sent later.
 - More than one folder per tool: `tapekeep harnesses add`.
-- `tapekeep ingest` brings in sessions from any other tool as JSON lines. The README describes the format.
+- `tapekeep ingest` brings in sessions from any other tool as JSON lines. The [import guide](docs/guide.md#import-your-own-sessions) describes the format.
 - `tapekeep watch --otlp-listen` receives OpenTelemetry over HTTP from tools on your own computer.
 
 ### Privacy

@@ -1,26 +1,35 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tapekeep_harnesses::{
-    AdapterTier, DiscoveredSource, HarnessAdapter, HeldChat, PollOutput, adapter_for, discover_all,
+    AdapterTier, DiscoveredSource, DiscoveryConfig, HarnessAdapter, HeldChat, PollOutput,
+    adapter_for, discover_all,
     safe_fs::{is_left_out_from_above, unreadable_rule_files},
 };
 use tapekeep_redact::{REDACTOR_VERSION, Redactor, TraceIgnore};
 use tapekeep_schema::{
-    BatchEnvelope, PROTOCOL_HEADER, PROTOCOL_VERSION, RedactionProof, WIRE_SCHEMA_VERSION,
+    BatchEnvelope, PROTOCOL_HEADER, PROTOCOL_VERSION, RedactionProof, SessionUpsert,
+    WIRE_SCHEMA_VERSION,
 };
 use tapekeep_spool::{
     Answer, Collector, Limits, QueueStatus, Settled, SourceCheckpoint, SpoolError, Upload,
 };
 
 use crate::amp::{self, AmpServer, AmpStatus, Step};
+use crate::background::Installed;
+use crate::first_run::{self, Facts};
+use crate::joining::usual_archive;
+use crate::older_chats::OlderChats;
+use crate::onboarding::CliError;
 use crate::own_server::proven_url;
+use crate::quoting;
 use crate::{Client, ClientConfig, HttpResponse, build_discovery_config};
 
 const PIECES_PER_PASS: usize = 8;
@@ -70,6 +79,8 @@ pub(crate) struct Collected {
 pub(crate) struct Progress {
     pub done: usize,
     pub logs: usize,
+    pub bytes_done: u64,
+    pub bytes: u64,
 }
 
 struct Waiting {
@@ -93,6 +104,7 @@ struct Pass {
     stopped: BTreeMap<String, Option<String>>,
     closed: BTreeMap<String, Vec<HeldChat>>,
     still_written: BTreeMap<String, usize>,
+    older_chats: OlderChats,
     moved: bool,
 }
 
@@ -118,6 +130,20 @@ impl Pass {
         } else {
             self.owed_to_waiting.saturating_sub(took)
         };
+    }
+
+    fn progress(&self, done: usize) -> Progress {
+        let size = |(_, (_, bytes)): (&String, &Version)| *bytes;
+        let is_done = |(id, _): &(&String, &Version)| self.finished.contains(*id);
+        Progress {
+            done,
+            logs: self.seen.len(),
+            bytes_done: match done {
+                0 => 0,
+                _ => self.seen.iter().filter(is_done).map(size).sum(),
+            },
+            bytes: self.seen.iter().map(size).sum(),
+        }
     }
 
     fn line_up(&mut self, found: Vec<DiscoveredSource>) {
@@ -166,6 +192,7 @@ struct Piece {
     waiting: usize,
     stopped_at: Option<Option<String>>,
     closed: Vec<HeldChat>,
+    too_old: HashSet<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -222,6 +249,7 @@ pub(crate) struct Collecting<'a> {
     pub redactor: &'a Redactor,
     pub ignore: &'a TraceIgnore,
     pub http: &'a Client,
+    pub facts: Option<&'a Mutex<Facts>>,
 }
 
 // why: a Tapekeep that is just stopping keeps the lock for a moment, and it is no reason to refuse
@@ -259,6 +287,7 @@ impl Collecting<'_> {
         let mut total = Collected::default();
         let mut logs = BTreeSet::new();
         let mut finished = BTreeSet::new();
+        address_waiting(cfg, self.state_dir, collector)?;
         let mut held: Vec<HeldChat>;
         let mut done = 0;
         loop {
@@ -270,8 +299,9 @@ impl Collecting<'_> {
                 self.look_for_logs(cfg, &mut pass);
                 let found = pass.seen.len();
                 let paused = self.read_for_a_while(cfg, collector, &mut pass)?;
+                std::mem::take(&mut pass.older_chats).save(self.state_dir, cfg.send_from);
                 if matches!(paused, Paused::TimeToUpload) {
-                    say(Progress { done, logs: found });
+                    say(pass.progress(done));
                 }
                 let uploaded = self.upload(cfg, collector).await?;
                 total.uploads += uploaded;
@@ -282,7 +312,7 @@ impl Collecting<'_> {
                     Paused::QueueFull | Paused::AllRead => break,
                 }
                 done = pass.finished.len().min(found);
-                say(Progress { done, logs: found });
+                say(pass.progress(done));
             }
             let waiting = pass.changed.len() + pass.waiting.len();
             let more = waiting > 0 || pass.has_unfinished;
@@ -311,7 +341,7 @@ impl Collecting<'_> {
         } else {
             tokio::select! {
                 biased;
-                () = amp::told_to_stop() => std::process::exit(130),
+                () = amp::told_to_stop() => amp.stop_now().await,
                 got = get => got?,
             }
         }
@@ -366,7 +396,7 @@ impl Collecting<'_> {
                     for chat in chats {
                         let place = amp::usual_path(&chat.id);
                         let own_id = amp::source_id(&chat.id);
-                        let list_id = position_of_list(&own_id, allowed);
+                        let list_id = position_of_choice(&own_id, allowed, cfg.send_from);
                         let of_list = list_id.map(|id| collector.position(&id)).transpose()?;
                         let position = match of_list.flatten() {
                             Some(position) => Some(position),
@@ -384,9 +414,11 @@ impl Collecting<'_> {
                 Step::Fetched(chat) => chat,
             };
             let mut events = 0;
+            let mut older_chats = OlderChats::default();
             loop {
                 match self.read_piece(cfg, collector, &chat.source, &chat.reader) {
                     Ok(piece) => {
+                        older_chats.add(chat.source.harness, piece.too_old);
                         events += piece.events;
                         if !piece.more {
                             total.waiting += piece.waiting;
@@ -406,6 +438,7 @@ impl Collecting<'_> {
                     Err(Stop::Everything(e)) => return Err(e),
                 }
             }
+            older_chats.save(self.state_dir, cfg.send_from);
             total.events += events;
             total.logs += usize::from(events > 0);
             total.uploads += self.upload(cfg, collector).await?;
@@ -421,7 +454,8 @@ impl Collecting<'_> {
         every: Duration,
         (mut collector, mut amp): (Option<Collector>, AmpServer),
         mut refresh: impl FnMut(&mut ClientConfig),
-    ) {
+    ) -> std::result::Result<(), CliError> {
+        let installed = Installed::now();
         amp.is_watching = true;
         amp.stop_in_time();
         let mut shutdown = std::pin::pin!(amp::told_to_stop());
@@ -441,17 +475,18 @@ impl Collecting<'_> {
             };
             tokio::select! {
                 biased;
-                () = &mut shutdown => return,
+                () = &mut shutdown => return Ok(()),
                 done = round => {
                     let now = done.err().map(|e| e.to_string()).unwrap_or_default();
                     if !now.is_empty() && now != said {
-                        eprintln!("tapekeep: {now}");
+                        first_run::say(&format!("tapekeep: {now}"));
                     }
                     said = now;
                 }
             }
+            installed.check(cfg).await?;
             tokio::select! {
-                () = &mut shutdown => return,
+                () = &mut shutdown => return Ok(()),
                 () = tokio::time::sleep(every) => {}
             }
         }
@@ -464,18 +499,7 @@ impl Collecting<'_> {
         if pass.look_again.is_some_and(|at| is_over || began < at) {
             return;
         }
-        let found = discover_all(&build_discovery_config(
-            &cfg.workspace_roots,
-            &[],
-            &cfg.harness_dirs,
-            &BTreeMap::new(),
-        ));
-        let mut sources = found.sources;
-        sources.retain(|src| {
-            src.tier != AdapterTier::Tier3UnsupportedPassive
-                && !self.ignore.is_ignored(&src.path.to_string_lossy())
-        });
-        pass.line_up(sources);
+        pass.line_up(readable_logs(cfg, self.ignore));
         // why: looking through very many logs takes long itself, and may cost a twentieth of the time
         let pause = LOOK_AGAIN_AFTER.max(began.elapsed() * 20);
         pass.look_again = Some(Instant::now() + pause);
@@ -521,6 +545,7 @@ impl Collecting<'_> {
             pass.count_time(has_changed, reading.elapsed());
             match read {
                 Ok(piece) => {
+                    pass.older_chats.add(src.harness, piece.too_old);
                     pass.events += piece.events;
                     pass.still_written
                         .insert(src.source_id.clone(), piece.waiting);
@@ -547,11 +572,11 @@ impl Collecting<'_> {
                 }
                 Err(Stop::ThisLog(error)) => {
                     if !is_reported {
-                        eprintln!(
+                        first_run::say_once(&format!(
                             "tapekeep: could not read all of {} ({}): {error}",
                             src.path.display(),
                             src.harness.as_str(),
-                        );
+                        ));
                     }
                     pass.errors.push(PollSourceError {
                         source_id: src.source_id.clone(),
@@ -580,10 +605,10 @@ impl Collecting<'_> {
     ) -> Result<Piece, Stop> {
         let allowed = (!cfg.capture_all_repos).then_some(cfg.allowed_repos.as_slice());
         let own_id = src.source_id.clone();
-        let list_id = position_of_list(&src.source_id, allowed);
+        let list_id = position_of_choice(&src.source_id, allowed, cfg.send_from);
         let mut position_id = list_id.clone().unwrap_or_else(|| own_id.clone());
         let mut before = collector.position(&position_id)?;
-        if before.is_none() && !src.is_shared_database() {
+        if before.is_none() {
             position_id = own_id;
             before = collector.position(&position_id)?;
         }
@@ -671,15 +696,17 @@ impl Collecting<'_> {
                 ..Piece::default()
             });
         }
+        let is_later_part = before.is_some() && !src.is_shared_database();
+        let too_old = leave_out_older(&mut out, cfg.send_from, is_later_part, || poll(None))?;
         let events = out.events.len();
-        // why: what the list leaves out now has to arrive when the user allows it later
+        // why: what the list or border leaves out now has to arrive when the user allows it later
         if let Some(id) = list_id.filter(|_| events < found && position_id != closed_id) {
             position_id = id;
         }
         if let Some(cp) = after.as_mut() {
             cp.source_id = position_id;
         }
-        let batch = self.scrubbed(cfg, out)?;
+        let batch = self.scrubbed(cfg, src, out)?;
         collector.save(
             batch,
             &src.path.to_string_lossy(),
@@ -691,6 +718,7 @@ impl Collecting<'_> {
         }
         Ok(Piece {
             events,
+            too_old,
             more,
             waiting,
             closed: closed.missing(),
@@ -698,7 +726,12 @@ impl Collecting<'_> {
         })
     }
 
-    fn scrubbed(&self, cfg: &ClientConfig, out: PollOutput) -> Result<Option<BatchEnvelope>, Stop> {
+    fn scrubbed(
+        &self,
+        cfg: &ClientConfig,
+        src: &DiscoveredSource,
+        out: PollOutput,
+    ) -> Result<Option<BatchEnvelope>, Stop> {
         if out.events.is_empty() && out.sessions.is_empty() {
             return Ok(None);
         }
@@ -715,11 +748,38 @@ impl Collecting<'_> {
             sessions: out.sessions,
             events: out.events,
         };
+        let before = self.facts.map(|_| first_run::marks_before(&batch));
         self.redactor
             .scrub_batch(&mut batch, false)
             .map_err(|e| Stop::ThisLog(e.to_string()))?;
+        if let (Some(facts), Some(before)) = (self.facts, before) {
+            let mut facts = facts.lock().unwrap_or_else(|e| e.into_inner());
+            facts.add(src, &before, &batch);
+        }
         Ok(Some(batch))
     }
+}
+
+pub(crate) fn readable_logs(cfg: &ClientConfig, ignore: &TraceIgnore) -> Vec<DiscoveredSource> {
+    let places = build_discovery_config(
+        &cfg.workspace_roots,
+        &[],
+        &cfg.harness_dirs,
+        &BTreeMap::new(),
+    );
+    logs_to_read(&places, ignore)
+}
+
+pub(crate) fn logs_to_read(
+    places: &DiscoveryConfig,
+    ignore: &TraceIgnore,
+) -> Vec<DiscoveredSource> {
+    let mut sources = discover_all(places).sources;
+    sources.retain(|src| {
+        src.tier != AdapterTier::Tier3UnsupportedPassive
+            && !ignore.is_ignored(&src.path.to_string_lossy())
+    });
+    sources
 }
 
 fn version_of(src: &DiscoveredSource) -> Version {
@@ -741,11 +801,36 @@ pub(crate) fn server_id(cfg: &ClientConfig) -> String {
     }
 }
 
-// why: a position without a list says that everything before it is saved
-fn position_of_list(source_id: &str, allowed: Option<&[String]>) -> Option<String> {
-    let mut repos = allowed?.to_vec();
-    repos.sort();
-    let hash = tapekeep_schema::blake3_hex(repos.join("\n").as_bytes());
+pub(crate) fn leave_out_older<E>(
+    out: &mut PollOutput,
+    border: Option<DateTime<Utc>>,
+    is_later_part: bool,
+    from_start: impl FnOnce() -> Result<PollOutput, E>,
+) -> Result<HashSet<String>, E> {
+    let Some(border) = border else {
+        return Ok(HashSet::new());
+    };
+    let mut old_chats = out.began_before(border);
+    // why: a later part of a log does not say when the chat began
+    if is_later_part && out.says_something_about_whole_chats() {
+        old_chats.extend(from_start()?.began_before(border));
+    }
+    Ok(out.leave_out_older(border, &old_chats))
+}
+
+// why: a position without a list or border says that everything before it is saved
+pub(crate) fn position_of_choice(
+    source_id: &str,
+    allowed: Option<&[String]>,
+    border: Option<DateTime<Utc>>,
+) -> Option<String> {
+    let mut parts = allowed.map(<[String]>::to_vec).unwrap_or_default();
+    parts.sort();
+    parts.extend(border.map(|at| format!("from {}", at.to_rfc3339())));
+    if allowed.is_none() && border.is_none() {
+        return None;
+    }
+    let hash = tapekeep_schema::blake3_hex(parts.join("\n").as_bytes());
     Some(format!("{source_id}#{}", &hash[..16]))
 }
 
@@ -809,6 +894,34 @@ fn count_by_folder(state_dir: &Path, closed: &[HeldChat]) -> Vec<ClosedFolder> {
     counted
 }
 
+pub(crate) fn address_waiting(
+    cfg: &ClientConfig,
+    state_dir: &Path,
+    collector: &mut Collector,
+) -> Result<()> {
+    let server = server_id(cfg);
+    if server.is_empty() {
+        return Ok(());
+    }
+    let is_own = cfg.local_archive.is_some() || cfg.is_unnamed_local_archive();
+    if is_own || (cfg.capture_all_repos && cfg.send_from.is_none()) {
+        collector.claim_rows_without_server(&server)?;
+        return Ok(());
+    }
+    let own = cfg.older_archive.clone();
+    let own = own.unwrap_or_else(|| usual_archive(state_dir));
+    collector
+        .share_out_rows_without_server(&server, &own.to_string_lossy(), |chat| may_go(cfg, chat))?;
+    Ok(())
+}
+
+// why: a border is set when the server is chosen, so what waited before that is older
+pub(crate) fn may_go(cfg: &ClientConfig, chat: &SessionUpsert) -> bool {
+    let is_allowed = |repo: &String| cfg.allowed_repos.contains(repo);
+    let is_allowed = cfg.capture_all_repos || chat.repo_slug.as_ref().is_some_and(is_allowed);
+    is_allowed && cfg.send_from.is_none()
+}
+
 pub(crate) async fn upload_waiting(
     http: &Client,
     base_url: &str,
@@ -829,7 +942,7 @@ pub(crate) async fn upload_waiting(
         };
         accepted += u64::from(matches!(answer, Answer::Accepted));
         if let Answer::TokenRejected(reason) = &answer {
-            eprintln!("tapekeep: uploads are paused: {reason}");
+            first_run::say(&format!("tapekeep: uploads are paused: {reason}"));
         }
         let settled = collector.settle(&upload, answer, Utc::now().timestamp_millis())?;
         if settled == Settled::StopRound {
@@ -957,15 +1070,17 @@ pub(crate) fn missing_from_archive(
         }
     }
     for other in &queue.for_other_servers {
+        let how = if other.server.starts_with("http") {
+            "connect to it again to send them".to_string()
+        } else {
+            let up = ["tapekeep", "up", "--leave-team", "--db", &other.server];
+            let up = quoting::command(&up);
+            format!("to send them, run `{up}`. To go back to a team, connect to it again")
+        };
         lines.push(format!(
-            "{} kept for {}, and sent only there: {} to send them",
+            "{} kept for {}, and sent only there: {how}",
             entries(other.events),
-            other.server,
-            if other.server.starts_with("http") {
-                "connect to it again"
-            } else {
-                "run `tapekeep up`"
-            }
+            other.server
         ));
     }
     if queue.shortened_events > 0 {
@@ -1054,7 +1169,7 @@ const ERRORS_FILE: &str = "last-poll-errors.json";
 const STOPS_FILE: &str = "allowlist-stops.json";
 const LEFT_OUT_FILE: &str = "traceignore-left-out.json";
 
-fn save_for_status<T: Serialize>(state_dir: &Path, file: &str, items: &[T]) {
+pub(crate) fn save_for_status<T: Serialize>(state_dir: &Path, file: &str, items: &[T]) {
     let path = state_dir.join(file);
     if let Ok(raw) = serde_json::to_string_pretty(items)
         && fs::write(&path, raw).is_ok()
@@ -1067,7 +1182,10 @@ fn save_for_status<T: Serialize>(state_dir: &Path, file: &str, items: &[T]) {
     }
 }
 
-fn load_for_status<T: serde::de::DeserializeOwned>(state_dir: &Path, file: &str) -> Vec<T> {
+pub(crate) fn load_for_status<T: serde::de::DeserializeOwned>(
+    state_dir: &Path,
+    file: &str,
+) -> Vec<T> {
     fs::read_to_string(state_dir.join(file))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -1097,13 +1215,13 @@ pub(crate) fn load_allowlist_stops(state_dir: &Path, cfg: &ClientConfig) -> Vec<
     stops
 }
 
+// why: a repo's name comes from its Git config, and people paste these commands
+pub(crate) fn is_plain_repo(repo: &str) -> bool {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "._-/~:@+".contains(c);
+    !repo.starts_with('-') && repo.chars().all(is_plain)
+}
+
 pub(crate) fn describe_stops(stops: &[StoppedAt], allowed: &[String]) -> Vec<String> {
-    // why: a repo's name comes from its Git config, and people paste these commands
-    let is_plain = |r: &str| {
-        !r.starts_with('-')
-            && r.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._-/~:@+".contains(c))
-    };
     let mut lines = Vec::new();
     for stop in stops {
         let sessions = match stop.sessions {
@@ -1120,7 +1238,7 @@ pub(crate) fn describe_stops(stops: &[StoppedAt], allowed: &[String]) -> Vec<Str
             "{sessions} saved only up to where {} was entered, which is not on your allowlist",
             repo.escape_debug()
         ));
-        if is_plain(repo) && allowed.iter().all(|r| is_plain(r)) {
+        if is_plain_repo(repo) && allowed.iter().all(|r| is_plain_repo(r)) {
             let all = allowed.iter().chain([repo]);
             let args: Vec<_> = all.map(|r| format!(" --allow-repo {r}")).collect();
             lines.push(format!(

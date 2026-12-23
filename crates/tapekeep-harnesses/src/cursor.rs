@@ -78,6 +78,7 @@ struct Chat {
     listed: Vec<String>,
     order: HashMap<String, usize>,
     started_at: Option<DateTime<Utc>>,
+    is_start_told: bool,
 }
 
 struct Bubble<'a> {
@@ -139,6 +140,7 @@ pub(crate) fn poll_cursor_db(
         bytes: 0,
         is_full: false,
         seen: HashSet::new(),
+        undated: HashSet::new(),
     };
 
     reader.read_waiting()?;
@@ -157,6 +159,7 @@ pub(crate) fn poll_cursor_db(
     Ok(PollOutput {
         sessions: reader.sessions.into_values().collect(),
         events: reader.events,
+        undated: reader.undated,
         next_checkpoint: Some(SourceCheckpoint {
             source_id: source.source_id.clone(),
             harness: HARNESS.as_str().into(),
@@ -180,7 +183,8 @@ pub(crate) fn poll_cursor_db(
         more: has_more,
         waiting,
         ..PollOutput::default()
-    })
+    }
+    .mark_retelling())
 }
 
 fn open(path: &Path) -> Result<Connection, HarnessError> {
@@ -228,6 +232,15 @@ fn field(fields: &Fields<'_>, name: &str) -> Value {
 fn items<'a>(list: Option<&&'a RawValue>) -> Vec<&'a RawValue> {
     list.and_then(|raw| serde_json::from_str(raw.get()).ok())
         .unwrap_or_default()
+}
+
+// why: this field only points into Cursor's own store and lists every file of the chat so far, also private ones
+fn read_message(raw: &str) -> Option<Value> {
+    let mut message: Value = serde_json::from_str(raw).ok()?;
+    if let Some(fields) = message.as_object_mut() {
+        fields.remove("conversationState");
+    }
+    Some(message)
 }
 
 // why: older rows are kept further and further apart, so that a rewritten chat costs a short step back
@@ -280,6 +293,7 @@ struct Reader<'a> {
     bytes: usize,
     is_full: bool,
     seen: HashSet<String>,
+    undated: HashSet<String>,
 }
 
 impl Reader<'_> {
@@ -361,7 +375,7 @@ impl Reader<'_> {
                 if only.is_some_and(|only| !only.contains(id)) {
                     continue;
                 }
-                let Ok(data) = serde_json::from_str::<Value>(raw.get()) else {
+                let Some(data) = read_message(raw.get()) else {
                     continue;
                 };
                 let bubble = Bubble {
@@ -375,7 +389,7 @@ impl Reader<'_> {
         } else if let Some((chat_id, id)) = key
             .strip_prefix("bubbleId:")
             .and_then(|rest| rest.split_once(':'))
-            && let Ok(data) = serde_json::from_str::<Value>(raw)
+            && let Some(data) = read_message(raw)
         {
             let bubble = Bubble {
                 id,
@@ -438,6 +452,7 @@ impl Reader<'_> {
             bubble.after = self.last_time_before(chat, bubble.id)?;
         }
         let session = self.session(chat, &bubble);
+        let is_start_told = chat.is_start_told;
         let events = bubble_events(&session, chat, &bubble, &edit);
         self.sent.push_back(copy);
         if self.sent.len() > REMEMBERED_MESSAGES {
@@ -449,6 +464,13 @@ impl Reader<'_> {
                 .map(|e| e.raw_verbatim_json.len() + e.text_body.len())
                 .sum::<usize>();
             self.is_full = self.bytes >= MAX_SOURCE_BYTES_PER_READ;
+            if bubble.time.is_none() {
+                let uids = events.iter().map(|e| e.event_uid.clone());
+                self.undated.extend(uids);
+            }
+            if !is_start_told {
+                self.undated.insert(session.session_uid.clone());
+            }
             self.sessions.insert(session.session_uid.clone(), session);
             self.events.extend(events);
         }
@@ -577,11 +599,8 @@ impl Reader<'_> {
             .or_else(|| self.folder_listed_elsewhere(id));
         let text = |v: &Value| v.as_str().map(str::to_string);
         // why: the chat's own creation time can be weeks away from its first message
-        let started_at = first_message.or_else(|| {
-            ["createdAt", "lastUpdatedAt"]
-                .iter()
-                .find_map(|name| plausible_time(&detail(name), self.now))
-        });
+        let told_start = first_message.or_else(|| plausible_time(&detail("createdAt"), self.now));
+        let started_at = told_start.or_else(|| plausible_time(&detail("lastUpdatedAt"), self.now));
         Ok(Chat {
             id: id.to_string(),
             title: text(&detail("name")).filter(|t| !t.trim().is_empty()),
@@ -601,6 +620,7 @@ impl Reader<'_> {
             newest_message: None,
             last_change: plausible_time(&detail("lastUpdatedAt"), self.now),
             started_at,
+            is_start_told: told_start.is_some(),
             order: listed
                 .iter()
                 .enumerate()
@@ -1369,6 +1389,7 @@ pub(crate) mod tests {
             bytes: 0,
             is_full: false,
             seen: HashSet::new(),
+            undated: HashSet::new(),
         };
         let chat = reader.describe("c1", &fields(raw), &fields(raw)).unwrap();
         let bubble = Bubble {

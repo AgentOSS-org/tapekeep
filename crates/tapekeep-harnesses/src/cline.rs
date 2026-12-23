@@ -92,8 +92,9 @@ pub(crate) fn poll_session(
         return Ok(PollOutput::default());
     };
     let manifest = read_manifest(&source.path);
-    let (session, events) = parse_session(namespace, &source.path, &doc, &manifest);
-    Ok(only_new(source, prev, &ident, &raw, vec![session], events))
+    let (session, events, undated) = parse_session(namespace, &source.path, &doc, &manifest);
+    let out = only_new(source, prev, &ident, &raw, vec![session], events);
+    Ok(PollOutput { undated, ..out }.mark_retelling())
 }
 
 pub(crate) fn only_new(
@@ -182,7 +183,7 @@ fn parse_session(
     path: &Path,
     doc: &Value,
     manifest: &Value,
-) -> (SessionUpsert, Vec<EventRecord>) {
+) -> (SessionUpsert, Vec<EventRecord>, HashSet<String>) {
     let no_messages = Vec::new();
     let messages = doc
         .get("messages")
@@ -198,8 +199,11 @@ fn parse_session(
     let cwd = text_at(manifest, "/cwd").or_else(|| text_at(manifest, "/workspace_root"));
     let own_manifest = text_at(manifest, "/session_id") == Some(session_id);
     let first_ts = messages.iter().find_map(|m| parse_timestamp(m.get("ts")));
-    let started_at = parse_timestamp(manifest.get("started_at"))
+    let told_start = parse_timestamp(manifest.get("started_at"))
         .filter(|_| own_manifest)
+        // why: a chat whose first messages have no time began before the first time in it
+        .or_else(|| parse_timestamp(messages.first()?.get("ts")));
+    let started_at = told_start
         .or(first_ts)
         .or_else(|| parse_timestamp(doc.get("updated_at")))
         .unwrap_or_else(Utc::now);
@@ -209,16 +213,25 @@ fn parse_session(
         session_id,
         tool_names: HashMap::new(),
         events: Vec::new(),
+        undated: HashSet::new(),
     };
     let mut last_ts = started_at;
     for (idx, msg) in messages.iter().enumerate() {
-        last_ts = parse_timestamp(msg.get("ts")).unwrap_or(last_ts);
-        reader.message(idx, msg, last_ts);
+        let own_ts = parse_timestamp(msg.get("ts"));
+        last_ts = own_ts.unwrap_or(last_ts);
+        reader.message(idx, msg, last_ts, own_ts.is_some());
+    }
+    let mut undated = reader.undated;
+    if told_start.is_none() {
+        undated.insert(session_uid.clone());
     }
     let mut events = reader.events;
     if own_manifest {
         let own_since = own_since(manifest, session_id, started_at);
         events.retain(|e| e.event_kind != EventKind::Usage || e.occurred_at >= own_since);
+        if events.iter().any(|e| e.occurred_at < own_since) {
+            undated.insert(session_uid.clone());
+        }
         let copied = events.iter_mut().filter(|e| e.occurred_at < own_since);
         copied.for_each(|e| e.usage = None);
     }
@@ -265,7 +278,7 @@ fn parse_session(
         started_at,
         session_uid,
     };
-    (session, events)
+    (session, events, undated)
 }
 
 // why: a fork, an undo or an import starts with another chat's messages, and their tokens count there
@@ -311,6 +324,7 @@ pub(crate) struct MessageReader<'a> {
     pub session_id: &'a str,
     pub tool_names: HashMap<String, String>,
     pub events: Vec<EventRecord>,
+    pub undated: HashSet<String>,
 }
 
 pub(crate) struct Message<'a> {
@@ -320,6 +334,7 @@ pub(crate) struct Message<'a> {
     pub ts: DateTime<Utc>,
     pub usage: Option<UsageRecord>,
     pub is_notice: bool,
+    pub is_dated: bool,
 }
 
 pub(crate) struct Body {
@@ -341,7 +356,7 @@ impl Body {
 }
 
 impl MessageReader<'_> {
-    fn message(&mut self, idx: usize, raw: &Value, ts: DateTime<Utc>) {
+    fn message(&mut self, idx: usize, raw: &Value, ts: DateTime<Utc>, has_time: bool) {
         let key = text_at(raw, "/id").map_or_else(
             || format!("{idx}:{}", ts.timestamp_millis()),
             str::to_string,
@@ -355,6 +370,9 @@ impl MessageReader<'_> {
                 format!("cline:{}:{key}", self.session_id),
             ),
             is_notice: raw.pointer("/metadata/userRunSpan").and_then(Value::as_i64) == Some(0),
+            is_dated: has_time
+                && raw.pointer("/metadata/kind").and_then(Value::as_str)
+                    != Some("compaction_summary"),
             key,
         };
         let provider_tools = raw
@@ -515,8 +533,12 @@ impl MessageReader<'_> {
             EventKind::Meta => "system",
             _ => msg.role,
         };
+        let event_uid = derive_event_uid(self.session_uid, &format!("cline:{}:{part}", msg.key));
+        if !msg.is_dated {
+            self.undated.insert(event_uid.clone());
+        }
         self.events.push(EventRecord {
-            event_uid: derive_event_uid(self.session_uid, &format!("cline:{}:{part}", msg.key)),
+            event_uid,
             session_uid: self.session_uid.to_string(),
             seq_num: self.events.len() as i64 + 1,
             parent_event_uid: None,

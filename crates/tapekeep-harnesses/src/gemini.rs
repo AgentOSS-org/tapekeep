@@ -16,10 +16,12 @@ use crate::parsers::{
     compact_preview, exit_code_in, extract_file_touches, parse_timestamp, truncate_chars,
 };
 use crate::safe_fs::{MAX_SAFE_FILE_BYTES, open_regular_path, resolve_repo_context};
+use crate::undated::is_well_before;
 use crate::{DiscoveredSource, HarnessError, PollOutput};
 
 const HARNESS: HarnessKind = HarnessKind::GeminiCli;
 const SETTLES_AFTER_NS: i64 = 60 * 1_000_000_000;
+const COPY_PAUSES_MS: i64 = 250;
 const RESULT_ELSEWHERE_AFTER_NS: i64 = 24 * 3600 * 1_000_000_000;
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -78,6 +80,12 @@ pub(crate) fn poll_gemini_file(
     if let Some(first) = &first_file {
         first.leave_out_known(&mut chat);
     }
+    let copied = chat.copied_messages();
+    let mut undated = HashSet::new();
+    let is_older = chat.begins_with_a_copy(&copied) || chat.has_older_messages();
+    if first_file.is_some() || is_older || !chat.tells_start() {
+        undated.insert(session.session_uid.clone());
+    }
     let has_long_been_quiet = now_ns.saturating_sub(ident.mtime_ns) >= RESULT_ELSEWHERE_AFTER_NS;
     let mut events = Vec::new();
     let mut size = 0;
@@ -96,6 +104,20 @@ pub(crate) fn poll_gemini_file(
             &chat.messages[index],
             is_settled,
         );
+        let has_time = |v: &Value| parse_timestamp(v.get("timestamp")).is_some();
+        let msg = &chat.messages[index];
+        if copied.contains(&index) || !has_time(msg) {
+            let dated_calls: Vec<&str> = tool_calls(msg)
+                .filter(|c| !copied.contains(&index) && has_time(c))
+                .filter_map(|c| c["id"].as_str())
+                .collect();
+            let is_dated = |e: &&EventRecord| {
+                let call = e.tool_call.as_ref().and_then(|c| c.call_id.as_deref());
+                call.is_some_and(|id| dated_calls.contains(&id))
+            };
+            let made_up = found.iter().filter(|e| !is_dated(e));
+            undated.extend(made_up.map(|e| e.event_uid.clone()));
+        }
         is_complete &= is_final;
         waiting += usize::from(!is_final);
         if let Some(first) = &first_file {
@@ -147,8 +169,10 @@ pub(crate) fn poll_gemini_file(
         }),
         more: has_more,
         waiting,
+        undated,
         ..PollOutput::default()
-    })
+    }
+    .mark_retelling())
 }
 
 // why: `gemini --resume <id> -i` starts a second file, but the chat goes on in the first
@@ -300,6 +324,51 @@ impl Conversation {
         if !calls.is_empty() {
             merged["toolCalls"] = Value::Array(calls);
         }
+    }
+
+    fn message_times(&self) -> impl Iterator<Item = Option<DateTime<Utc>>> {
+        let times = self.messages.iter().map(|m| m.get("timestamp"));
+        times.map(parse_timestamp)
+    }
+
+    fn tells_start(&self) -> bool {
+        parse_timestamp(self.meta.get("startTime")).is_some()
+            || self.message_times().next().flatten().is_some()
+    }
+
+    fn has_older_messages(&self) -> bool {
+        let start = parse_timestamp(self.meta.get("startTime"));
+        let first = self.message_times().flatten().min();
+        start
+            .zip(first)
+            .is_some_and(|(start, first)| is_well_before(first, start))
+    }
+
+    // why: going on from a saved point writes the old messages in one go with today's time, and replies without a model
+    fn copied_messages(&self) -> HashSet<usize> {
+        let times: Vec<_> = self.message_times().collect();
+        let is_close = |a: usize, b: usize| {
+            let gap = times[a].zip(times[b]).map(|(a, b)| b - a);
+            gap.is_some_and(|gap| gap.num_milliseconds().abs() < COPY_PAUSES_MS)
+        };
+        let mut copied = HashSet::new();
+        for (at, msg) in self.messages.iter().enumerate() {
+            if msg["type"] != "gemini" || !msg["model"].is_null() || !msg["content"].is_array() {
+                continue;
+            }
+            let first = (1..=at).rev().find(|i| !is_close(i - 1, *i)).unwrap_or(0);
+            let end = (at + 1..times.len()).find(|i| !is_close(i - 1, *i));
+            copied.extend(first..end.unwrap_or(times.len()));
+        }
+        copied
+    }
+
+    fn begins_with_a_copy(&self, copied: &HashSet<usize>) -> bool {
+        let own_reply = self.messages.iter().position(|m| m["model"].is_string());
+        copied
+            .iter()
+            .min()
+            .is_some_and(|first| own_reply.is_none_or(|own| *first < own))
     }
 
     fn workspace_folder(&self) -> Option<String> {

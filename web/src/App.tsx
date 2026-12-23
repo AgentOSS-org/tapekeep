@@ -1,3 +1,4 @@
+import { outputBlocks, jsonPieces } from "./outputChunks";
 import {
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
@@ -443,6 +444,49 @@ function wholeText(ev: StoredEvent, harness: string): string {
     return ev.text_body;
   }
 }
+
+const DRAW_IN_BLOCKS_AFTER_CHARS = 64 * 1024;
+
+// why: with text that isn't drawn yet, Safari copies too little and Firefox and Safari scroll past what they found
+const CAN_DRAW_IN_BLOCKS = navigator.userAgent.includes("Chrome/");
+
+// why: Chrome copies the style of the blocks along, and where it is pasted the text outside the view counts as missing
+function giveOnlyPlainText(ev: ClipboardEvent | DragEvent): void {
+  const picked = document.getSelection();
+  const box = document.querySelector(".event-body-block")?.parentElement;
+  if (!picked || picked.isCollapsed || !box || !picked.containsNode(box, true)) return;
+  if (ev instanceof DragEvent) {
+    ev.dataTransfer?.clearData("text/html");
+    return;
+  }
+  ev.clipboardData?.setData("text/plain", picked.toString());
+  ev.preventDefault();
+}
+
+// why: the browser lays out only the blocks in view, so a very long output opens without freezing the tab
+const OutputText = memo(function OutputText({ text }: { readonly text: string }) {
+  const inBlocks = CAN_DRAW_IN_BLOCKS && text.length > DRAW_IN_BLOCKS_AFTER_CHARS;
+  useEffect(() => {
+    if (!inBlocks) return;
+    document.addEventListener("copy", giveOnlyPlainText);
+    document.addEventListener("dragstart", giveOnlyPlainText);
+    return () => {
+      document.removeEventListener("copy", giveOnlyPlainText);
+      document.removeEventListener("dragstart", giveOnlyPlainText);
+    };
+  }, [inBlocks]);
+  if (!inBlocks) return renderRedactedText(text);
+  return outputBlocks(text).map((block, idx) => (
+    <div key={idx} className="event-body-block">
+      {renderRedactedText(block)}
+    </div>
+  ));
+});
+
+// why: Chrome leaves a line of a few million characters blank unless it comes in pieces
+const RawJson = memo(function RawJson({ raw }: { readonly raw: string }) {
+  return jsonPieces(formatPrettyJson(raw)).map((piece, idx) => <span key={idx}>{piece}</span>);
+});
 
 function isEmptyRecord(ev: StoredEvent): boolean {
   return (
@@ -2056,7 +2100,7 @@ function SessionDetailView({
       ...events
         .filter((ev) => !isEmptyRecord(ev))
         .map(
-          (ev) => `### #${ev.seq_num} ${ev.role ?? ev.event_kind} (${ev.occurred_at})\n\n${ev.text_body}\n`,
+          (ev) => `### #${ev.seq_num} ${ev.role ?? ev.event_kind} (${ev.occurred_at})\n\n${wholeText(ev, session.harness)}\n`,
         ),
     ];
     const ok = await copyTextToClipboard(lines.join("\n"));
@@ -2621,7 +2665,7 @@ function SessionDetailView({
                 <div>
                   <div className="sec-lbl">Redacted Output</div>
                   <div className="event-body-box">
-                    {renderRedactedText(inspectedText)}
+                    <OutputText text={inspectedText} />
                   </div>
                 </div>
               ) : null}
@@ -2629,7 +2673,9 @@ function SessionDetailView({
               {inspectedSpan.event.raw_verbatim_json ? (
                 <div>
                   <div className="sec-lbl">Verbatim Post-Redaction JSON</div>
-                  <pre tabIndex={0}>{formatPrettyJson(inspectedSpan.event.raw_verbatim_json)}</pre>
+                  <pre tabIndex={0}>
+                    <RawJson raw={inspectedSpan.event.raw_verbatim_json} />
+                  </pre>
                 </div>
               ) : null}
             </div>

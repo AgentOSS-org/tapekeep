@@ -113,6 +113,55 @@ mod uninstall_ownership {
     }
 
     #[test]
+    fn linked_shell_profile_is_preserved() {
+        let home = Home::new();
+        let bin = home.install();
+        let text = format!(
+            "export PATH=\"{}:$PATH\" # added by the Tapekeep installer\n",
+            bin.parent().unwrap().display()
+        );
+        let target = home.write("dotfiles/profile", &text);
+        std::os::unix::fs::symlink(&target, home.path(".bashrc")).unwrap();
+        let out = home.uninstall(&bin, &[]);
+        assert!(!out.status.success());
+        assert_eq!(fs::read_to_string(&target).unwrap(), text);
+        assert!(home.path(".bashrc").is_symlink());
+    }
+
+    #[test]
+    fn takes_out_only_the_path_line_of_the_installer() {
+        let home = Home::new();
+        let bin = home.install();
+        let dir = bin.parent().unwrap().display();
+        let mark = "# added by the Tapekeep installer";
+        let ours = format!("export PATH=\"{dir}:$PATH\" {mark}\n");
+        let own = format!(
+            "alias a=b\nexport PATH=\"{dir}:$PATH\"\nexport PATH=\"/data/other:$PATH\" {mark}\n"
+        );
+        let bashrc = home.write(".bashrc", &format!("{own}{ours}echo end"));
+        let zshrc = home.write(".zshrc", &own);
+        let dry = home.uninstall(&bin, &["--dry-run"]);
+        assert!(String::from_utf8_lossy(&dry.stdout).contains("the PATH line in"));
+        assert!(fs::read_to_string(&bashrc).unwrap().contains(&ours));
+        assert!(home.uninstall(&bin, &[]).status.success());
+        assert_eq!(
+            fs::read_to_string(&bashrc).unwrap(),
+            format!("{own}echo end")
+        );
+        assert_eq!(fs::read_to_string(&zshrc).unwrap(), own);
+        assert_eq!(
+            fs::read_dir(home.path(""))
+                .unwrap()
+                .filter(|f| {
+                    let name = f.as_ref().unwrap().file_name();
+                    name.to_string_lossy().contains("before-tapekeep")
+                })
+                .count(),
+            0
+        );
+    }
+
+    #[test]
     fn removes_its_own_install_and_data() {
         let home = Home::new();
         let bin = home.install();
@@ -135,6 +184,29 @@ mod uninstall_ownership {
             assert!(!home.path(gone).exists(), "{gone} is still there");
         }
         assert!(home.path("service-calls").is_file());
+    }
+
+    #[test]
+    fn purge_names_what_could_not_be_deleted_and_can_be_repeated() {
+        let home = Home::new();
+        let bin = home.install();
+        let spool = home.path(".local/state/tapekeep/spool");
+        let lock = |mode| fs::set_permissions(&spool, fs::Permissions::from_mode(mode)).unwrap();
+        lock(0o555);
+        if fs::write(spool.join("root-may-write"), "").is_ok() {
+            return;
+        }
+        let out = home.uninstall(&bin, &["--purge-data"]);
+        lock(0o755);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(said.contains("1.zst could not be deleted"), "{said}");
+        assert!(!said.contains("did not create"), "{said}");
+        assert!(!said.contains("could not prove"), "{said}");
+        let bin = home.install();
+        let out = home.uninstall(&bin, &["--purge-data"]);
+        assert!(out.status.success());
+        assert!(!home.path(".local/state/tapekeep").exists());
     }
 
     #[test]
