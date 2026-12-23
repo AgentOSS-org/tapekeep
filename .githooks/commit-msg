@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+msg_file="${1:?commit-msg hook requires message path}"
+checker="$(git rev-parse --show-toplevel)/tests/change-form.py"
+for python in python3 python; do
+  if "$python" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+    exec "$python" "$checker" message "$msg_file" >&2
+  fi
+done
+echo "ERROR: this commit message was not checked, because Python 3.8 or newer is missing. Install it, then commit again." >&2
+exit 1

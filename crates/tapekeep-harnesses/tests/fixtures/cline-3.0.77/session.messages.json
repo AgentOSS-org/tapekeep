@@ -1,0 +1,402 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-22T15:23:47.679Z",
+  "agent": "lead",
+  "sessionId": "1797952996890_ssh4j",
+  "origin": {
+    "source": "cli",
+    "mode": "user",
+    "sessionId": "1797952996890_ssh4j",
+    "version": "3.0.77"
+  },
+  "messages": [
+    {
+      "id": "feaf2bc4-9de7-4176-a5a0-bd3bf73359f4",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<user_input mode=\"yolo\">Probe one: platypus-turnstile</user_input>"
+        }
+      ],
+      "ts": 1797952997098
+    },
+    {
+      "id": "msg_Vcj-h8M-",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "[SYSTEM] This run is not complete until you call one of these terminal completion tools: submit_and_exit. Continue working if requirements are not met. If the task is complete, call the appropriate terminal completion tool now."
+        }
+      ],
+      "ts": 1797952997107,
+      "metadata": {
+        "userRunSpan": 0
+      }
+    },
+    {
+      "id": "msg_EhSrklyJ",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Let me look."
+        },
+        {
+          "type": "tool_use",
+          "id": "call_100",
+          "name": "run_commands",
+          "input": {
+            "commands": [
+              "echo platypus-output"
+            ]
+          }
+        }
+      ],
+      "ts": 1797952997666,
+      "modelInfo": {
+        "id": "mock",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "cacheReadTokens": 10,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "msg_NouO87Pp",
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_100",
+          "name": "run_commands",
+          "content": [
+            {
+              "query": "echo platypus-output",
+              "result": "platypus-output\n",
+              "success": true
+            }
+          ]
+        }
+      ],
+      "ts": 1797952997687
+    },
+    {
+      "id": "msg_792JFB7a",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "That worked, now a check."
+        },
+        {
+          "type": "tool_use",
+          "id": "call_101",
+          "name": "run_commands",
+          "input": {
+            "commands": [
+              "ls /missing-heron"
+            ]
+          }
+        }
+      ],
+      "ts": 1797952998165,
+      "modelInfo": {
+        "id": "mock",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 101,
+        "outputTokens": 21,
+        "cacheReadTokens": 10,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "msg_GO0AvLUX",
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_101",
+          "name": "run_commands",
+          "content": [
+            {
+              "query": "ls /missing-heron",
+              "result": "[Command exited with code 2]\n\n[stderr]\nls: cannot access '/missing-heron': No such file or directory\n",
+              "error": "Command exited with code 2",
+              "success": false
+            }
+          ]
+        }
+      ],
+      "ts": 1797952998177
+    },
+    {
+      "id": "msg_nIYmLXBg",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Writing the note."
+        },
+        {
+          "type": "tool_use",
+          "id": "call_102",
+          "name": "editor",
+          "input": {
+            "path": "/tmp/qa/cline2/proj/note1.txt",
+            "new_text": "axolotl\n"
+          }
+        }
+      ],
+      "ts": 1797952998652,
+      "modelInfo": {
+        "id": "mock",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 102,
+        "outputTokens": 22,
+        "cacheReadTokens": 10,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "msg_KIb1sUe8",
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_102",
+          "name": "editor",
+          "content": "{\"query\":\"edit:/tmp/qa/cline2/proj/note1.txt\",\"result\":\"File created successfully at: /tmp/qa/cline2/proj/note1.txt\",\"success\":true}"
+        }
+      ],
+      "ts": 1797952998657
+    },
+    {
+      "id": "msg_SHIlEMKZ",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Canned reply 1: wombat-semaphore."
+        },
+        {
+          "type": "tool_use",
+          "id": "call_103",
+          "name": "submit_and_exit",
+          "input": {
+            "summary": "Canned reply 1: wombat-semaphore.",
+            "verified": true
+          }
+        }
+      ],
+      "ts": 1797952999121,
+      "modelInfo": {
+        "id": "mock",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 103,
+        "outputTokens": 23,
+        "cacheReadTokens": 10,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "msg_5-8-vQRQ",
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_103",
+          "name": "submit_and_exit",
+          "content": "Submission recorded (verified): Canned reply 1: wombat-semaphore."
+        }
+      ],
+      "ts": 1797952999124
+    },
+    {
+      "id": "25bff4ae-9534-40d3-aaa6-b61e9eeef2dc",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<user_input mode=\"act\">Probe two: heron-lantern</user_input>"
+        }
+      ],
+      "ts": 1797953025714
+    },
+    {
+      "id": "msg_vVvOCWRR",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Let me look."
+        },
+        {
+          "type": "tool_use",
+          "id": "call_200",
+          "name": "run_commands",
+          "input": {
+            "commands": [
+              "echo platypus-output"
+            ]
+          }
+        }
+      ],
+      "ts": 1797953026318,
+      "modelInfo": {
+        "id": "mock",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 200,
+        "outputTokens": 20,
+        "cacheReadTokens": 10,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "msg_pwrz22ia",
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_200",
+          "name": "run_commands",
+          "content": [
+            {
+              "query": "echo platypus-output",
+              "result": "platypus-output\n",
+              "success": true
+            }
+          ]
+        }
+      ],
+      "ts": 1797953026353
+    },
+    {
+      "id": "msg_F8qtogEv",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "That worked, now a check."
+        },
+        {
+          "type": "tool_use",
+          "id": "call_201",
+          "name": "run_commands",
+          "input": {
+            "commands": [
+              "ls /missing-heron"
+            ]
+          }
+        }
+      ],
+      "ts": 1797953026833,
+      "modelInfo": {
+        "id": "mock",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 201,
+        "outputTokens": 21,
+        "cacheReadTokens": 10,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "msg_QrixvQTW",
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_201",
+          "name": "run_commands",
+          "content": [
+            {
+              "query": "ls /missing-heron",
+              "result": "[Command exited with code 2]\n\n[stderr]\nls: cannot access '/missing-heron': No such file or directory\n",
+              "error": "Command exited with code 2",
+              "success": false
+            }
+          ]
+        }
+      ],
+      "ts": 1797953026850
+    },
+    {
+      "id": "msg_7jQ9kLfi",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Writing the note."
+        },
+        {
+          "type": "tool_use",
+          "id": "call_202",
+          "name": "editor",
+          "input": {
+            "path": "/tmp/qa/cline2/proj/note2.txt",
+            "new_text": "axolotl\n"
+          }
+        }
+      ],
+      "ts": 1797953027321,
+      "modelInfo": {
+        "id": "mock",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 202,
+        "outputTokens": 22,
+        "cacheReadTokens": 10,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "msg_JNj2qh5u",
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_202",
+          "name": "editor",
+          "content": "{\"query\":\"edit:/tmp/qa/cline2/proj/note2.txt\",\"result\":\"File created successfully at: /tmp/qa/cline2/proj/note2.txt\",\"success\":true}"
+        }
+      ],
+      "ts": 1797953027341
+    },
+    {
+      "id": "msg_9ZOH33DD",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Canned reply 2: wombat-semaphore."
+        }
+      ],
+      "ts": 1797953027664,
+      "modelInfo": {
+        "id": "mock",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 203,
+        "outputTokens": 23,
+        "cacheReadTokens": 10,
+        "cacheWriteTokens": 0
+      }
+    }
+  ]
+}

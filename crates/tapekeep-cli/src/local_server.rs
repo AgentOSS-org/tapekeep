@@ -1,0 +1,392 @@
+use std::fs::{self, File, TryLockError};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use tapekeep_schema::UPGRADE_LOCK;
+use tapekeep_schema::own_server::{Life, ServerFile, life};
+
+use crate::onboarding::CliError;
+use crate::own_server::{OwnServer, is_address_taken, is_taken, own_server, read_health};
+use crate::quoting::{plist_string, systemd_word};
+use crate::{
+    Client, E_INVALID_INPUT, Url, installed_user_service_paths, other_server_error, stop_services,
+};
+
+pub(crate) const DEFAULT_PORT: u16 = 7620;
+pub(crate) const UP: &str = "tapekeep up";
+pub(crate) const INSTALL: &str = "tapekeep service install --enable --with-local-daemon";
+const START_LIMIT: Duration = Duration::from_secs(60);
+const START_NOTICE: Duration = Duration::from_secs(5);
+const NAME_LIMIT: Duration = Duration::from_secs(5);
+const NAMELESS_WAIT: Duration = Duration::from_secs(1);
+const SERVICE_WAIT: Duration = Duration::from_millis(500);
+const STOP_LIMIT: Duration = Duration::from_secs(10);
+const STOP_WAIT: Duration = Duration::from_millis(100);
+const LAST_MOMENT: Duration = Duration::from_secs(2);
+const HEALTH_WAIT: Duration = Duration::from_secs(3);
+
+pub(crate) struct Places<'a> {
+    pub config_dir: &'a Path,
+    pub db_path: &'a Path,
+    pub saved_url: Option<&'a str>,
+    pub command: &'a str,
+}
+
+impl Places<'_> {
+    pub async fn running(&self, http: &Client) -> Option<OwnServer> {
+        own_server(http, self.db_path).await
+    }
+
+    fn started_at_login(&self) -> Option<(PathBuf, u16)> {
+        let in_unit = format!("--db {} serve", systemd_word(self.db_path));
+        let in_plist = plist_string(self.db_path);
+        installed_user_service_paths(self.config_dir)
+            .into_iter()
+            .find_map(|path| {
+                let text = fs::read_to_string(&path).ok()?;
+                if !text.contains(&in_unit) && !text.contains(&in_plist) {
+                    return None;
+                }
+                let (_, listen) = text.split_once("127.0.0.1:")?;
+                let end = listen.find(|c: char| !c.is_ascii_digit());
+                let port = listen.get(..end.unwrap_or(listen.len()))?.parse().ok()?;
+                Some((path, port))
+            })
+    }
+
+    pub async fn known_port(&self, http: &Client) -> Option<u16> {
+        let saved = self.saved_url.and_then(|u| Url::parse(u).ok());
+        let running = self.running(http).await.map(|own| own.address.port());
+        running
+            .or_else(|| saved.and_then(|u| u.port_or_known_default()))
+            .or_else(|| self.started_at_login().map(|(_, port)| port))
+            .or_else(|| ServerFile::read(self.db_path).map(|file| file.address.port()))
+    }
+
+    // why: a unit with the old port would start a second server at the next login
+    pub fn starts_elsewhere_at_login(&self, port: u16) -> bool {
+        self.started_at_login().is_some_and(|(_, old)| old != port)
+    }
+
+    // why: the answer only words the message; what answers is never sent a token
+    pub async fn refuse_stranger(&self, http: &Client, port: u16) -> Result<(), CliError> {
+        let is_ours = async || self.running(http).await.is_some_and(|own| own.is_on(port));
+        let url = format!("http://127.0.0.1:{port}/healthz");
+        let began = Instant::now();
+        loop {
+            if !is_taken(port) || is_ours().await {
+                return Ok(());
+            }
+            let health = match http.get(&url).timeout(HEALTH_WAIT).send().await {
+                Ok(resp) => read_health(resp).await.unwrap_or_default(),
+                Err(_) => serde_json::Value::Null,
+            };
+            if !is_taken(port) || is_ours().await {
+                return Ok(());
+            }
+            let file = ServerFile::read(self.db_path);
+            let is_running = life(self.db_path) == Life::Running;
+            // why: a server of this archive that stops gives up its name first, then the archive, then the port
+            let patience = match &file {
+                None if is_running => STOP_LIMIT,
+                Some(file) if is_running && file.address.port() == port => Duration::ZERO,
+                _ if is_lasting_server(&health) => LAST_MOMENT,
+                _ => Duration::ZERO,
+            };
+            if began.elapsed() < patience {
+                tokio::time::sleep(STOP_WAIT).await;
+                continue;
+            }
+            return Err(match file {
+                None if is_running => self.has_no_name(),
+                Some(file) if is_running && file.address.port() == port => {
+                    self.does_not(file.pid, file.address, "answer")
+                }
+                _ => {
+                    let free = (port..=u16::MAX).skip(1).find(|p| !is_taken(*p));
+                    other_server_error(port, free.unwrap_or(DEFAULT_PORT), &health, self.command)
+                }
+            });
+        }
+    }
+
+    fn does_not(&self, pid: u32, address: SocketAddr, what: &str) -> CliError {
+        CliError::new(
+            E_INVALID_INPUT,
+            format!("this archive already has a server at http://{address}, and it did not {what}"),
+            format!(
+                "End that `tapekeepd` (process {pid}) and run this again, or keep its address: `{} --port {}`.",
+                self.command,
+                address.port()
+            ),
+        )
+    }
+
+    fn has_no_name(&self) -> CliError {
+        let path = ServerFile::path(self.db_path).unwrap_or_default();
+        CliError::new(
+            E_INVALID_INPUT,
+            format!(
+                "this archive already has a server, but {} does not say which one",
+                path.display()
+            ),
+            format!("End that `tapekeepd` and run `{}` again.", self.command),
+        )
+    }
+
+    pub async fn move_to(&self, http: &Client, port: u16) -> Result<Option<SocketAddr>, CliError> {
+        self.refuse_stranger(http, port).await?;
+        let old = self.running(http).await.filter(|own| !own.is_on(port));
+        if let Some((unit, unit_port)) = self.started_at_login()
+            && unit_port != port
+        {
+            stop_services(vec![unit]);
+        }
+        let old = match old {
+            Some(old) => old,
+            // why: a server that is just starting or stopping holds the archive but proves nothing yet
+            None => match self.settled(http).await? {
+                Some(own) if !own.is_on(port) => own,
+                _ => return Ok(None),
+            },
+        };
+        if !stop(old, self.db_path).await {
+            return Err(self.does_not(old.pid, old.address, "stop"));
+        }
+        Ok(Some(old.address))
+    }
+
+    async fn settled(&self, http: &Client) -> Result<Option<OwnServer>, CliError> {
+        let end = Instant::now() + STOP_LIMIT;
+        while life(self.db_path) == Life::Running {
+            let own = self.running(http).await;
+            if own.is_some() {
+                return Ok(own);
+            }
+            if Instant::now() > end {
+                return Err(match ServerFile::read(self.db_path) {
+                    Some(file) => self.does_not(file.pid, file.address, "answer"),
+                    None => self.has_no_name(),
+                });
+            }
+            tokio::time::sleep(STOP_WAIT).await;
+        }
+        Ok(None)
+    }
+
+    // why: the service cannot take a port that a server started by hand still holds
+    pub async fn hand_over_to_service(&self, http: &Client) {
+        if let Some(own) = self.running(http).await
+            && !own.is_service
+        {
+            stop(own, self.db_path).await;
+        }
+    }
+}
+
+fn is_lasting_server(health: &serde_json::Value) -> bool {
+    let field = |name: &str| health[name].as_str().unwrap_or_default();
+    field("service") == "tapekeepd" && !field("backend").ends_with("-demo")
+}
+
+// why: a server that the login service just stopped is gone already, and its number may be reused
+async fn stop(own: OwnServer, db: &Path) -> bool {
+    let is_there = || match life(db) {
+        Life::Running => true,
+        Life::Stopped => false,
+        Life::Unknown => is_address_taken(own.address),
+    };
+    if is_there() && ServerFile::read(db).is_some_and(|file| file.pid == own.pid) {
+        end_process(own.pid);
+    }
+    let end = Instant::now() + STOP_LIMIT;
+    while is_there() && Instant::now() < end {
+        tokio::time::sleep(STOP_WAIT).await;
+    }
+    // why: Windows gives a program's file free a moment after everything else, and uninstall deletes it next
+    if cfg!(windows) {
+        tokio::time::sleep(STOP_WAIT * 3).await;
+    }
+    !is_there()
+}
+
+// why: a server that `up` started but could not recognize must not stay behind
+pub(crate) fn give_up_on(child: &mut Child) {
+    end_process(child.id());
+    let end = Instant::now() + STOP_LIMIT;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < end {
+        std::thread::sleep(STOP_WAIT);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn end_process(pid: u32) {
+    let pid = pid.to_string();
+    let (program, args) = if cfg!(windows) {
+        ("taskkill", ["/F", "/PID", &pid])
+    } else {
+        ("kill", ["-TERM", "--", &pid])
+    };
+    let _ = Command::new(program).args(args).output();
+}
+
+pub(crate) async fn stop_server_of(http: &Client, db: &Path) -> Result<Option<u32>, CliError> {
+    match own_server(http, db).await {
+        Some(own) if stop(own, db).await => return Ok(Some(own.pid)),
+        None if life(db) != Life::Running => return Ok(None),
+        _ => {}
+    }
+    let which = ServerFile::read(db).map_or_else(String::new, |f| format!(" (process {})", f.pid));
+    Err(CliError::new(
+        E_INVALID_INPUT,
+        format!("could not stop the server of {}", db.display()),
+        format!("Wait a moment and run this again, or end that `tapekeepd`{which} yourself."),
+    ))
+}
+
+pub(crate) struct Patience {
+    began: Instant,
+    nameless_since: Option<Instant>,
+    is_told: bool,
+}
+
+impl Patience {
+    pub fn new() -> Self {
+        Self {
+            began: Instant::now(),
+            nameless_since: None,
+            is_told: false,
+        }
+    }
+
+    pub async fn is_over(&mut self, http: &Client, db: &Path, port: u16) -> bool {
+        let waited = self.began.elapsed();
+        if waited > START_NOTICE && !self.is_told {
+            eprintln!("The server is still starting. Waiting up to a minute for it.");
+            self.is_told = true;
+        }
+        if !answers_without_a_name(http, db, port).await {
+            self.nameless_since = None;
+        } else if self.nameless_since.is_none() {
+            self.nameless_since = Some(Instant::now());
+        }
+        waited > START_LIMIT
+            || self
+                .nameless_since
+                .is_some_and(|t| t.elapsed() > NAME_LIMIT)
+    }
+}
+
+// why: a server that could not write its file is ready, but nobody will ever recognize it
+async fn answers_without_a_name(http: &Client, db: &Path, port: u16) -> bool {
+    if life(db) != Life::Running || ServerFile::read(db).is_some() {
+        return false;
+    }
+    let asked = http.get(format!("http://127.0.0.1:{port}/healthz"));
+    asked.timeout(NAMELESS_WAIT).send().await.is_ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceStart {
+    Up,
+    Ended,
+    Silent,
+}
+
+// why: a second server beside a service that is only slow would fight with it for the archive
+pub(crate) async fn service_starts(
+    http: &Client,
+    db: &Path,
+    port: u16,
+    unit: &str,
+) -> ServiceStart {
+    let mut patience = Patience::new();
+    let mut asked = Instant::now();
+    let mut upgrading = false;
+    loop {
+        let own = own_server(http, db).await;
+        if own.is_some_and(|own| own.is_on(port)) {
+            if upgrading {
+                eprintln!("The archive is upgraded.");
+            }
+            return ServiceStart::Up;
+        }
+        if asked.elapsed() > SERVICE_WAIT {
+            if service_has_ended(unit) && life(db) != Life::Running {
+                return ServiceStart::Ended;
+            }
+            asked = Instant::now();
+        }
+        if !upgrading && is_upgrading(db) {
+            eprintln!(
+                "The archive is being upgraded, this can take a few minutes. The server answers when that is finished."
+            );
+            upgrading = true;
+        }
+        if !upgrading && patience.is_over(http, db, port).await {
+            return ServiceStart::Silent;
+        }
+        tokio::time::sleep(STOP_WAIT).await;
+    }
+}
+
+fn is_upgrading(db: &Path) -> bool {
+    let mut path = db.as_os_str().to_os_string();
+    path.push(UPGRADE_LOCK);
+    File::open(path).is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)))
+}
+
+// why: both systems start a failed service again after some seconds, and `launchctl load` can fail without saying so
+fn service_has_ended(unit: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        let label = unit.trim_end_matches(".plist");
+        let asked = Command::new("launchctl").args(["list", label]).output();
+        return asked.is_ok_and(|out| {
+            let said = String::from_utf8_lossy(&out.stdout);
+            !out.status.success() || launchctl_shows_an_end(&said)
+        });
+    }
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", unit])
+        .status()
+        .is_ok_and(|s| !s.success())
+}
+
+fn launchctl_shows_an_end(said: &str) -> bool {
+    !said.contains("\"PID\"") && !said.contains("\"LastExitStatus\" = 0;")
+}
+
+pub(crate) fn moved(old: SocketAddr, port: u16) -> String {
+    format!(
+        "Moved the server from http://{old} to http://127.0.0.1:{port}. Tools you set up with the old address need the new one."
+    )
+}
+
+pub(crate) fn needs_enable_to_move(old: u16, port: u16) -> CliError {
+    CliError::new(
+        E_INVALID_INPUT,
+        format!(
+            "this archive's server uses port {old}, and only a started service can move it to {port}"
+        ),
+        "Add `--enable` to move it now, or leave out `--port` to keep its address.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mac_service_has_ended_when_it_has_no_process_and_a_bad_exit() {
+        let job = |lines: &str| format!("{{\n\t\"Label\" = \"org.example\";\n{lines}}};\n");
+        let failed = "\t\"LastExitStatus\" = 256;\n";
+        let fine = "\t\"LastExitStatus\" = 0;\n";
+        let runs = "\t\"PID\" = 4711;\n";
+        assert!(launchctl_shows_an_end(&job(failed)));
+        assert!(!launchctl_shows_an_end(&job(fine)));
+        assert!(!launchctl_shows_an_end(&job(&format!("{failed}{runs}"))));
+    }
+}

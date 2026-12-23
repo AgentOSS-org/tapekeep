@@ -1,0 +1,69 @@
+# why: declarative release and multi-channel distribution contract read by the release tooling
+schema = 1
+
+[project]
+slug = "tapekeep"
+name = "Tapekeep"
+summary = "Automatic passive AI coding-harness trace collector with fail-closed client redaction, offline disk spooling, and SQLite/PostgreSQL archive."
+repo = "AgentOSS-org/tapekeep"
+# why: dedicated apex domain with signed releases hosted on get.tapekeep.dev
+domain = "tapekeep.dev"
+download_host = "get.tapekeep.dev"
+r2_bucket = "tapekeep-releases"
+# why: ships both thin CLI/MCP client and self-hosted tapekeepd archive daemon
+archetype = "cli-mcp-daemon"
+
+[artifacts]
+linux_targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+macos_targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+windows_targets = ["x86_64-pc-windows-msvc"]
+linux_bins = ["tapekeep", "tapekeepd"]
+macos_bins = ["tapekeep", "tapekeepd"]
+windows_bins = ["tapekeep.exe", "tapekeepd.exe"]
+cargo_packages = ["tapekeep-cli", "tapekeep-server"]
+font_licenses = ["crates/tapekeep-server/assets/fonts/IBM-PLEX-OFL.txt"]
+demo_cmd = "tapekeep demo"
+
+[channels]
+r2 = true
+github_release = true
+homebrew = false
+crates_io = false
+npm = false
+docker = false
+scoop = false
+nix = false
+pypi = false
+winget = false
+deb_rpm = false
+mcp_registry = false
+
+[channels.npm_config]
+package = "@agentoss/tapekeep"
+platform_scope = "@agentoss"
+bin_name = "tapekeep"
+
+[channels.crates_config]
+publish_order = [
+    "tapekeep-schema",
+    "tapekeep-redact",
+    "tapekeep-auth",
+    "tapekeep-spool",
+    "tapekeep-harnesses",
+    "tapekeep-store",
+    "tapekeep-export",
+    "tapekeep-mcp",
+    "tapekeep-cli",
+    "tapekeep-server",
+]
+binstall_crate = "tapekeep-cli"
+
+[channels.docker_config]
+image = "ghcr.io/agentoss-org/tapekeep"
+dockerfile = "Dockerfile"
+platforms = ["linux/amd64", "linux/arm64"]
+
+[channels.mcp_config]
+server_name = "dev.tapekeep/tapekeep"
+transport = "stdio"
+args = ["mcp"]

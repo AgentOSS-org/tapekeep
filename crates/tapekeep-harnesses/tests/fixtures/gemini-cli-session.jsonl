@@ -1,0 +1,7 @@
+{"sessionId":"08cf8c09-2de6-4303-9411-d6ce25915bb6","projectHash":"8df7bf2666fcb0553c48c3193af6787fa63c5479b863e8b33fa962c46f10c09c","startTime":"2026-12-22T07:42:28.328Z","lastUpdated":"2026-12-22T07:42:28.328Z","kind":"main"}
+{"id":"d04923d38bb0f6017037e74183378ef4","timestamp":"2026-12-22T07:42:28.333Z","type":"user","content":[{"text":"<session_context>\nThis is the Gemini CLI. We are setting up the context for our chat.\nToday's date is Tuesday, December 22, 2026 (formatted according to the user's locale).\nMy operating system is: linux\nThe project's temporary directory is: /home/tester/probe/.gemini/tmp/proj\n- **Workspace Directories:**\n  - /home/tester/probe/proj\n- **Directory Structure:**\n\nShowing up to 200 items (files + folders). Folders or files indicated with ... contain more items not shown, were ignored, or the display limit (200 items) was reached.\n\n/home/tester/probe/proj/\n└───.git/...\n\n\n</session_context>"}]}
+{"$set":{"lastUpdated":"2026-12-22T07:42:28.340Z"}}
+{"id":"cd0a6f8b-b959-49a4-9e4e-34fb2243e32a","timestamp":"2026-12-22T07:42:28.401Z","type":"user","content":[{"text":"Probe question: platypus-turnstile"}]}
+{"$set":{"lastUpdated":"2026-12-22T07:42:28.402Z"}}
+{"id":"441db489-c371-413c-87bb-1dd0a4fe454d","timestamp":"2026-12-22T07:42:28.584Z","type":"gemini","content":"Canned reply: wombat-semaphore.","thoughts":[],"tokens":{"input":10,"output":8,"cached":0,"thoughts":0,"tool":0,"total":18},"model":"gemini-2.5-pro"}
+{"$set":{"lastUpdated":"2026-12-22T07:42:28.584Z"}}

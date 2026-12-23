@@ -1,0 +1,54 @@
+[package]
+name = "tapekeep-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "tapekeepd"
+path = "src/main.rs"
+
+[package.metadata.binstall]
+pkg-url = "https://get.tapekeep.dev/v{ version }/tapekeep-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+http-body-util = "0.1.5"
+hex = "0.4.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+tapekeep-auth = { version = "1.0.0", path = "../tapekeep-auth" }
+tapekeep-export = { version = "1.0.0", path = "../tapekeep-export" }
+tapekeep-mcp = { version = "1.0.0", path = "../tapekeep-mcp" }
+tapekeep-redact = { version = "1.0.0", path = "../tapekeep-redact" }
+tapekeep-schema = { version = "1.0.0", path = "../tapekeep-schema" }
+tapekeep-store = { version = "1.0.0", path = "../tapekeep-store" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tracing-subscriber = "0.3.23"
+
+[dev-dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+tapekeep-spool = { version = "1.0.0", path = "../tapekeep-spool" }
+tempfile = "3.27.0"
+tokio-postgres = "0.7.19"
+zstd = { version = "0.13.6", default-features = false, features = ["arrays"] }
+
+[lints]
+workspace = true

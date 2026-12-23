@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/AgentOSS-org/tapekeep/security/advisories/new
+    about: Do not open public issues for security vulnerabilities. Use Private Vulnerability Reporting or email contact@agentoss.org.
+  - name: AgentOSS Ecosystem
+    url: https://agentoss.org
+    about: Browse all AgentOSS open-source projects and architecture guides.

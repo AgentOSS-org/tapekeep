@@ -1,0 +1,163 @@
+[
+ {
+  "ts": 1797953774181,
+  "type": "say",
+  "say": "text",
+  "text": "Probe one: platypus-turnstile"
+ },
+ {
+  "ts": 1797953774208,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":100,\"tokensOut\":20,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0}"
+ },
+ {
+  "ts": 1797953774590,
+  "type": "say",
+  "say": "text",
+  "text": "Let me look.",
+  "partial": false
+ },
+ {
+  "ts": 1797953774819,
+  "type": "ask",
+  "ask": "command",
+  "text": "echo platypus-output",
+  "isProtected": false
+ },
+ {
+  "ts": 1797953774854,
+  "type": "ask",
+  "ask": "command_output",
+  "text": ""
+ },
+ {
+  "ts": 1797953774854,
+  "type": "say",
+  "say": "command_output",
+  "text": "platypus-output\n",
+  "partial": false
+ },
+ {
+  "ts": 1797953774980,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":101,\"tokensOut\":21,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0}"
+ },
+ {
+  "ts": 1797953775548,
+  "type": "say",
+  "say": "text",
+  "text": "That worked, now a check.",
+  "partial": false
+ },
+ {
+  "ts": 1797953775755,
+  "type": "ask",
+  "ask": "command",
+  "text": "ls /missing-heron",
+  "isProtected": false
+ },
+ {
+  "ts": 1797953775777,
+  "type": "ask",
+  "ask": "command_output",
+  "text": ""
+ },
+ {
+  "ts": 1797953775777,
+  "type": "say",
+  "say": "command_output",
+  "text": "ls: cannot access '/missing-heron': No such file or directory\n",
+  "partial": false
+ },
+ {
+  "ts": 1797953775957,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":102,\"tokensOut\":22,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0}"
+ },
+ {
+  "ts": 1797953776104,
+  "type": "say",
+  "say": "text",
+  "text": "Writing the note.",
+  "partial": false
+ },
+ {
+  "ts": 1797953776455,
+  "type": "say",
+  "say": "checkpoint_saved",
+  "text": "e5483d6a74ed3d21fd084350c2cbe0fec62b8579",
+  "checkpoint": {
+   "from": "04808c8a040d2492f9883238d57ca716bcd2ff5f",
+   "to": "e5483d6a74ed3d21fd084350c2cbe0fec62b8579",
+   "suppressMessage": false
+  }
+ },
+ {
+  "ts": 1797953776459,
+  "type": "ask",
+  "ask": "tool",
+  "text": "{\"tool\":\"newFileCreated\",\"path\":\"note1.txt\",\"content\":\"===================================================================\\n--- /dev/null\\n+++ /tmp/qa/rigs/roo/proj/note1.txt\\n@@ -0,0 +1,1 @@\\n+axolotl\\n\",\"isOutsideWorkspace\":false,\"isProtected\":false,\"diffStats\":{\"added\":1,\"removed\":0}}",
+  "partial": false,
+  "isProtected": false,
+  "isAnswered": true
+ },
+ {
+  "ts": 1797953777458,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":103,\"tokensOut\":23,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0}"
+ },
+ {
+  "ts": 1797953777589,
+  "type": "say",
+  "say": "text",
+  "text": "Canned reply 1: wombat-semaphore.",
+  "partial": false
+ },
+ {
+  "ts": 1797953777796,
+  "type": "say",
+  "say": "completion_result",
+  "text": "Canned reply 1: wombat-semaphore."
+ },
+ {
+  "ts": 1797953777800,
+  "type": "ask",
+  "ask": "completion_result",
+  "text": ""
+ },
+ {
+  "ts": 1797953785213,
+  "type": "say",
+  "say": "user_feedback",
+  "text": "Probe two: heron-lantern",
+  "images": []
+ },
+ {
+  "ts": 1797953785238,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":104,\"tokensOut\":24,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0}"
+ },
+ {
+  "ts": 1797953785325,
+  "type": "say",
+  "say": "checkpoint_saved",
+  "text": "354adf3aef7a0f79b4b42565c999c9db9a79a892",
+  "checkpoint": {
+   "from": "e5483d6a74ed3d21fd084350c2cbe0fec62b8579",
+   "to": "354adf3aef7a0f79b4b42565c999c9db9a79a892",
+   "suppressMessage": true
+  }
+ },
+ {
+  "ts": 1797953785366,
+  "type": "say",
+  "say": "text",
+  "text": "Canned reply 1: wombat-semaphore.",
+  "partial": false
+ }
+]

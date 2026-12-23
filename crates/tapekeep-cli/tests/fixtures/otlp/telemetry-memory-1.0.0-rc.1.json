@@ -1,0 +1,60 @@
+{
+ "rows": [
+  [
+   "ses_92dd5d48a35fa2d5d433ace9f5a28526",
+   "call-id:1",
+   1,
+   "2026-12-20T12:00:11.000000000Z evt_e67f38d56d78b55ad32e470229e19278"
+  ],
+  [
+   "ses_92dd5d48a35fa2d5d433ace9f5a28526",
+   "call-id:1",
+   2,
+   "2026-12-20T12:00:21.000000000Z evt_c7e54b1ee3bf4d3fcdd9b801111f52a6"
+  ],
+  [
+   "ses_92dd5d48a35fa2d5d433ace9f5a28526",
+   "call:1",
+   1,
+   "{\"told_by\":[[{\"trace\":\"0af7651916cd43dd8448eb211c80319c\",\"span\":\"0000000000000001\",\"parent\":\"\",\"kind\":\"Model\",\"start\":1797768010000000000,\"end\":1797768011000000000},1]],\"said_before\":0,\"content\":\"8434380aa5d41e754df454b3\"}"
+  ],
+  [
+   "ses_92dd5d48a35fa2d5d433ace9f5a28526",
+   "call:1",
+   2,
+   "{\"told_by\":[[{\"trace\":\"0af7651916cd43dd8448eb211c80319c\",\"span\":\"0000000000000002\",\"parent\":\"\",\"kind\":\"Model\",\"start\":1797768020000000000,\"end\":1797768021000000000},1]],\"said_before\":0,\"content\":\"5b19763ac8b077f9215e10d9\"}"
+  ],
+  [
+   "ses_92dd5d48a35fa2d5d433ace9f5a28526",
+   "result:1",
+   1,
+   "{\"told_by\":[[{\"trace\":\"0af7651916cd43dd8448eb211c80319c\",\"span\":\"0000000000000002\",\"parent\":\"\",\"kind\":\"Model\",\"start\":1797768020000000000,\"end\":1797768021000000000},1]],\"said_before\":0,\"content\":\"729daf8abadeeddc946a3478\"}"
+  ],
+  [
+   "ses_92dd5d48a35fa2d5d433ace9f5a28526",
+   "result:1",
+   2,
+   "{\"told_by\":[[{\"trace\":\"0af7651916cd43dd8448eb211c80319c\",\"span\":\"0000000000000003\",\"parent\":\"\",\"kind\":\"Model\",\"start\":1797768030000000000,\"end\":1797768031000000000},1]],\"said_before\":0,\"content\":\"1286f4d583fcffb2849e654c\"}"
+  ],
+  [
+   "ses_92dd5d48a35fa2d5d433ace9f5a28526",
+   "text:a0653d67adeb7e16c952768b",
+   1,
+   "{\"told_by\":[[{\"trace\":\"0af7651916cd43dd8448eb211c80319c\",\"span\":\"0000000000000003\",\"parent\":\"\",\"kind\":\"Model\",\"start\":1797768030000000000,\"end\":1797768031000000000},1]],\"said_before\":0,\"content\":\"\"}"
+  ],
+  [
+   "ses_92dd5d48a35fa2d5d433ace9f5a28526",
+   "text:fbf06d9f0fa57732415a7878",
+   1,
+   "{\"told_by\":[[{\"trace\":\"0af7651916cd43dd8448eb211c80319c\",\"span\":\"0000000000000001\",\"parent\":\"\",\"kind\":\"Model\",\"start\":1797768010000000000,\"end\":1797768011000000000},1]],\"said_before\":0,\"content\":\"\"}"
+  ]
+ ],
+ "events": [
+  "evt_c5590d6a9e11f25c5aa5720032307e3c",
+  "evt_e67f38d56d78b55ad32e470229e19278",
+  "evt_7f974f0cb2b543d9435363808d78b902",
+  "evt_c7e54b1ee3bf4d3fcdd9b801111f52a6",
+  "evt_5cabe2ea65a7b35fbc32652981783e75",
+  "evt_88bb6b498f9a29abf5ba2010444e6545"
+ ]
+}

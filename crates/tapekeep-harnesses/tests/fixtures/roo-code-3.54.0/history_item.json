@@ -1,0 +1,15 @@
+{
+ "id": "01a29e65-6257-717d-abf8-fffff0f19a5c",
+ "number": 1,
+ "ts": 1797953785575,
+ "task": "Probe one: platypus-turnstile",
+ "tokensIn": 510,
+ "tokensOut": 110,
+ "cacheWrites": 0,
+ "cacheReads": 0,
+ "totalCost": 0,
+ "size": 4183,
+ "workspace": "/tmp/qa/rigs/roo/proj",
+ "mode": "code",
+ "apiConfigName": "default"
+}

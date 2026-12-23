@@ -1,0 +1,27 @@
+name: Harness Adapter Request
+description: Request passive trace capture support for an AI coding harness
+labels: ["harness-adapter", "enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We welcome feedback. External code and documentation contributions are closed for now.
+        Please leave out patches, implementation code, real transcripts and credentials.
+        [Report security problems privately](https://github.com/AgentOSS-org/tapekeep/blob/main/SECURITY.md).
+  - type: input
+    id: harness
+    attributes:
+      label: Harness Name & Version
+      placeholder: "e.g. Cline v3.x, Roo Code, Aider, Pi, Goose, Zed Agent"
+    validations:
+      required: true
+  - type: input
+    id: docs
+    attributes:
+      label: Public documentation
+      description: Link to the tool or its public session format guide if available.
+  - type: textarea
+    id: usage
+    attributes:
+      label: What would you like to find in your archived sessions?
+      description: Describe your workflow in your own words.

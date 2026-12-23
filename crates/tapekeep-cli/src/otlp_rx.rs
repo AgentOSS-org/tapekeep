@@ -1,0 +1,617 @@
+use std::collections::HashSet;
+use std::io::{Error, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+use tapekeep_harnesses::json_lines::{HasLog, JsonLines};
+use tapekeep_harnesses::{DiscoveryConfig, has_session_log};
+use tapekeep_redact::Redactor;
+use tapekeep_schema::{E_INTERNAL, E_USAGE, derive_session_uid};
+use tapekeep_spool::Queue;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::json_import::{ImportReport, ImportTarget, import_lines};
+use crate::onboarding::CliError;
+use crate::otlp_wire::{self, gunzip, unchunk};
+
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_REMEMBERED_EVENTS: usize = 200_000;
+const ACCEPT_AGAIN: Duration = Duration::from_millis(200);
+const OTLP_CONN_TIMEOUT: Duration = Duration::from_secs(10);
+// why: a cut history goes on within a few seconds, and what waits longer was the end of it
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
+const WAITING_CHECK_GAP: Duration = Duration::from_secs(1);
+// why: a tool may send its first events just before its log file appears
+const LOG_FILE_CHECKS: usize = 4;
+const LOG_FILE_CHECK_GAP: Duration = Duration::from_millis(250);
+const OTHER_PORT: &str = "Give `--otlp-listen` and your tools another port.";
+const STOP_IT_OR_OTHER_PORT: &str =
+    "Stop that program, or give `--otlp-listen` and your tools another port.";
+
+#[derive(Clone)]
+pub struct OtlpReceiver {
+    pub namespace: String,
+    pub client_id: String,
+    pub host_label: String,
+    pub settings: SharedSettings,
+    pub redactor: Arc<Redactor>,
+    pub queue: Arc<Mutex<Queue>>,
+    pub memory: Arc<Mutex<Memory>>,
+}
+
+pub struct CaptureSettings {
+    pub server: String,
+    pub allowed_repos: Option<Vec<String>>,
+    pub discovery: DiscoveryConfig,
+}
+
+pub type SharedSettings = Arc<Mutex<CaptureSettings>>;
+
+#[derive(Default)]
+pub struct Memory {
+    lines: tapekeep_harnesses::json_lines::OtlpMemory,
+    saved: HashSet<String>,
+    logged: Arc<Mutex<HashSet<String>>>,
+    told: HashSet<String>,
+}
+
+struct Request {
+    method: String,
+    path: String,
+    is_protobuf: bool,
+    body: Vec<u8>,
+}
+
+struct Refusal(u16, &'static str);
+
+#[derive(Default)]
+struct Outcome {
+    accepted: usize,
+    rejected: usize,
+    held_back: usize,
+    skipped: usize,
+    stored_before: usize,
+    notes: Vec<String>,
+}
+
+fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn validate_loopback_bind(addr: SocketAddr) -> Result<()> {
+    // why: on 127.0.0.2, another program could still take what is sent to 127.0.0.1
+    let local: [IpAddr; 2] = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+    if local.contains(&addr.ip()) {
+        return Ok(());
+    }
+    let what = format!("telemetry can only be received on 127.0.0.1 or [::1], not on '{addr}'");
+    let hint = format!("Use `--otlp-listen 127.0.0.1:{}`.", addr.port());
+    Err(CliError::new(E_USAGE, what, hint).into())
+}
+
+pub struct Listening {
+    pub address: SocketAddr,
+    listener: TcpListener,
+    twin: Option<TcpListener>,
+}
+
+pub async fn listen(addr: Option<SocketAddr>) -> Result<Option<Listening>> {
+    let Some(addr) = addr else {
+        return Ok(None);
+    };
+    validate_loopback_bind(addr)?;
+    let listener = match TcpListener::bind(addr).await {
+        Err(e) if port_conflict(&e) => return Err(taken(addr, &e)),
+        Err(e) => {
+            let what = format!("cannot listen on {addr} for telemetry: {e}");
+            return Err(CliError::new(E_INTERNAL, what, OTHER_PORT).into());
+        }
+        Ok(listener) => listener,
+    };
+    let address = listener.local_addr()?;
+    // why: `localhost` can mean either address, and data sent to another program there would be lost
+    let other_ip: IpAddr = match address.ip() {
+        IpAddr::V4(_) => Ipv6Addr::LOCALHOST.into(),
+        IpAddr::V6(_) => Ipv4Addr::LOCALHOST.into(),
+    };
+    let other = SocketAddr::new(other_ip, address.port());
+    let twin = match TcpListener::bind(other).await {
+        Err(e) if port_conflict(&e) => return Err(taken(other, &e)),
+        bound => bound.ok(),
+    };
+    Ok(Some(Listening {
+        address,
+        listener,
+        twin,
+    }))
+}
+
+fn port_conflict(error: &Error) -> bool {
+    // why: Winsock can report an exclusive listener as WSAEACCES instead of WSAEADDRINUSE
+    const WSAEACCES: i32 = 10013;
+    error.kind() == ErrorKind::AddrInUse
+        || (cfg!(windows) && error.raw_os_error() == Some(WSAEACCES))
+}
+
+fn taken(addr: SocketAddr, error: &Error) -> anyhow::Error {
+    let (what, hint) = if error.kind() == ErrorKind::AddrInUse {
+        let lost = format!(
+            "telemetry sent to port {} could go there and be lost",
+            addr.port()
+        );
+        (
+            format!("another program is already listening on {addr}, so {lost}"),
+            STOP_IT_OR_OTHER_PORT,
+        )
+    } else {
+        (
+            format!(
+                "another program is already listening on {addr} or Windows has restricted the port ({error})"
+            ),
+            OTHER_PORT,
+        )
+    };
+    CliError::new(E_INTERNAL, what, hint).into()
+}
+
+pub struct Serving {
+    task: tokio::task::JoinHandle<()>,
+    receiver: OtlpReceiver,
+}
+
+impl Serving {
+    pub fn start(listening: Listening, receiver: OtlpReceiver) -> Self {
+        let task = tokio::spawn(serve_otlp_loopback(listening, receiver.clone()));
+        Self { task, receiver }
+    }
+
+    pub fn stop(self) {
+        self.task.abort();
+        if let Err(e) = self.receiver.store_waiting(Duration::ZERO) {
+            eprintln!("tapekeep: the last telemetry messages could not be stored: {e:#}");
+        }
+    }
+}
+
+async fn serve_otlp_loopback(listening: Listening, receiver: OtlpReceiver) {
+    let twin = async {
+        match listening.twin {
+            Some(listener) => accept(listener, receiver.clone()).await,
+            None => std::future::pending().await,
+        }
+    };
+    let waiting = async {
+        loop {
+            tokio::time::sleep(WAITING_CHECK_GAP).await;
+            let receiver = receiver.clone();
+            let stored = tokio::task::spawn_blocking(move || receiver.store_waiting(LONGEST_WAIT));
+            let _ = stored.await;
+        }
+    };
+    tokio::join!(accept(listening.listener, receiver.clone()), twin, waiting);
+}
+
+async fn accept(listener: TcpListener, receiver: OtlpReceiver) {
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            // why: one failed connection must not end the listener while the watcher runs on
+            Err(_) => {
+                tokio::time::sleep(ACCEPT_AGAIN).await;
+                continue;
+            }
+        };
+        let receiver = receiver.clone();
+        tokio::spawn(async move {
+            let _ = answer(stream, receiver).await;
+        });
+    }
+}
+
+async fn answer(mut stream: TcpStream, receiver: OtlpReceiver) -> Result<()> {
+    // why: only a slow sender is cut off; storing a large request may take longer
+    let request = tokio::time::timeout(OTLP_CONN_TIMEOUT, read_request(&mut stream));
+    let request = match request.await?? {
+        Ok(request) => request,
+        Err(Refusal(code, error)) => {
+            return write_http(&mut stream, code, false, error_body(error).as_bytes()).await;
+        }
+    };
+    let is_protobuf = request.is_protobuf;
+    let (code, body) = tokio::task::spawn_blocking(move || respond(&receiver, &request)).await?;
+    let sent = write_http(&mut stream, code, is_protobuf, &body);
+    tokio::time::timeout(OTLP_CONN_TIMEOUT, sent).await?
+}
+
+fn respond(receiver: &OtlpReceiver, request: &Request) -> (u16, Vec<u8>) {
+    let is_protobuf = request.is_protobuf;
+    let failed = |code: u16, error: &str| match is_protobuf {
+        true => (code, otlp_wire::encode_status(error)),
+        false => (code, error_body(error).into_bytes()),
+    };
+    let path = request.path.as_str();
+    let rejected_name = match (request.method.as_str(), path) {
+        ("GET", "/healthz") => {
+            return (200, br#"{"ok":true,"service":"tapekeep-otlp-rx"}"#.to_vec());
+        }
+        ("POST", "/v1/metrics") => "rejectedDataPoints",
+        ("POST", "/v1/logs" | "/v1/events") => "rejectedLogRecords",
+        ("POST", "/v1/traces") => "rejectedSpans",
+        _ => return failed(404, "not found"),
+    };
+    let body = request.body.as_slice();
+    let document = match (path, is_protobuf) {
+        ("/v1/metrics", _) => {
+            let outcome = Outcome {
+                notes: vec!["Tapekeep does not store metrics".into()],
+                ..Outcome::default()
+            };
+            return (200, outcome.otlp(is_protobuf, rejected_name));
+        }
+        ("/v1/logs", true) => otlp_wire::decode_logs(body),
+        ("/v1/traces", true) => otlp_wire::decode_traces(body),
+        (_, true) => return failed(415, "send JSON lines here, not protobuf"),
+        _ => serde_json::from_slice::<Value>(body)
+            .ok()
+            .filter(|d| d.get("resourceLogs").is_some() || d.get("resourceSpans").is_some()),
+    };
+    let result = match document {
+        Some(document) => receiver
+            .store(&document)
+            .map(|outcome| (200, outcome.otlp(is_protobuf, rejected_name))),
+        None if is_protobuf => return failed(400, "nothing saved: not complete OTLP protobuf"),
+        None if body == b"{}" && path != "/v1/events" => return (200, b"{}".to_vec()),
+        None => match receiver.store_lines(body) {
+            Ok(Err(reason)) => return failed(400, &format!("nothing saved: {reason}")),
+            Ok(Ok(outcome)) => Ok((200, outcome.lines())),
+            Err(e) => Err(e),
+        },
+    };
+    // why: senders keep a batch and try again after 503, and drop it after other errors
+    result.unwrap_or_else(|e| {
+        eprintln!("tapekeep: telemetry could not be stored, the sender may try again: {e:#}");
+        failed(503, &format!("{e:#}"))
+    })
+}
+
+impl OtlpReceiver {
+    fn target<'a>(&'a self, server: &'a str) -> ImportTarget<'a> {
+        ImportTarget {
+            namespace: &self.namespace,
+            client_id: &self.client_id,
+            host_label: &self.host_label,
+            redactor: &self.redactor,
+            queue: &self.queue,
+            server,
+            origin: "OpenTelemetry",
+        }
+    }
+
+    fn lines(&self) -> JsonLines {
+        let allowed = locked(&self.settings).allowed_repos.clone();
+        JsonLines::new(&self.namespace, allowed.as_deref())
+    }
+
+    fn store_lines(&self, body: &[u8]) -> Result<Result<Outcome, &'static str>> {
+        // why: a whole document may be spread over many lines, and events may come one per line
+        let whole = serde_json::from_slice::<Value>(body).map(|v| v.to_string());
+        let input = whole.as_ref().map_or(body, String::as_bytes);
+        let server = locked(&self.settings).server.clone();
+        let report = import_lines(&self.target(&server), self.lines(), &mut &input[..])?;
+        Ok(match report.skipped.first() {
+            Some(first) if report.events + report.stored_before == 0 => Err(first.reason),
+            _ => {
+                let outcome = Outcome::of(&report);
+                self.tell_if_held_back(&mut locked(&self.memory), &outcome);
+                Ok(outcome)
+            }
+        })
+    }
+
+    fn store(&self, document: &Value) -> Result<Outcome> {
+        self.store_what(|lines| lines.add_value(document, ""))
+    }
+
+    pub fn store_waiting(&self, age: Duration) -> Result<()> {
+        if locked(&self.memory).lines.is_waiting(age) {
+            self.store_what(|lines| lines.add_waiting(age))?;
+        }
+        Ok(())
+    }
+
+    fn store_what(&self, add: impl FnOnce(&mut JsonLines)) -> Result<Outcome> {
+        let mut memory = locked(&self.memory);
+        let logged = Arc::clone(&memory.logged);
+        let server = locked(&self.settings).server.clone();
+        let target = self.target(&server);
+        let mut lines = self.lines().unless_logged(self.log_check(logged));
+        let _turn = target.turn()?;
+        lines.otlp = std::mem::take(&mut memory.lines);
+        lines = lines.remembering(target.recall());
+        let waiting = lines.otlp.waiting.clone();
+        add(&mut lines);
+        let (sessions, mut events) = lines.take();
+        events.retain(|e| !memory.saved.contains(&e.event_uid));
+        let ids: Vec<_> = events.iter().map(|e| e.event_uid.clone()).collect();
+        let total = events.len();
+        let new = target.queue(sessions, events, &mut lines.otlp);
+        memory.lines = std::mem::take(&mut lines.otlp);
+        if new.is_err() {
+            memory.lines.waiting = waiting;
+        }
+        let new = new?;
+        let report = ImportReport {
+            events: new,
+            stored_before: total - new,
+            held_back: lines.held_back,
+            in_logs: lines.in_logs,
+            not_messages: lines.not_messages,
+            skipped: std::mem::take(&mut lines.skipped),
+            ..ImportReport::default()
+        };
+        if memory.saved.len() > MAX_REMEMBERED_EVENTS {
+            memory.saved.clear();
+        }
+        memory.saved.extend(ids);
+        let mut outcome = Outcome::of(&report);
+        for note in &lines.notes {
+            if memory.told.insert((*note).to_string()) {
+                eprintln!("tapekeep: {note}");
+            }
+            outcome.notes.push((*note).to_string());
+        }
+        self.tell_if_held_back(&mut memory, &outcome);
+        Ok(outcome)
+    }
+
+    fn tell_if_held_back(&self, memory: &mut Memory, outcome: &Outcome) {
+        if outcome.held_back > 0 && memory.told.insert("held back".into()) {
+            eprintln!(
+                "tapekeep: telemetry is held back, because it names no repository or one that is not on your allowlist (`tapekeep init --allow-repo`)"
+            );
+        }
+    }
+
+    fn log_check(&self, logged: Arc<Mutex<HashSet<String>>>) -> HasLog {
+        let receiver = self.clone();
+        // why: many new sessions in one request wait together, or the sender gets no answer in time
+        let mut checks_left = LOG_FILE_CHECKS;
+        Box::new(move |harness, session_id| {
+            let uid = derive_session_uid(&receiver.namespace, harness, session_id);
+            if locked(&logged).contains(&uid) {
+                return true;
+            }
+            if let Ok(true) = locked(&receiver.queue).has_import(&uid) {
+                return false;
+            }
+            loop {
+                let discovery = locked(&receiver.settings).discovery.clone();
+                if has_session_log(&discovery, harness, session_id) {
+                    locked(&logged).insert(uid);
+                    return true;
+                }
+                checks_left = checks_left.saturating_sub(1);
+                if checks_left == 0 {
+                    return false;
+                }
+                std::thread::sleep(LOG_FILE_CHECK_GAP);
+            }
+        })
+    }
+}
+
+impl Outcome {
+    fn of(report: &ImportReport) -> Self {
+        let mut notes = Vec::new();
+        let mut note = |count: usize, text: &str| {
+            if count > 0 {
+                notes.push(format!("{count} {text}"));
+            }
+        };
+        note(
+            report.held_back,
+            "message(s) held back: their repository is missing or not on your allowlist",
+        );
+        note(
+            report.in_logs,
+            "message(s) not taken from here: Tapekeep reads the same session from its log file",
+        );
+        note(
+            report.not_messages,
+            "record(s) not stored: no prompt, reply, tool call or token count in them",
+        );
+        if let Some(first) = report.skipped.first() {
+            note(
+                report.skipped.len(),
+                &format!("not stored: {}", first.reason),
+            );
+        }
+        Self {
+            accepted: report.events,
+            rejected: report.held_back + report.skipped.len(),
+            held_back: report.held_back,
+            skipped: report.skipped.len(),
+            stored_before: report.stored_before,
+            notes,
+        }
+    }
+
+    fn otlp(&self, is_protobuf: bool, rejected_name: &str) -> Vec<u8> {
+        let note = self.notes.join("; ");
+        if is_protobuf {
+            return otlp_wire::encode_partial_success(self.rejected, &note);
+        }
+        let mut partial = json!({});
+        if self.rejected > 0 {
+            partial[rejected_name] = self.rejected.into();
+        }
+        if !note.is_empty() {
+            partial["errorMessage"] = note.into();
+        }
+        json!({ "partialSuccess": partial })
+            .to_string()
+            .into_bytes()
+    }
+
+    fn lines(&self) -> Vec<u8> {
+        let answer = json!({
+            "ok": self.skipped == 0,
+            "accepted": self.accepted,
+            "held_back": self.held_back,
+            "skipped": self.skipped,
+            "stored_before": self.stored_before,
+        });
+        answer.to_string().into_bytes()
+    }
+}
+
+fn error_body(error: &str) -> String {
+    json!({ "error": error, "message": error }).to_string()
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<Result<Request, Refusal>> {
+    let mut buf = Vec::with_capacity(4096);
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES {
+            return Ok(Err(Refusal(431, "headers too large")));
+        }
+        read_more(stream, &mut buf).await?;
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut body = buf.split_off(head_end + 4);
+    let mut lines = head.split("\r\n");
+    let mut words = lines.next().unwrap_or("").split_whitespace();
+    let mut word = || words.next().unwrap_or("").to_string();
+    let (method, path) = (word(), word());
+    let headers: Vec<_> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
+        .collect();
+    let header = |name: &str| {
+        let found = headers.iter().find(|(k, _)| k == name);
+        found.map(|(_, v)| v.as_str())
+    };
+
+    // why: any web page can post to a local port, but its browser always names the page or the host
+    if header("origin").is_some() || !header("host").is_none_or(is_loopback_host) {
+        return Ok(Err(Refusal(
+            403,
+            "only programs on this machine may post here",
+        )));
+    }
+    if header("expect") == Some("100-continue") {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    }
+    let too_large = Ok(Err(Refusal(413, "larger than 16 MiB")));
+    match header("transfer-encoding") {
+        Some("chunked") => {
+            let whole = loop {
+                let may_be_whole = body.ends_with(b"\r\n\r\n");
+                if let Some(whole) = may_be_whole.then(|| unchunk(&body)).flatten() {
+                    break whole;
+                }
+                if body.len() > MAX_BODY_BYTES {
+                    return too_large;
+                }
+                read_more(stream, &mut body).await?;
+            };
+            body = whole;
+        }
+        Some(_) => return Ok(Err(Refusal(501, "unknown Transfer-Encoding"))),
+        None => {
+            let length = header("content-length").map_or(Ok(0), str::parse::<usize>);
+            let Ok(length) = length else {
+                return Ok(Err(Refusal(400, "the Content-Length is not a number")));
+            };
+            if length > MAX_BODY_BYTES {
+                return too_large;
+            }
+            while body.len() < length {
+                read_more(stream, &mut body).await?;
+            }
+            body.truncate(length);
+        }
+    }
+    match header("content-encoding") {
+        None | Some("" | "identity") => {}
+        Some("gzip" | "x-gzip") => match gunzip(&body, MAX_BODY_BYTES) {
+            Ok(unpacked) => body = unpacked,
+            Err(error) => return Ok(Err(Refusal(400, error))),
+        },
+        Some(_) => {
+            return Ok(Err(Refusal(
+                415,
+                "send the body as gzip or uncompressed (OTEL_EXPORTER_OTLP_COMPRESSION)",
+            )));
+        }
+    }
+    let kind = header("content-type").unwrap_or_default();
+    if kind.contains("grpc") {
+        return Ok(Err(Refusal(
+            415,
+            "send OTLP over HTTP, not gRPC (OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf)",
+        )));
+    }
+    Ok(Ok(Request {
+        method,
+        path: path.split('?').next().unwrap_or("").to_string(),
+        is_protobuf: kind.contains("protobuf"),
+        body,
+    }))
+}
+
+async fn read_more(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<()> {
+    let mut piece = vec![0u8; 64 * 1024];
+    let n = stream.read(&mut piece).await?;
+    if n == 0 {
+        return Err(Error::from(ErrorKind::UnexpectedEof).into());
+    }
+    buf.extend_from_slice(&piece[..n]);
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    let name = name.trim_start_matches('[').trim_end_matches(']');
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn write_http(stream: &mut TcpStream, code: u16, protobuf: bool, body: &[u8]) -> Result<()> {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        _ => "Service Unavailable",
+    };
+    let kind = match protobuf {
+        true => "application/x-protobuf",
+        false => "application/json",
+    };
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(&[head.as_bytes(), body].concat()).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

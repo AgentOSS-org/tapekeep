@@ -1,0 +1,467 @@
+[
+ {
+  "ts": 1797953956095,
+  "type": "say",
+  "say": "task",
+  "text": "Probe one: platypus-turnstile",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": -1
+ },
+ {
+  "ts": 1797953956543,
+  "type": "say",
+  "say": "checkpoint_created",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": -1,
+  "lastCheckpointHash": "b55b7c15b25f0b6390302e8e60dce5a082edb08e",
+  "isCheckpointCheckedOut": false
+ },
+ {
+  "ts": 1797953957148,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"request\":\"<task>\\nProbe one: platypus-turnstile\\n</task>\\n\\n\\n# task_progress RECOMMENDED\\n\\nWhen starting a new task, it is recommended to include a todo list using the task_progress parameter.\\n\\n\\n1. Include a todo list using the task_progress parameter in your next tool call\\n2. Create a comprehensive checklist of all steps needed\\n3. Use markdown format: - [ ] for incomplete, - [x] for complete\\n\\n**Benefits of creating a todo/task_progress list now:**\\n\\t- Clear roadmap for implementation\\n\\t- Progress tracking throughout the task\\n\\t- Nothing gets forgotten or missed\\n\\t- Users can see, monitor, and edit the plan\\n\\n**Example structure:**```\\n- [ ] Analyze requirements\\n- [ ] Set up necessary files\\n- [ ] Implement main functionality\\n- [ ] Handle edge cases\\n- [ ] Test the implementation\\n- [ ] Verify results```\\n\\nKeeping the task_progress list updated helps track progress and ensures nothing is missed.\\n\\n\\n<environment_details>\\n# Visual Studio Code Visible Files\\n(No visible files)\\n\\n# Visual Studio Code Open Tabs\\n(No open tabs)\\n\\n# Current Time\\n12/22/2026, 9:39:16 AM (Etc/UTC, UTC+0:00)\\n\\n# Current Working Directory (/tmp/qa/rigs/cline3/proj) Files\\nnotes.txt\\n\\n# Workspace Configuration\\n{\\n  \\\"workspaces\\\": {\\n    \\\"/tmp/qa/rigs/cline3/proj\\\": {\\n      \\\"hint\\\": \\\"proj\\\",\\n      \\\"associatedRemoteUrls\\\": [\\n        \\\"origin: https://github.com/acme/alpha.git\\\"\\n      ]\\n    }\\n  }\\n}\\n\\n# Detected CLI Tools\\nThese are some of the tools on the user's machine, and may be useful if needed to accomplish the task: git, grep. This list is not exhaustive, and other tools may be available.\\n\\n# Context Window Usage\\n0 / 128K tokens used (0%)\\n\\n# Current Mode\\nACT MODE\\n</environment_details>\",\"tokensIn\":100,\"tokensOut\":20,\"cacheWrites\":0,\"cacheReads\":10,\"cost\":0}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": -1
+ },
+ {
+  "ts": 1797953957291,
+  "type": "say",
+  "say": "text",
+  "text": "Let me look.",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 0
+ },
+ {
+  "ts": 1797953957429,
+  "type": "say",
+  "say": "command",
+  "text": "echo platypus-output",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 0,
+  "commandCompleted": true
+ },
+ {
+  "ts": 1797953958216,
+  "type": "ask",
+  "ask": "command_output",
+  "text": "The command's output could not be captured due to some technical issue, however it has been executed successfully. Here's the current terminal's content to help you get the command's output:\n\ntester@qa:~/proj$ echo platypus-output\nplatypus-output",
+  "conversationHistoryIndex": 1
+ },
+ {
+  "ts": 1797953958291,
+  "type": "say",
+  "say": "checkpoint_created",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 1,
+  "lastCheckpointHash": "8db9af129901e1ba8b7cbf206de75f6b7ff68986",
+  "isCheckpointCheckedOut": false
+ },
+ {
+  "ts": 1797953958339,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"request\":\"[execute_command for 'echo platypus-output'] Result:\\nCommand executed.\\nOutput:\\nThe command's output could not be captured due to some technical issue, however it has been executed successfully. Here's the current terminal's content to help you get the command's output:\\n\\ntester@qa:~/proj$ echo platypus-output\\nplatypus-output\\n\\n\\n# task_progress RECOMMENDED\\n\\nWhen starting a new task, it is recommended to include a todo list using the task_progress parameter.\\n\\n\\n1. Include a todo list using the task_progress parameter in your next tool call\\n2. Create a comprehensive checklist of all steps needed\\n3. Use markdown format: - [ ] for incomplete, - [x] for complete\\n\\n**Benefits of creating a todo/task_progress list now:**\\n\\t- Clear roadmap for implementation\\n\\t- Progress tracking throughout the task\\n\\t- Nothing gets forgotten or missed\\n\\t- Users can see, monitor, and edit the plan\\n\\n**Example structure:**```\\n- [ ] Analyze requirements\\n- [ ] Set up necessary files\\n- [ ] Implement main functionality\\n- [ ] Handle edge cases\\n- [ ] Test the implementation\\n- [ ] Verify results```\\n\\nKeeping the task_progress list updated helps track progress and ensures nothing is missed.\\n\\n\\n<environment_details>\\n# Visual Studio Code Visible Files\\n(No visible files)\\n\\n# Visual Studio Code Open Tabs\\n(No open tabs)\\n\\n# Current Time\\n12/22/2026, 9:39:18 AM (Etc/UTC, UTC+0:00)\\n\\n# Context Window Usage\\n130 / 128K tokens used (0%)\\n\\n# Current Mode\\nACT MODE\\n</environment_details>\",\"tokensIn\":101,\"tokensOut\":21,\"cacheWrites\":0,\"cacheReads\":10,\"cost\":0}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 1
+ },
+ {
+  "ts": 1797953958441,
+  "type": "say",
+  "say": "text",
+  "text": "That worked, now a check.",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 2
+ },
+ {
+  "ts": 1797953958580,
+  "type": "say",
+  "say": "command",
+  "text": "ls /missing-heron",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 2,
+  "commandCompleted": true
+ },
+ {
+  "ts": 1797953958616,
+  "type": "ask",
+  "ask": "command_output",
+  "text": "\nls: cannot access '/missing-heron': No such file or directory",
+  "conversationHistoryIndex": 2
+ },
+ {
+  "ts": 1797953958690,
+  "type": "say",
+  "say": "checkpoint_created",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 3,
+  "lastCheckpointHash": "5d0aa5abf8c7b1d13bfea4d8cec5eb5f8e2555b4",
+  "isCheckpointCheckedOut": false
+ },
+ {
+  "ts": 1797953958726,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"request\":\"[execute_command for 'ls /missing-heron'] Result:\\nCommand executed.\\nOutput:\\nls: cannot access '/missing-heron': No such file or directory\\n\\n\\n# task_progress RECOMMENDED\\n\\nWhen starting a new task, it is recommended to include a todo list using the task_progress parameter.\\n\\n\\n1. Include a todo list using the task_progress parameter in your next tool call\\n2. Create a comprehensive checklist of all steps needed\\n3. Use markdown format: - [ ] for incomplete, - [x] for complete\\n\\n**Benefits of creating a todo/task_progress list now:**\\n\\t- Clear roadmap for implementation\\n\\t- Progress tracking throughout the task\\n\\t- Nothing gets forgotten or missed\\n\\t- Users can see, monitor, and edit the plan\\n\\n**Example structure:**```\\n- [ ] Analyze requirements\\n- [ ] Set up necessary files\\n- [ ] Implement main functionality\\n- [ ] Handle edge cases\\n- [ ] Test the implementation\\n- [ ] Verify results```\\n\\nKeeping the task_progress list updated helps track progress and ensures nothing is missed.\\n\\n\\n<environment_details>\\n# Visual Studio Code Visible Files\\n(No visible files)\\n\\n# Visual Studio Code Open Tabs\\n(No open tabs)\\n\\n# Current Time\\n12/22/2026, 9:39:18 AM (Etc/UTC, UTC+0:00)\\n\\n# Context Window Usage\\n132 / 128K tokens used (0%)\\n\\n# Current Mode\\nACT MODE\\n</environment_details>\",\"tokensIn\":102,\"tokensOut\":22,\"cacheWrites\":0,\"cacheReads\":10,\"cost\":0}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 3
+ },
+ {
+  "ts": 1797953958796,
+  "type": "say",
+  "say": "text",
+  "text": "Writing the note.",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 4
+ },
+ {
+  "ts": 1797953959433,
+  "type": "say",
+  "say": "tool",
+  "text": "{\"tool\":\"newFileCreated\",\"path\":\"note1.txt\",\"content\":\"axolotl\",\"operationIsLocatedInWorkspace\":true,\"startLineNumbers\":[]}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 5
+ },
+ {
+  "ts": 1797953963130,
+  "type": "say",
+  "say": "checkpoint_created",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 5,
+  "lastCheckpointHash": "f206871b3ea9b42105e457d11605381d5e6e9d8c",
+  "isCheckpointCheckedOut": false
+ },
+ {
+  "ts": 1797953963187,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"request\":\"[write_to_file for '/tmp/qa/rigs/cline3/proj/note1.txt'] Result:\\nThe content was successfully saved to /tmp/qa/rigs/cline3/proj/note1.txt.\\n\\nHere is the full, updated content of the file that was saved:\\n\\n<final_file_content path=\\\"/tmp/qa/rigs/cline3/proj/note1.txt\\\">\\naxolotl\\n\\n</final_file_content>\\n\\nIMPORTANT: For any future changes to this file, use the final_file_content shown above as your reference. This content reflects the current state of the file, including any auto-formatting (e.g., if you used single quotes but the formatter converted them to double quotes). Always base your SEARCH/REPLACE operations on this final version to ensure accuracy.\\n\\n\\n\\n\\n# task_progress RECOMMENDED\\n\\nWhen starting a new task, it is recommended to include a todo list using the task_progress parameter.\\n\\n\\n1. Include a todo list using the task_progress parameter in your next tool call\\n2. Create a comprehensive checklist of all steps needed\\n3. Use markdown format: - [ ] for incomplete, - [x] for complete\\n\\n**Benefits of creating a todo/task_progress list now:**\\n\\t- Clear roadmap for implementation\\n\\t- Progress tracking throughout the task\\n\\t- Nothing gets forgotten or missed\\n\\t- Users can see, monitor, and edit the plan\\n\\n**Example structure:**```\\n- [ ] Analyze requirements\\n- [ ] Set up necessary files\\n- [ ] Implement main functionality\\n- [ ] Handle edge cases\\n- [ ] Test the implementation\\n- [ ] Verify results```\\n\\nKeeping the task_progress list updated helps track progress and ensures nothing is missed.\\n\\n\\n<environment_details>\\n# Visual Studio Code Visible Files\\nnote1.txt\\n\\n# Visual Studio Code Open Tabs\\nnote1.txt\\n\\n# Current Time\\n12/22/2026, 9:39:23 AM (Etc/UTC, UTC+0:00)\\n\\n# Context Window Usage\\n134 / 128K tokens used (0%)\\n\\n# Current Mode\\nACT MODE\\n</environment_details>\",\"tokensIn\":103,\"tokensOut\":23,\"cacheWrites\":0,\"cacheReads\":10,\"cost\":0}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 5
+ },
+ {
+  "ts": 1797953963270,
+  "type": "say",
+  "say": "text",
+  "text": "Canned reply 1: wombat-semaphore.",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 6
+ },
+ {
+  "ts": 1797953963411,
+  "type": "say",
+  "say": "completion_result",
+  "text": "Canned reply 1: wombat-semaphore.HAS_CHANGES",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 6,
+  "lastCheckpointHash": "4e7986a1d23c82f23cbe96beeb9944779fc4ddee"
+ },
+ {
+  "ts": 1797953963623,
+  "type": "ask",
+  "ask": "completion_result",
+  "text": "",
+  "conversationHistoryIndex": 7
+ },
+ {
+  "ts": 1797953967154,
+  "type": "say",
+  "say": "user_feedback",
+  "text": "Probe two: heron-lantern",
+  "images": [],
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 7
+ },
+ {
+  "ts": 1797953967180,
+  "type": "say",
+  "say": "checkpoint_created",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 7,
+  "lastCheckpointHash": "653123af65df73a5e357e7b63428288bff686e14",
+  "isCheckpointCheckedOut": false
+ },
+ {
+  "ts": 1797953967214,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"request\":\"[attempt_completion] Result: Done\\n\\nThe user has provided feedback on the results. Consider their input to continue the task, and then attempt completion again.\\n\\n<feedback>\\nProbe two: heron-lantern\\n</feedback>\\n\\n\\n# task_progress RECOMMENDED\\n\\nWhen starting a new task, it is recommended to include a todo list using the task_progress parameter.\\n\\n\\n1. Include a todo list using the task_progress parameter in your next tool call\\n2. Create a comprehensive checklist of all steps needed\\n3. Use markdown format: - [ ] for incomplete, - [x] for complete\\n\\n**Benefits of creating a todo/task_progress list now:**\\n\\t- Clear roadmap for implementation\\n\\t- Progress tracking throughout the task\\n\\t- Nothing gets forgotten or missed\\n\\t- Users can see, monitor, and edit the plan\\n\\n**Example structure:**```\\n- [ ] Analyze requirements\\n- [ ] Set up necessary files\\n- [ ] Implement main functionality\\n- [ ] Handle edge cases\\n- [ ] Test the implementation\\n- [ ] Verify results```\\n\\nKeeping the task_progress list updated helps track progress and ensures nothing is missed.\\n\\n\\n<environment_details>\\n# Visual Studio Code Visible Files\\nnote1.txt\\n\\n# Visual Studio Code Open Tabs\\nnote1.txt\\n\\n# Current Time\\n12/22/2026, 9:39:27 AM (Etc/UTC, UTC+0:00)\\n\\n# Context Window Usage\\n136 / 128K tokens used (0%)\\n\\n# Current Mode\\nACT MODE\\n</environment_details>\",\"tokensIn\":200,\"tokensOut\":20,\"cacheWrites\":0,\"cacheReads\":10,\"cost\":0}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 7
+ },
+ {
+  "ts": 1797953967286,
+  "type": "say",
+  "say": "text",
+  "text": "Let me look.",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 8
+ },
+ {
+  "ts": 1797953967428,
+  "type": "say",
+  "say": "command",
+  "text": "echo platypus-output",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 8,
+  "commandCompleted": true
+ },
+ {
+  "ts": 1797953967574,
+  "type": "ask",
+  "ask": "command_output",
+  "text": "The command's output could not be captured due to some technical issue, however it has been executed successfully. Here's the current terminal's content to help you get the command's output:\n\ntester@qa:~/proj$ echo platypus-output\nplatypus-output",
+  "conversationHistoryIndex": 9
+ },
+ {
+  "ts": 1797953967647,
+  "type": "say",
+  "say": "checkpoint_created",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 9,
+  "lastCheckpointHash": "14b80e3321d4201c0a1e4872daa6d7f1c59d5881",
+  "isCheckpointCheckedOut": false
+ },
+ {
+  "ts": 1797953967691,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"request\":\"[execute_command for 'echo platypus-output'] Result:\\nCommand executed.\\nOutput:\\nThe command's output could not be captured due to some technical issue, however it has been executed successfully. Here's the current terminal's content to help you get the command's output:\\n\\ntester@qa:~/proj$ echo platypus-output\\nplatypus-output\\n\\n\\n# task_progress RECOMMENDED\\n\\nWhen starting a new task, it is recommended to include a todo list using the task_progress parameter.\\n\\n\\n1. Include a todo list using the task_progress parameter in your next tool call\\n2. Create a comprehensive checklist of all steps needed\\n3. Use markdown format: - [ ] for incomplete, - [x] for complete\\n\\n**Benefits of creating a todo/task_progress list now:**\\n\\t- Clear roadmap for implementation\\n\\t- Progress tracking throughout the task\\n\\t- Nothing gets forgotten or missed\\n\\t- Users can see, monitor, and edit the plan\\n\\n**Example structure:**```\\n- [ ] Analyze requirements\\n- [ ] Set up necessary files\\n- [ ] Implement main functionality\\n- [ ] Handle edge cases\\n- [ ] Test the implementation\\n- [ ] Verify results```\\n\\nKeeping the task_progress list updated helps track progress and ensures nothing is missed.\\n\\n\\n<environment_details>\\n# Visual Studio Code Visible Files\\nnote1.txt\\n\\n# Visual Studio Code Open Tabs\\nnote1.txt\\n\\n# Current Time\\n12/22/2026, 9:39:27 AM (Etc/UTC, UTC+0:00)\\n\\n# Context Window Usage\\n230 / 128K tokens used (0%)\\n\\n# Current Mode\\nACT MODE\\n</environment_details>\",\"tokensIn\":201,\"tokensOut\":21,\"cacheWrites\":0,\"cacheReads\":10,\"cost\":0}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 9
+ },
+ {
+  "ts": 1797953967793,
+  "type": "say",
+  "say": "text",
+  "text": "That worked, now a check.",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 10
+ },
+ {
+  "ts": 1797953967933,
+  "type": "say",
+  "say": "command",
+  "text": "ls /missing-heron",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 10,
+  "commandCompleted": true
+ },
+ {
+  "ts": 1797953968001,
+  "type": "ask",
+  "ask": "command_output",
+  "text": "\nls: cannot access '/missing-heron': No such file or directory",
+  "conversationHistoryIndex": 10
+ },
+ {
+  "ts": 1797953968074,
+  "type": "say",
+  "say": "checkpoint_created",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 11,
+  "lastCheckpointHash": "471a97cd414c099b0474398376ed2f6a05cbcca7",
+  "isCheckpointCheckedOut": false
+ },
+ {
+  "ts": 1797953968122,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"request\":\"[execute_command for 'ls /missing-heron'] Result:\\nCommand executed.\\nOutput:\\nls: cannot access '/missing-heron': No such file or directory\\n\\n\\n# task_progress RECOMMENDED\\n\\nWhen starting a new task, it is recommended to include a todo list using the task_progress parameter.\\n\\n\\n1. Include a todo list using the task_progress parameter in your next tool call\\n2. Create a comprehensive checklist of all steps needed\\n3. Use markdown format: - [ ] for incomplete, - [x] for complete\\n\\n**Benefits of creating a todo/task_progress list now:**\\n\\t- Clear roadmap for implementation\\n\\t- Progress tracking throughout the task\\n\\t- Nothing gets forgotten or missed\\n\\t- Users can see, monitor, and edit the plan\\n\\n**Example structure:**```\\n- [ ] Analyze requirements\\n- [ ] Set up necessary files\\n- [ ] Implement main functionality\\n- [ ] Handle edge cases\\n- [ ] Test the implementation\\n- [ ] Verify results```\\n\\nKeeping the task_progress list updated helps track progress and ensures nothing is missed.\\n\\n\\n<environment_details>\\n# Visual Studio Code Visible Files\\nnote1.txt\\n\\n# Visual Studio Code Open Tabs\\nnote1.txt\\n\\n# Current Time\\n12/22/2026, 9:39:28 AM (Etc/UTC, UTC+0:00)\\n\\n# Context Window Usage\\n232 / 128K tokens used (0%)\\n\\n# Current Mode\\nACT MODE\\n</environment_details>\",\"tokensIn\":202,\"tokensOut\":22,\"cacheWrites\":0,\"cacheReads\":10,\"cost\":0}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 11
+ },
+ {
+  "ts": 1797953968233,
+  "type": "say",
+  "say": "text",
+  "text": "Writing the note.",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 12
+ },
+ {
+  "ts": 1797953968856,
+  "type": "say",
+  "say": "tool",
+  "text": "{\"tool\":\"newFileCreated\",\"path\":\"note2.txt\",\"content\":\"axolotl\",\"operationIsLocatedInWorkspace\":true,\"startLineNumbers\":[]}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 13
+ },
+ {
+  "ts": 1797953972574,
+  "type": "say",
+  "say": "checkpoint_created",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 13,
+  "lastCheckpointHash": "cf1780f548ec21ef2da3b0bec31c3acf24ee5c21",
+  "isCheckpointCheckedOut": false
+ },
+ {
+  "ts": 1797953972616,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"request\":\"[write_to_file for '/tmp/qa/rigs/cline3/proj/note2.txt'] Result:\\nThe content was successfully saved to /tmp/qa/rigs/cline3/proj/note2.txt.\\n\\nHere is the full, updated content of the file that was saved:\\n\\n<final_file_content path=\\\"/tmp/qa/rigs/cline3/proj/note2.txt\\\">\\naxolotl\\n\\n</final_file_content>\\n\\nIMPORTANT: For any future changes to this file, use the final_file_content shown above as your reference. This content reflects the current state of the file, including any auto-formatting (e.g., if you used single quotes but the formatter converted them to double quotes). Always base your SEARCH/REPLACE operations on this final version to ensure accuracy.\\n\\n\\n\\n\\n# task_progress RECOMMENDED\\n\\nWhen starting a new task, it is recommended to include a todo list using the task_progress parameter.\\n\\n\\n1. Include a todo list using the task_progress parameter in your next tool call\\n2. Create a comprehensive checklist of all steps needed\\n3. Use markdown format: - [ ] for incomplete, - [x] for complete\\n\\n**Benefits of creating a todo/task_progress list now:**\\n\\t- Clear roadmap for implementation\\n\\t- Progress tracking throughout the task\\n\\t- Nothing gets forgotten or missed\\n\\t- Users can see, monitor, and edit the plan\\n\\n**Example structure:**```\\n- [ ] Analyze requirements\\n- [ ] Set up necessary files\\n- [ ] Implement main functionality\\n- [ ] Handle edge cases\\n- [ ] Test the implementation\\n- [ ] Verify results```\\n\\nKeeping the task_progress list updated helps track progress and ensures nothing is missed.\\n\\n\\n<environment_details>\\n# Visual Studio Code Visible Files\\nnote2.txt\\n\\n# Visual Studio Code Open Tabs\\nnote1.txt\\nnote2.txt\\n\\n# Current Time\\n12/22/2026, 9:39:32 AM (Etc/UTC, UTC+0:00)\\n\\n# Context Window Usage\\n234 / 128K tokens used (0%)\\n\\n# Current Mode\\nACT MODE\\n</environment_details>\",\"tokensIn\":203,\"tokensOut\":23,\"cacheWrites\":0,\"cacheReads\":10,\"cost\":0}",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 13
+ },
+ {
+  "ts": 1797953972713,
+  "type": "say",
+  "say": "text",
+  "text": "Canned reply 2: wombat-semaphore.",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 14
+ },
+ {
+  "ts": 1797953972855,
+  "type": "say",
+  "say": "completion_result",
+  "text": "Canned reply 2: wombat-semaphore.HAS_CHANGES",
+  "modelInfo": {
+   "providerId": "openai",
+   "modelId": "mock",
+   "mode": "act"
+  },
+  "conversationHistoryIndex": 14,
+  "lastCheckpointHash": "09938d76615c4f5dec353474c59f3cefff09ea25"
+ },
+ {
+  "ts": 1797953973217,
+  "type": "ask",
+  "ask": "completion_result",
+  "text": "",
+  "conversationHistoryIndex": 15
+ }
+]

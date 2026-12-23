@@ -1,0 +1,1177 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
+use tapekeep_harnesses::{
+    AdapterTier, DiscoveredSource, DiscoveryConfig, adapter_for, discover_all,
+};
+use tapekeep_redact::{REDACTOR_VERSION, Redactor, TraceIgnore};
+use tapekeep_schema::{EventRecord, HarnessKind, ToolStatus, UsageRecord};
+
+use crate::prices::{self, LeftOut, PRICES_AS_OF, Request};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditReport {
+    pub redactor_version: String,
+    pub ruleset_sha256: String,
+    pub sources_scanned: usize,
+    pub total_sessions: usize,
+    pub total_events: usize,
+    pub total_bytes_on_disk: u64,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub total_cache_read_tokens: i64,
+    pub total_cache_write_tokens: i64,
+    pub total_reasoning_tokens: i64,
+    pub cache_hit_ratio_pct: f64,
+    pub est_api_equiv_usd: f64,
+    pub est_cache_savings_usd: f64,
+    pub prices_as_of: &'static str,
+    pub not_priced: Vec<NotPriced>,
+    pub expiring_claude_sessions: ExpiringAuditSummary,
+    pub secret_exposure_total: u64,
+    pub secret_exposure_files: usize,
+    pub secrets_by_rule: BTreeMap<String, u64>,
+    pub by_harness: Vec<HarnessAuditSummary>,
+    pub by_model: Vec<ModelAuditSummary>,
+    pub top_failures: Vec<FailureAuditItem>,
+    pub unsupported_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExpiringAuditSummary {
+    pub retention_days: u64,
+    pub window_days: u64,
+    pub files_at_risk: usize,
+    pub bytes_at_risk: u64,
+    pub tokens_at_risk: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HarnessAuditSummary {
+    pub harness: String,
+    pub sources: usize,
+    pub sessions: usize,
+    pub events: usize,
+    pub bytes_on_disk: u64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub tool_errors: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelAuditSummary {
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_hit_ratio_pct: f64,
+    pub est_api_equiv_usd: Option<f64>,
+    pub est_cache_savings_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotPriced {
+    pub reason: &'static str,
+    pub detail: String,
+    pub tokens: i64,
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FailureAuditItem {
+    pub harness: String,
+    pub tool_name: String,
+    pub error_fingerprint: String,
+    pub sample_summary: String,
+    pub occurrences: usize,
+}
+
+pub fn run_local_audit(
+    dcfg: &DiscoveryConfig,
+    redactor: &Redactor,
+    global_ignore: &TraceIgnore,
+    expiring_within_days: u64,
+    claude_retention_days: u64,
+) -> AuditReport {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    run_local_audit_at(
+        dcfg,
+        redactor,
+        global_ignore,
+        expiring_within_days,
+        claude_retention_days,
+        now_secs,
+    )
+}
+
+#[derive(Default)]
+struct HarnessAcc {
+    sources: usize,
+    sessions: HashSet<String>,
+    events: usize,
+    bytes: u64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    tool_errors: usize,
+}
+
+struct UsageEntry {
+    dedup_key: String,
+    model: String,
+    at: DateTime<Utc>,
+    tokens: Tokens,
+    write_5m: i64,
+    write_1h: i64,
+    is_fast: bool,
+    is_us_only: bool,
+    may_be_several: bool,
+    has_special_tier: bool,
+    hides_cached_part: bool,
+    thinking: Thinking,
+}
+
+type Tokens = [i64; 5];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Thinking {
+    InOutput,
+    Apart,
+    Unclear,
+}
+
+impl UsageEntry {
+    fn new(harness: HarnessKind, ev: &EventRecord, u: &UsageRecord) -> Self {
+        let model = ev.model.as_deref().filter(|s| !s.is_empty());
+        let raw: Value = match harness {
+            HarnessKind::ClaudeCode | HarnessKind::Copilot => {
+                serde_json::from_str(&ev.raw_verbatim_json).unwrap_or_default()
+            }
+            _ => Value::Null,
+        };
+        let logged = &raw["message"]["usage"];
+        let writes = &logged["cache_creation"];
+        let has_calls_apart = match harness {
+            HarnessKind::Goose => !u.dedup_key.contains(":totals:"),
+            HarnessKind::Copilot => raw["type"] == "session.usage_record",
+            HarnessKind::Aider | HarnessKind::Grok => false,
+            _ => true,
+        };
+        Self {
+            dedup_key: u.dedup_key.clone(),
+            model: model.unwrap_or("unknown").to_string(),
+            at: ev.occurred_at,
+            tokens: [
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_tokens,
+                u.cache_write_tokens,
+                u.reasoning_tokens,
+            ],
+            write_5m: writes["ephemeral_5m_input_tokens"].as_i64().unwrap_or(0),
+            write_1h: writes["ephemeral_1h_input_tokens"].as_i64().unwrap_or(0),
+            is_fast: logged["speed"] == "fast",
+            is_us_only: logged["inference_geo"] == "us",
+            may_be_several: !has_calls_apart,
+            has_special_tier: logged["service_tier"]
+                .as_str()
+                .is_some_and(|tier| !matches!(tier, "" | "standard")),
+            hides_cached_part: harness == HarnessKind::Cursor
+                || (harness == HarnessKind::Copilot
+                    && !matches!(
+                        raw["type"].as_str(),
+                        Some("session.usage_record" | "session.shutdown")
+                    )),
+            thinking: match harness {
+                HarnessKind::GeminiCli | HarnessKind::OpenCode => Thinking::Apart,
+                HarnessKind::Codex => Thinking::InOutput,
+                _ => Thinking::Unclear,
+            },
+        }
+    }
+
+    fn keep_highest(&mut self, later: &Self) {
+        for (mine, theirs) in self.tokens.iter_mut().zip(later.tokens) {
+            *mine = (*mine).max(theirs);
+        }
+        self.write_5m = self.write_5m.max(later.write_5m);
+        self.write_1h = self.write_1h.max(later.write_1h);
+    }
+
+    fn price(&self, bill: &mut Bill) {
+        let [input, output, cache_read, cache_write, thinking] = self.tokens.map(|n| n.max(0));
+        let all = input + output + cache_read + cache_write + thinking;
+        if all == 0 {
+            return;
+        }
+        let (write_5m, write_1h) = (self.write_5m.max(0), self.write_1h.max(0));
+        let request = Request {
+            at: self.at,
+            input,
+            output: match self.thinking {
+                Thinking::Apart => output + thinking,
+                Thinking::InOutput | Thinking::Unclear => output,
+            },
+            cache_read,
+            write_5m,
+            write_1h,
+            write_unknown: (cache_write - write_5m - write_1h).max(0),
+            is_fast: self.is_fast,
+            is_us_only: self.is_us_only,
+            may_be_several: self.may_be_several,
+        };
+        let cost = match prices::cost_of(&self.model, &request) {
+            Err(why) => return bill.leave_out(why, &self.model, all),
+            Ok(_) if self.has_special_tier => {
+                return bill.leave_out(LeftOut::ServiceTier, &self.model, all);
+            }
+            Ok(_) if self.hides_cached_part => {
+                return bill.leave_out(LeftOut::CachedPart, &self.model, all);
+            }
+            Ok(cost) => cost,
+        };
+        if request.write_unknown > 0 {
+            bill.leave_out(LeftOut::CacheWrite, &self.model, request.write_unknown);
+        }
+        if self.thinking == Thinking::Unclear && thinking > 0 {
+            bill.leave_out(LeftOut::Thinking, &self.model, thinking);
+        }
+        let sum = bill.by_model.entry(self.model.clone()).or_default();
+        sum.0 += cost.usd;
+        sum.1 += cost.cache_saved_usd;
+    }
+}
+
+#[derive(Default)]
+struct Bill {
+    by_model: BTreeMap<String, (f64, f64)>,
+    left_out: BTreeMap<LeftOut, BTreeMap<String, i64>>,
+}
+
+impl Bill {
+    fn leave_out(&mut self, why: LeftOut, model: &str, tokens: i64) {
+        let models = self.left_out.entry(why).or_default();
+        *models.entry(model.to_string()).or_default() += tokens;
+    }
+
+    fn not_priced(self) -> Vec<NotPriced> {
+        let named = |(why, by_model): (LeftOut, BTreeMap<String, i64>)| {
+            let mut models: Vec<_> = by_model.into_iter().collect();
+            models.sort_by_key(|(_, tokens)| std::cmp::Reverse(*tokens));
+            NotPriced {
+                reason: why.id(),
+                detail: why.to_string(),
+                tokens: models.iter().map(|(_, tokens)| tokens).sum(),
+                models: models.into_iter().map(|(model, _)| model).collect(),
+            }
+        };
+        self.left_out.into_iter().map(named).collect()
+    }
+}
+
+struct SourceAuditResult {
+    harness: String,
+    bytes: u64,
+    is_claude_expiring: bool,
+    sessions: HashSet<String>,
+    events: usize,
+    tool_errors: usize,
+    file_had_secret: bool,
+    secrets_by_rule: BTreeMap<String, u64>,
+    usage_entries: Vec<UsageEntry>,
+    failures: BTreeMap<(String, String, String), (usize, String)>,
+}
+
+fn scan_single_source(
+    src: &DiscoveredSource,
+    redactor: &Redactor,
+    now_epoch_secs: u64,
+    claude_cutoff_age_secs: u64,
+) -> Option<SourceAuditResult> {
+    let adapter = adapter_for(src.harness)?;
+    let harness = src.harness.as_str().to_string();
+
+    let is_claude_expiring = src.harness == HarnessKind::ClaudeCode
+        && std::fs::metadata(&src.path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .is_some_and(|m| now_epoch_secs.saturating_sub(m.as_secs()) >= claude_cutoff_age_secs);
+
+    let mut sessions = HashSet::new();
+    let mut events = 0usize;
+    let mut tool_errors = 0usize;
+    let mut file_had_secret = false;
+    let mut secrets_by_rule: BTreeMap<String, u64> = BTreeMap::new();
+    let mut usage_entries = Vec::new();
+    let mut failures: BTreeMap<(String, String, String), (usize, String)> = BTreeMap::new();
+
+    let mut position = None;
+    loop {
+        let mut out = match adapter.poll_incremental("audit", src, position.as_ref()) {
+            Ok(out) => out,
+            Err(_) if position.is_some() => break,
+            Err(_) => return None,
+        };
+        sessions.extend(out.sessions.iter().map(|s| s.session_uid.clone()));
+        for ev in &mut out.events {
+            events += 1;
+            sessions.insert(ev.session_uid.clone());
+
+            if let Ok((counts, _)) = redactor.scrub_event(ev, false) {
+                for (rule, cnt) in counts {
+                    if cnt > 0 {
+                        file_had_secret = true;
+                        *secrets_by_rule.entry(rule).or_insert(0) += cnt;
+                    }
+                }
+            }
+
+            if let Some(u) = &ev.usage {
+                usage_entries.push(UsageEntry::new(src.harness, ev, u));
+            }
+
+            if let Some(tc) = &ev.tool_call
+                && matches!(
+                    tc.status,
+                    ToolStatus::Error | ToolStatus::Timeout | ToolStatus::Denied
+                )
+            {
+                tool_errors += 1;
+                let fp = tc
+                    .error_fingerprint
+                    .clone()
+                    .unwrap_or_else(|| "unknown".into());
+                let sample = tc
+                    .error_summary
+                    .clone()
+                    .unwrap_or_else(|| ev.text_body.chars().take(120).collect());
+                let key = (harness.clone(), tc.tool_name.clone(), fp);
+                let f_entry = failures.entry(key).or_insert((0, sample));
+                f_entry.0 += 1;
+            }
+        }
+        if !out.more {
+            break;
+        }
+        position = out.next_checkpoint;
+    }
+
+    Some(SourceAuditResult {
+        harness,
+        bytes: src.size_bytes,
+        is_claude_expiring,
+        sessions,
+        events,
+        tool_errors,
+        file_had_secret,
+        secrets_by_rule,
+        usage_entries,
+        failures,
+    })
+}
+
+pub fn run_local_audit_at(
+    dcfg: &DiscoveryConfig,
+    redactor: &Redactor,
+    global_ignore: &TraceIgnore,
+    expiring_within_days: u64,
+    claude_retention_days: u64,
+    now_epoch_secs: u64,
+) -> AuditReport {
+    let report = discover_all(dcfg);
+    let claude_cutoff_age_secs = claude_retention_days
+        .saturating_sub(expiring_within_days)
+        .saturating_mul(86_400);
+
+    let mut unsupported_notes = Vec::new();
+    let mut eligible: Vec<DiscoveredSource> = Vec::new();
+    for src in report.sources {
+        if src.tier == AdapterTier::Tier3UnsupportedPassive {
+            unsupported_notes.push(format!("{}: {}", src.harness.as_str(), src.note));
+            continue;
+        }
+        if global_ignore.is_ignored(&src.path.to_string_lossy()) {
+            continue;
+        }
+        eligible.push(src);
+    }
+
+    // why: process largest files first so dynamic work-stealing avoids tail stragglers across cores
+    let mut indexed: Vec<(usize, DiscoveredSource)> = eligible.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(_, s)| std::cmp::Reverse(s.size_bytes));
+    let total_eligible = indexed.len();
+    let show_progress = std::io::stderr().is_terminal() && total_eligible > 4;
+
+    let worker_count = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(total_eligible.max(1));
+
+    let next_idx = AtomicUsize::new(0);
+    let done_count = AtomicUsize::new(0);
+    let indexed_ref = &indexed;
+    let mut per_source: Vec<(usize, SourceAuditResult)> = Vec::with_capacity(total_eligible);
+
+    if worker_count <= 1 {
+        for (orig_idx, src) in indexed_ref {
+            if let Some(res) =
+                scan_single_source(src, redactor, now_epoch_secs, claude_cutoff_age_secs)
+            {
+                per_source.push((*orig_idx, res));
+            }
+        }
+    } else {
+        let mut batches: Vec<Vec<(usize, SourceAuditResult)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let next_ref = &next_idx;
+                let done_ref = &done_count;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= indexed_ref.len() {
+                            break;
+                        }
+                        let (orig_idx, ref src) = indexed_ref[i];
+                        if let Some(res) = scan_single_source(
+                            src,
+                            redactor,
+                            now_epoch_secs,
+                            claude_cutoff_age_secs,
+                        ) {
+                            local.push((orig_idx, res));
+                        }
+                        let done = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        if show_progress && (done.is_multiple_of(8) || done == total_eligible) {
+                            let _ = write!(
+                                std::io::stderr(),
+                                "\rScanning local traces: {done}/{total_eligible} files..."
+                            );
+                            let _ = std::io::stderr().flush();
+                        }
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        if show_progress {
+            let _ = write!(std::io::stderr(), "\r{}\r", " ".repeat(56));
+            let _ = std::io::stderr().flush();
+        }
+        for batch in batches.drain(..) {
+            per_source.extend(batch);
+        }
+    }
+    per_source.sort_by_key(|(orig_idx, _)| *orig_idx);
+
+    let mut sources_scanned = 0usize;
+    let mut total_bytes_on_disk = 0u64;
+    let mut all_sessions: HashSet<String> = HashSet::new();
+    let mut requests: Vec<UsageEntry> = Vec::new();
+    let mut request_by_key: HashMap<String, usize> = HashMap::new();
+    let mut total_events = 0usize;
+    let mut total_input = 0i64;
+    let mut total_output = 0i64;
+    let mut total_cache_read = 0i64;
+    let mut total_cache_write = 0i64;
+    let mut total_reasoning = 0i64;
+    let mut secrets_by_rule: BTreeMap<String, u64> = BTreeMap::new();
+    let mut secret_exposure_files = 0usize;
+    let mut expiring = ExpiringAuditSummary {
+        retention_days: claude_retention_days,
+        window_days: expiring_within_days,
+        ..ExpiringAuditSummary::default()
+    };
+    let mut harness_acc: BTreeMap<String, HarnessAcc> = BTreeMap::new();
+    let mut model_acc: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
+    let mut failure_acc: BTreeMap<(String, String, String), (usize, String)> = BTreeMap::new();
+
+    for (_, res) in per_source {
+        sources_scanned += 1;
+        total_bytes_on_disk += res.bytes;
+        total_events += res.events;
+
+        let h_entry = harness_acc.entry(res.harness.clone()).or_default();
+        h_entry.sources += 1;
+        h_entry.bytes += res.bytes;
+        h_entry.events += res.events;
+        h_entry.tool_errors += res.tool_errors;
+        for sid in res.sessions {
+            all_sessions.insert(sid.clone());
+            h_entry.sessions.insert(sid);
+        }
+
+        if res.file_had_secret {
+            secret_exposure_files += 1;
+        }
+        for (rule, cnt) in res.secrets_by_rule {
+            *secrets_by_rule.entry(rule).or_insert(0) += cnt;
+        }
+
+        let mut file_tokens = 0i64;
+        for u in res.usage_entries {
+            // why: Claude Code logs one message several times while its counts grow
+            let (model, tokens) = (u.model.clone(), u.tokens);
+            let mut seen = Tokens::default();
+            if let Some(&at) = request_by_key.get(&u.dedup_key) {
+                seen = requests[at].tokens;
+                requests[at].keep_highest(&u);
+            } else {
+                request_by_key.insert(u.dedup_key.clone(), requests.len());
+                requests.push(u);
+            }
+            let [input, output, cache_read, cache_write, reasoning] =
+                std::array::from_fn(|i| (tokens[i] - seen[i]).max(0));
+
+            total_input += input;
+            total_output += output;
+            total_cache_read += cache_read;
+            total_cache_write += cache_write;
+            total_reasoning += reasoning;
+            h_entry.input_tokens += input;
+            h_entry.output_tokens += output;
+            h_entry.cache_read_tokens += cache_read;
+            file_tokens += input + output + cache_read;
+
+            let m_entry = model_acc.entry(model).or_insert((0, 0, 0, 0));
+            m_entry.0 += input;
+            m_entry.1 += output;
+            m_entry.2 += cache_read;
+            m_entry.3 += cache_write;
+        }
+
+        for (k, (cnt, sample)) in res.failures {
+            let f_entry = failure_acc.entry(k).or_insert((0, sample));
+            f_entry.0 += cnt;
+        }
+
+        if res.is_claude_expiring {
+            expiring.files_at_risk += 1;
+            expiring.bytes_at_risk += res.bytes;
+            expiring.tokens_at_risk += file_tokens;
+        }
+    }
+
+    let total_prompt_tokens = total_input + total_cache_read + total_cache_write;
+    let cache_hit_ratio_pct = if total_prompt_tokens > 0 {
+        (total_cache_read as f64 / total_prompt_tokens as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut by_harness: Vec<HarnessAuditSummary> = harness_acc
+        .into_iter()
+        .map(|(h, acc)| HarnessAuditSummary {
+            harness: h,
+            sources: acc.sources,
+            sessions: acc.sessions.len(),
+            events: acc.events,
+            bytes_on_disk: acc.bytes,
+            input_tokens: acc.input_tokens,
+            output_tokens: acc.output_tokens,
+            cache_read_tokens: acc.cache_read_tokens,
+            tool_errors: acc.tool_errors,
+        })
+        .collect();
+    by_harness.sort_by_key(|a| std::cmp::Reverse(a.events));
+
+    let mut bill = Bill::default();
+    for request in &requests {
+        request.price(&mut bill);
+    }
+    let total_est_api_usd = bill.by_model.values().map(|(usd, _)| usd).sum();
+    let total_est_cache_savings_usd = bill.by_model.values().map(|(_, saved)| saved).sum();
+    let mut by_model: Vec<ModelAuditSummary> = model_acc
+        .into_iter()
+        .map(|(m, (inp, outp, cr, cw))| {
+            let denom = inp + cr + cw;
+            let pct = if denom > 0 {
+                (cr as f64 / denom as f64) * 100.0
+            } else {
+                0.0
+            };
+            let cost = bill.by_model.get(&m);
+            ModelAuditSummary {
+                model: m,
+                input_tokens: inp,
+                output_tokens: outp,
+                cache_read_tokens: cr,
+                cache_hit_ratio_pct: (pct * 10.0).round() / 10.0,
+                est_api_equiv_usd: cost.map(|(usd, _)| round_cents(*usd)),
+                est_cache_savings_usd: cost.map(|(_, saved)| round_cents(*saved)),
+            }
+        })
+        .collect();
+    by_model.sort_by(|a, b| {
+        (b.input_tokens + b.output_tokens + b.cache_read_tokens)
+            .cmp(&(a.input_tokens + a.output_tokens + a.cache_read_tokens))
+    });
+
+    let mut top_failures: Vec<FailureAuditItem> = failure_acc
+        .into_iter()
+        .map(|((h, t, fp), (occ, sample))| FailureAuditItem {
+            harness: h,
+            tool_name: t,
+            error_fingerprint: fp,
+            sample_summary: sample,
+            occurrences: occ,
+        })
+        .collect();
+    top_failures.sort_by_key(|a| std::cmp::Reverse(a.occurrences));
+    top_failures.truncate(5);
+
+    let secret_exposure_total = secrets_by_rule.values().copied().sum();
+
+    AuditReport {
+        redactor_version: REDACTOR_VERSION.to_string(),
+        ruleset_sha256: redactor.ruleset_sha256().to_string(),
+        sources_scanned,
+        total_sessions: all_sessions.len(),
+        total_events,
+        total_bytes_on_disk,
+        total_input_tokens: total_input,
+        total_output_tokens: total_output,
+        total_cache_read_tokens: total_cache_read,
+        total_cache_write_tokens: total_cache_write,
+        total_reasoning_tokens: total_reasoning,
+        cache_hit_ratio_pct: (cache_hit_ratio_pct * 10.0).round() / 10.0,
+        est_api_equiv_usd: round_cents(total_est_api_usd),
+        est_cache_savings_usd: round_cents(total_est_cache_savings_usd),
+        prices_as_of: PRICES_AS_OF,
+        not_priced: bill.not_priced(),
+        expiring_claude_sessions: expiring,
+        secret_exposure_total,
+        secret_exposure_files,
+        secrets_by_rule,
+        by_harness,
+        by_model,
+        top_failures,
+        unsupported_notes,
+    }
+}
+
+pub fn format_audit_report(r: &AuditReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Tapekeep Local Trace Audit (redactor v{}, ruleset {}...)\n",
+        r.redactor_version,
+        &r.ruleset_sha256[..12.min(r.ruleset_sha256.len())]
+    ));
+    out.push_str("100% local read-only scan · 0 bytes uploaded · 0 files modified\n");
+    out.push_str(&format!("{}\n", "=".repeat(78)));
+
+    if r.sources_scanned == 0 {
+        out.push_str("No local coding-harness session files found.\n");
+        out.push_str("Tip: run `tapekeep harnesses` to view standard paths or `tapekeep harnesses add` to add custom folders.\n");
+        return out;
+    }
+
+    if r.expiring_claude_sessions.files_at_risk > 0 {
+        out.push_str(&format!(
+            "EXPIRING SOON: {} Claude Code session file(s) ({}, {} tokens) are within {}d of the {}d cleanupPeriodDays sweep.\n",
+            r.expiring_claude_sessions.files_at_risk,
+            fmt_bytes(r.expiring_claude_sessions.bytes_at_risk),
+            fmt_num(r.expiring_claude_sessions.tokens_at_risk),
+            r.expiring_claude_sessions.window_days,
+            r.expiring_claude_sessions.retention_days,
+        ));
+        out.push_str(&format!("{}\n", "-".repeat(78)));
+    }
+
+    out.push_str(&format!(
+        "Archive Footprint : {} sessions · {} events · {} across {} source(s)\n",
+        r.total_sessions,
+        r.total_events,
+        fmt_bytes(r.total_bytes_on_disk),
+        r.sources_scanned
+    ));
+    out.push_str(&format!(
+        "Token Forensics   : {} in · {} out · {} cache-read ({:.1}% prompt cache hit)\n",
+        fmt_num(r.total_input_tokens),
+        fmt_num(r.total_output_tokens),
+        fmt_num(r.total_cache_read_tokens),
+        r.cache_hit_ratio_pct
+    ));
+    if r.est_api_equiv_usd > 0.0 || r.est_cache_savings_usd > 0.0 {
+        out.push_str(&format!(
+            "Est. API Equiv*   : ${:.2} at list prices of {} (prompt cache saved ~${:.2})\n",
+            r.est_api_equiv_usd, r.prices_as_of, r.est_cache_savings_usd
+        ));
+    }
+    for n in &r.not_priced {
+        out.push_str(&format!("  Not counted     : {}\n", not_priced_line(n)));
+    }
+    out.push_str(&format!(
+        "Plaintext Secrets : {} credential span(s) across {} local file(s) (scrubbed on spool)\n",
+        r.secret_exposure_total, r.secret_exposure_files
+    ));
+
+    if !r.secrets_by_rule.is_empty() {
+        let mut pairs: Vec<(&String, &u64)> = r.secrets_by_rule.iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(a.1));
+        let summary: Vec<String> = pairs
+            .into_iter()
+            .take(6)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        out.push_str(&format!("  Matched rules   : {}\n", summary.join(", ")));
+    }
+
+    out.push_str(&format!(
+        "\n{:<14} {:>8} {:>9} {:>10} {:>10} {:>10} {:>7}\n",
+        "HARNESS", "SESSIONS", "EVENTS", "DISK", "IN TOK", "OUT TOK", "ERRORS"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(78)));
+    for h in &r.by_harness {
+        out.push_str(&format!(
+            "{:<14} {:>8} {:>9} {:>10} {:>10} {:>10} {:>7}\n",
+            h.harness,
+            h.sessions,
+            h.events,
+            fmt_bytes(h.bytes_on_disk),
+            fmt_num(h.input_tokens),
+            fmt_num(h.output_tokens),
+            h.tool_errors
+        ));
+    }
+
+    if !r.by_model.is_empty() {
+        out.push_str(&format!(
+            "\n{:<32} {:>10} {:>10} {:>12} {:>10}\n",
+            "MODEL", "IN TOK", "OUT TOK", "CACHE READ", "CACHE HIT"
+        ));
+        out.push_str(&format!("{}\n", "-".repeat(78)));
+        for m in r.by_model.iter().take(6) {
+            out.push_str(&format!(
+                "{:<32} {:>10} {:>10} {:>12} {:>9.1}%\n",
+                truncate_label(&m.model, 32),
+                fmt_num(m.input_tokens),
+                fmt_num(m.output_tokens),
+                fmt_num(m.cache_read_tokens),
+                m.cache_hit_ratio_pct
+            ));
+        }
+    }
+
+    if !r.top_failures.is_empty() {
+        out.push_str("\nTop Recurring Tool Failures (scrubbed):\n");
+        for f in &r.top_failures {
+            out.push_str(&format!(
+                "  [{:>3}x] {:<12} {:<16} {}\n",
+                f.occurrences,
+                f.harness,
+                truncate_label(&f.tool_name, 16),
+                truncate_label(&f.sample_summary, 42)
+            ));
+        }
+    }
+
+    if !r.unsupported_notes.is_empty() {
+        out.push_str("\nHonest Unsupported Passive Sources:\n");
+        for n in &r.unsupported_notes {
+            out.push_str(&format!("  - {n}\n"));
+        }
+    }
+
+    if r.est_api_equiv_usd > 0.0 || r.est_cache_savings_usd > 0.0 {
+        out.push_str(
+            "\n* What the same tokens cost on the makers' APIs at standard rates, not your invoice.\n",
+        );
+        out.push_str(
+            "  Not included: batch discounts, cache storage, tool fees, regional prices (except Anthropic's US-only).\n",
+        );
+    }
+    out.push_str(&format!(
+        "\nNext step: run `{}` for a solo local vault at http://127.0.0.1:7620/sessions,\n",
+        crate::UP_CMD
+    ));
+    out.push_str("`tapekeep connect` for a shared team server, or `tapekeep audit --share` for a shareable card.\n");
+    out
+}
+
+pub fn format_audit_share_card(r: &AuditReport) -> String {
+    let inner = 62usize;
+    let border = format!("+{}+\n", "-".repeat(inner));
+    let row = |s: &str| -> String {
+        let clean: String = s
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let max_w = inner - 4;
+        let mut trunc: String = clean.chars().take(max_w).collect();
+        if clean.chars().count() > max_w && max_w > 1 {
+            trunc.pop();
+            trunc.push('…');
+        }
+        let pad = max_w.saturating_sub(trunc.chars().count());
+        format!("|  {trunc}{}  |\n", " ".repeat(pad))
+    };
+
+    let mut out = String::new();
+    out.push_str(&border);
+    out.push_str(&row(
+        "TAPEKEEP LOCAL AUDIT · 0 bytes uploaded · paths stripped",
+    ));
+    out.push_str(&border);
+
+    if r.sources_scanned == 0 {
+        out.push_str(&row(
+            "No local AI coding-harness traces found on this host.",
+        ));
+        out.push_str(&border);
+        return out;
+    }
+
+    let harnesses: Vec<&str> = r.by_harness.iter().map(|h| h.harness.as_str()).collect();
+    out.push_str(&row(&format!(
+        "Harnesses  : {} ({} active)",
+        harnesses.join(", "),
+        harnesses.len()
+    )));
+    out.push_str(&row(&format!(
+        "Footprint  : {} sessions · {} events · {}",
+        r.total_sessions,
+        r.total_events,
+        fmt_bytes(r.total_bytes_on_disk)
+    )));
+    out.push_str(&row(&format!(
+        "Tokens     : {} in · {} out · {:.1}% cache hit",
+        fmt_num(r.total_input_tokens),
+        fmt_num(r.total_output_tokens),
+        r.cache_hit_ratio_pct
+    )));
+    if r.est_api_equiv_usd > 0.0 || r.est_cache_savings_usd > 0.0 {
+        out.push_str(&row(&format!(
+            "API Equiv* : ${:.2} (cache saved ~${:.2})",
+            r.est_api_equiv_usd, r.est_cache_savings_usd
+        )));
+    }
+    // why: people post this card, and a private model's name can say who they work for
+    let unknown = r
+        .not_priced
+        .iter()
+        .find(|n| n.reason == LeftOut::UnknownModel.id());
+    if let Some(n) = unknown {
+        out.push_str(&row(&format!(
+            "             {} without a known price not counted",
+            count_of(n.models.len(), "model")
+        )));
+    }
+    let others: i64 =
+        r.not_priced.iter().map(|n| n.tokens).sum::<i64>() - unknown.map_or(0, |n| n.tokens);
+    if others > 0 {
+        out.push_str(&row(&format!(
+            "             {} other tokens not counted",
+            fmt_num(others)
+        )));
+    }
+    if r.expiring_claude_sessions.files_at_risk > 0 {
+        out.push_str(&row(&format!(
+            "Expiring   : ! {} Claude file(s) expire in <={}d ({}d sweep)",
+            r.expiring_claude_sessions.files_at_risk,
+            r.expiring_claude_sessions.window_days,
+            r.expiring_claude_sessions.retention_days
+        )));
+    } else {
+        out.push_str(&row(&format!(
+            "Expiring   : 0 Claude files within {}d sweep window",
+            r.expiring_claude_sessions.window_days
+        )));
+    }
+    if r.secret_exposure_total > 0 {
+        out.push_str(&row(&format!(
+            "Secrets    : ! {} plaintext span(s) on disk (not printed)",
+            r.secret_exposure_total
+        )));
+        let mut pairs: Vec<(&String, &u64)> = r.secrets_by_rule.iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(a.1));
+        let top_rules: Vec<String> = pairs
+            .into_iter()
+            .take(4)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        out.push_str(&row(&format!("             {}", top_rules.join(", "))));
+    } else {
+        out.push_str(&row("Secrets    : 0 plaintext credential spans detected"));
+    }
+    out.push_str(&border);
+    out.push_str(&row(&format!(
+        "* List prices of {}, not a billed invoice.",
+        r.prices_as_of
+    )));
+    out.push_str(&row("Run yours: tapekeep audit --share (tapekeep.dev)"));
+    out.push_str(&border);
+    out
+}
+
+fn round_cents(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn count_of(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+fn not_priced_line(n: &NotPriced) -> String {
+    let mut names: Vec<String> = n
+        .models
+        .iter()
+        .take(5)
+        .map(|m| truncate_label(m, 40))
+        .collect();
+    if n.models.len() > names.len() {
+        names.push(format!("{} more", n.models.len() - names.len()));
+    }
+    let names = names.join(", ");
+    if n.reason == LeftOut::UnknownModel.id() {
+        let models = count_of(n.models.len(), "model");
+        return format!(
+            "{models} without a known price ({} tokens): {names}",
+            fmt_num(n.tokens)
+        );
+    }
+    format!("{} tokens {}: {names}", fmt_num(n.tokens), n.detail)
+}
+
+fn fmt_bytes(b: u64) -> String {
+    if b >= 1024 * 1024 * 1024 {
+        format!("{:.1} GiB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024 * 1024 {
+        format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0))
+    } else if b >= 1024 {
+        format!("{:.1} KiB", b as f64 / 1024.0)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn fmt_num(n: i64) -> String {
+    let abs = n.unsigned_abs();
+    if abs >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1_000_000_000.0)
+    } else if abs >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if abs >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = clean.chars().take(max_chars).collect();
+    if clean.chars().count() > max_chars && max_chars > 1 {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use super::*;
+    use tapekeep_redact::RedactionPolicy;
+    use tempfile::tempdir;
+
+    fn only_claude_in(dir: &Path) -> DiscoveryConfig {
+        DiscoveryConfig {
+            home_dir: dir.to_path_buf(),
+            claude_config_dir: Some(dir.to_path_buf()),
+            codex_home: None,
+            cursor_user_dir: None,
+            vscode_user_dir: None,
+            cline_sessions_dir: None,
+            opencode_data_dir: None,
+            kilo_data_dir: None,
+            gemini_dir: None,
+            pi_agent_dir: None,
+            amp_data_dir: None,
+            goose_data_dir: None,
+            windsurf_dir: None,
+            workspace_roots: vec![],
+            extra_harness_dirs: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn audit_computes_deduped_tokens_cache_hit_expiry_and_secret_counts_without_leaking() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("projects/-code-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        let file = proj.join("sess-audit.jsonl");
+
+        let sample_tok = format!("sk-ant-api03-{}", "x".repeat(26));
+        let l1 = format!(
+            r#"{{"type":"user","uuid":"u1","timestamp":"2026-12-01T10:00:00Z","sessionId":"s1","message":{{"role":"user","content":"Check {sample_tok}"}}}}"#
+        );
+        let l2 = r#"{"type":"assistant","uuid":"u2","timestamp":"2026-12-01T10:00:01Z","sessionId":"s1","message":{"id":"m1","role":"assistant","model":"claude-opus-4-6","content":[{"type":"thinking","thinking":"plan"}],"usage":{"input_tokens":100000,"output_tokens":10,"cache_read_input_tokens":900000}}}"#;
+        let l3 = r#"{"type":"assistant","uuid":"u3","timestamp":"2026-12-01T10:00:02Z","sessionId":"s1","message":{"id":"m1","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":100000,"output_tokens":50000,"cache_read_input_tokens":900000}}}"#;
+        std::fs::write(&file, format!("{l1}\n{l2}\n{l3}\n")).unwrap();
+
+        let cfg = only_claude_in(dir.path());
+        let redactor = Redactor::compile(&RedactionPolicy::default(), [3u8; 32]).unwrap();
+        let file_mtime = std::fs::metadata(&file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let simulated_now = file_mtime + 25 * 86_400;
+        let report =
+            run_local_audit_at(&cfg, &redactor, &TraceIgnore::empty(), 7, 30, simulated_now);
+
+        assert_eq!(report.total_sessions, 1);
+        assert_eq!(report.total_events, 3);
+        assert_eq!(report.total_input_tokens, 100_000);
+        assert_eq!(report.total_output_tokens, 50_000);
+        assert_eq!(report.total_cache_read_tokens, 900_000);
+        assert_eq!(report.cache_hit_ratio_pct, 90.0);
+        assert_eq!(report.expiring_claude_sessions.files_at_risk, 1);
+        assert!(report.secret_exposure_total >= 1);
+        assert!(report.secrets_by_rule.contains_key("anthropic_key"));
+
+        let rendered = format_audit_report(&report);
+        assert!(!rendered.contains(&sample_tok));
+        assert!(rendered.contains("EXPIRING SOON"));
+        assert!(rendered.contains("90.0%"));
+        assert!(report.est_api_equiv_usd > 0.0);
+        assert!(report.est_cache_savings_usd > 0.0);
+
+        let card = format_audit_share_card(&report);
+        assert!(!card.contains(&sample_tok));
+        assert!(!card.contains("sess-audit.jsonl"));
+        assert!(!card.contains("-code-app"));
+        assert!(card.contains("TAPEKEEP LOCAL AUDIT"));
+        assert!(card.contains("claude-code"));
+        assert!(card.contains("anthropic_key="));
+        assert!(card.contains("* List prices of 2026-12-22, not a billed invoice."));
+    }
+
+    #[test]
+    fn audit_prices_each_request_and_names_what_it_cannot_price() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("projects/-code-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        let line = |id: &str, model: &str, usage: Value| {
+            serde_json::json!({
+                "type": "assistant", "uuid": format!("u-{id}-{usage}"), "sessionId": "s1",
+                "timestamp": "2026-12-22T12:00:00Z",
+                "message": {"id": id, "role": "assistant", "model": model, "usage": usage,
+                    "content": [{"type": "text", "text": "done"}]},
+            })
+            .to_string()
+        };
+        let known_writes = serde_json::json!({
+            "input_tokens": 1_000_000, "output_tokens": 1_000_000,
+            "cache_creation_input_tokens": 2_000_000,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 1_000_000,
+            },
+        });
+        let mut started = known_writes.clone();
+        started["output_tokens"] = 1.into();
+        let short = serde_json::json!({"input_tokens": 60_000, "output_tokens": 0});
+        let log = [
+            line("m1", "claude-opus-5-6", started),
+            line("m1", "claude-opus-5-6", known_writes),
+            line("m2", "claude-haiku-5-5", short.clone()),
+            line("m3", "claude-haiku-5-5", short),
+            line(
+                "m4",
+                "claude-sonnet-5-6",
+                serde_json::json!({
+                    "input_tokens": 1_000_000, "output_tokens": 0,
+                    "cache_creation_input_tokens": 7_000,
+                }),
+            ),
+            line(
+                "m5",
+                "claude-sonnet-5-6",
+                serde_json::json!({
+                    "input_tokens": 3_000, "output_tokens": 0, "service_tier": "priority",
+                }),
+            ),
+            line(
+                "m6",
+                "acme-secret-model",
+                serde_json::json!({"input_tokens": 9, "output_tokens": 1}),
+            ),
+            line(
+                "m7",
+                "claude-opus-9",
+                serde_json::json!({"input_tokens": 5, "output_tokens": 0}),
+            ),
+            line(
+                "m8",
+                "<synthetic>",
+                serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+            ),
+        ];
+        std::fs::write(proj.join("s1.jsonl"), log.join("\n") + "\n").unwrap();
+
+        let redactor = Redactor::compile(&RedactionPolicy::default(), [3u8; 32]).unwrap();
+        let cfg = only_claude_in(dir.path());
+        let report = run_local_audit_at(&cfg, &redactor, &TraceIgnore::empty(), 7, 30, 0);
+
+        let usd = |model: &str| {
+            let found = report.by_model.iter().find(|m| m.model == model);
+            found.unwrap().est_api_equiv_usd
+        };
+        assert_eq!(usd("claude-opus-5-6"), Some(4.0 + 5.0 + 8.0 + 20.0));
+        assert_eq!(
+            usd("claude-haiku-5-5"),
+            Some(0.01),
+            "two short prompts, not one long one"
+        );
+        assert_eq!(usd("claude-sonnet-5-6"), Some(2.0));
+        assert_eq!(usd("acme-secret-model"), None);
+        assert_eq!(report.est_api_equiv_usd, 39.01);
+
+        let text = format_audit_report(&report);
+        for expected in [
+            "$39.01 at list prices of 2026-12-22",
+            "2 models without a known price (15 tokens): acme-secret-model, claude-opus-9",
+            "7.0K tokens written to a cache",
+            "3.0K tokens at a special service tier",
+        ] {
+            assert!(text.contains(expected), "no {expected:?} in:\n{text}");
+        }
+        let card = format_audit_share_card(&report);
+        assert!(
+            card.contains("2 models without a known price not counted"),
+            "{card}"
+        );
+        assert!(card.contains("10.0K other tokens not counted"), "{card}");
+        assert!(!card.contains("acme-secret-model"));
+        let widths: BTreeSet<usize> = card.lines().map(|l| l.chars().count()).collect();
+        assert!(
+            widths.len() <= 2,
+            "the card's right edge is not straight:\n{card}"
+        );
+        println!("{text}\n{card}");
+    }
+}

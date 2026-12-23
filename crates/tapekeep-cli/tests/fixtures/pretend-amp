@@ -1,0 +1,12 @@
+#!/bin/sh
+home=$(dirname "$0")/../../amp-server
+echo "$AMP_SKIP_UPDATE_CHECK $*" >> "$home/calls"
+if read -r _; then echo "Error: somebody can be asked" >&2; exit 1; fi
+if [ -e "$home/fails" ]; then cat "$home/fails" >&2; exit 1; fi
+if [ -e "$home/before" ]; then . "$home/before"; fi
+case "$2" in
+list)
+    while [ "$1" != --offset ]; do shift; done
+    cat "$home/list-$2" ;;
+export) cat "$home/$3" ;;
+esac

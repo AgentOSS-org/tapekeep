@@ -1,0 +1,31 @@
+[package]
+name = "tapekeep-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+keywords.workspace = true
+readme.workspace = true
+homepage.workspace = true
+description.workspace = true
+
+[dependencies]
+blake3 = "1.8.9"
+chrono = { version = "0.4.46", features = ["serde"] }
+getrandom = "0.4.4"
+hex = "0.4.3"
+hmac = "0.12.1"
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+zstd = { version = "0.13.6", default-features = false, features = ["arrays"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

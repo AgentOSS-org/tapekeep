@@ -1,0 +1,22 @@
+{
+  "name": "tapekeep-console-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && vite build && cp src/tokens.css ../crates/tapekeep-server/dist/assets/tokens.css && zstd -q -19 -c ../crates/tapekeep-server/dist/assets/console.js | base64 -w 76 > ../crates/tapekeep-server/dist/assets/console.js.zst.b64 && rm -f ../crates/tapekeep-server/dist/assets/console.js ../crates/tapekeep-server/dist/assets/console.js.zst"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

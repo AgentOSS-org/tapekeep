@@ -1,0 +1,214 @@
+[
+ {
+  "ts": 1797953778086,
+  "type": "say",
+  "say": "text",
+  "text": "Probe one: platypus-turnstile"
+ },
+ {
+  "ts": 1797953778138,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":100,\"tokensOut\":20,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0,\"usageMissing\":false}"
+ },
+ {
+  "ts": 1797953778712,
+  "type": "say",
+  "say": "text",
+  "text": "Let me look.",
+  "partial": false
+ },
+ {
+  "ts": 1797953779138,
+  "type": "say",
+  "say": "checkpoint_saved",
+  "text": "98205fcf0c265e0f403a4e319c4dd57686b39153",
+  "checkpoint": {
+   "from": "d49a2fcd0dd1aec9aa0f8b3b790d68df76e80297",
+   "to": "98205fcf0c265e0f403a4e319c4dd57686b39153",
+   "suppressMessage": false
+  }
+ },
+ {
+  "ts": 1797953779140,
+  "type": "ask",
+  "ask": "command",
+  "text": "echo platypus-output",
+  "isProtected": false
+ },
+ {
+  "ts": 1797953779331,
+  "type": "ask",
+  "ask": "command_output",
+  "text": ""
+ },
+ {
+  "ts": 1797953779337,
+  "type": "say",
+  "say": "command_output",
+  "text": "platypus-output\n"
+ },
+ {
+  "ts": 1797953779398,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":101,\"tokensOut\":21,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0,\"usageMissing\":false}"
+ },
+ {
+  "ts": 1797953779916,
+  "type": "say",
+  "say": "text",
+  "text": "That worked, now a check.",
+  "partial": false
+ },
+ {
+  "ts": 1797953780276,
+  "type": "say",
+  "say": "checkpoint_saved",
+  "text": "fbf77e35f86a7cb9f5b77c138ecd0e60b5bc22cf",
+  "checkpoint": {
+   "from": "98205fcf0c265e0f403a4e319c4dd57686b39153",
+   "to": "fbf77e35f86a7cb9f5b77c138ecd0e60b5bc22cf",
+   "suppressMessage": false
+  }
+ },
+ {
+  "ts": 1797953780277,
+  "type": "ask",
+  "ask": "command",
+  "text": "ls /missing-heron",
+  "isProtected": false
+ },
+ {
+  "ts": 1797953780404,
+  "type": "ask",
+  "ask": "command_output",
+  "text": ""
+ },
+ {
+  "ts": 1797953780408,
+  "type": "say",
+  "say": "command_output",
+  "text": "ls: cannot access '/missing-heron': No such file or directory\n"
+ },
+ {
+  "ts": 1797953780473,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":102,\"tokensOut\":22,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0,\"usageMissing\":false}"
+ },
+ {
+  "ts": 1797953780635,
+  "type": "say",
+  "say": "text",
+  "text": "Writing the note.",
+  "partial": false
+ },
+ {
+  "ts": 1797953780974,
+  "type": "say",
+  "say": "checkpoint_saved",
+  "text": "88daa66ad269a613eb30b420953f71368a45fc7f",
+  "checkpoint": {
+   "from": "fbf77e35f86a7cb9f5b77c138ecd0e60b5bc22cf",
+   "to": "88daa66ad269a613eb30b420953f71368a45fc7f",
+   "suppressMessage": false
+  }
+ },
+ {
+  "ts": 1797953780981,
+  "type": "ask",
+  "ask": "tool",
+  "text": "{\"tool\":\"newFileCreated\",\"path\":\"note1.txt\",\"content\":\"===================================================================\\n--- /dev/null\\n+++ /tmp/qa/rigs/kilo5/proj/note1.txt\\n@@ -0,0 +1,1 @@\\n+axolotl\\n\",\"isOutsideWorkspace\":false,\"isProtected\":false,\"diffStats\":{\"added\":1,\"removed\":0}}",
+  "partial": false,
+  "isProtected": false
+ },
+ {
+  "ts": 1797953781891,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":103,\"tokensOut\":23,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0,\"usageMissing\":false}"
+ },
+ {
+  "ts": 1797953782038,
+  "type": "say",
+  "say": "text",
+  "text": "Canned reply 1: wombat-semaphore.",
+  "partial": false
+ },
+ {
+  "ts": 1797953782386,
+  "type": "say",
+  "say": "checkpoint_saved",
+  "text": "214e66409da570750169787d3c1a732ab55003d8",
+  "checkpoint": {
+   "from": "88daa66ad269a613eb30b420953f71368a45fc7f",
+   "to": "214e66409da570750169787d3c1a732ab55003d8",
+   "suppressMessage": false
+  }
+ },
+ {
+  "ts": 1797953782491,
+  "type": "say",
+  "say": "completion_result",
+  "text": "Canned reply 1: wombat-semaphore.",
+  "metadata": {
+   "kiloCode": {
+    "commitRange": {
+     "from": "98205fcf0c265e0f403a4e319c4dd57686b39153",
+     "fromTimeStamp": 1797953779138,
+     "to": "214e66409da570750169787d3c1a732ab55003d8"
+    }
+   }
+  }
+ },
+ {
+  "ts": 1797953782502,
+  "type": "ask",
+  "ask": "completion_result",
+  "text": "{\"suggest\":[{\"answer\":\"Start code review\",\"mode\":\"review\"}]}"
+ },
+ {
+  "ts": 1797953789074,
+  "type": "say",
+  "say": "user_feedback",
+  "text": "Probe two: heron-lantern",
+  "images": []
+ },
+ {
+  "ts": 1797953789117,
+  "type": "say",
+  "say": "api_req_started",
+  "text": "{\"apiProtocol\":\"openai\",\"tokensIn\":104,\"tokensOut\":24,\"cacheWrites\":0,\"cacheReads\":0,\"cost\":0,\"usageMissing\":false}"
+ },
+ {
+  "ts": 1797953789279,
+  "type": "say",
+  "say": "text",
+  "text": "Canned reply 1: wombat-semaphore.",
+  "partial": false
+ },
+ {
+  "ts": 1797953789617,
+  "type": "say",
+  "say": "checkpoint_saved",
+  "text": "c4556a08891091a488e5b484f0c75af909af2644",
+  "checkpoint": {
+   "from": "214e66409da570750169787d3c1a732ab55003d8",
+   "to": "c4556a08891091a488e5b484f0c75af909af2644",
+   "suppressMessage": false
+  }
+ },
+ {
+  "ts": 1797953789752,
+  "type": "say",
+  "say": "completion_result",
+  "text": "Canned reply 1: wombat-semaphore."
+ },
+ {
+  "ts": 1797953789761,
+  "type": "ask",
+  "ask": "completion_result",
+  "text": "{\"suggest\":[{\"answer\":\"Start code review\",\"mode\":\"review\"}]}"
+ }
+]

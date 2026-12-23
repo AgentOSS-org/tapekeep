@@ -1,0 +1,781 @@
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod up_one_server {
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, UdpSocket};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Output, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use tempfile::TempDir;
+
+    const DAEMON: &str = include_str!("fake_tapekeepd.py");
+
+    const SYSTEMCTL: &str = r#"#!/bin/sh
+unit="$HOME/.config/systemd/user/tapekeepd.service"
+pid="$HOME/service.pid"
+running() { [ -e "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null; }
+case "$*" in
+*enable*tapekeepd*)
+    running && exit 0
+    eval "exec env $(sed -n 's/^Environment=//p; s/^ExecStart=//p' "$unit" | tr '\n' ' ')" > /dev/null 2>&1 &
+    echo $! > "$pid" ;;
+*watch*) ;;
+*is-active*) running ;;
+*stop*|*disable*) running && kill "$(cat "$pid")"; rm -f "$pid" ;;
+esac
+"#;
+
+    struct Home {
+        dir: TempDir,
+        ports: Vec<u16>,
+        _reserved: Vec<UdpSocket>,
+    }
+
+    impl Home {
+        fn new(ports: usize) -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("John Smith ")
+                .tempdir()
+                .unwrap();
+            for (name, text) in [("tapekeepd", DAEMON), ("systemctl", SYSTEMCTL)] {
+                let path = dir.path().join(name);
+                fs::write(&path, text).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut reserved = Vec::new();
+            while reserved.len() < ports {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                // why: only TCP is tested, so the UDP port keeps other tests from picking the same number
+                reserved.extend(UdpSocket::bind(listener.local_addr().unwrap()));
+            }
+            let ports = reserved
+                .iter()
+                .map(|l| l.local_addr().unwrap().port())
+                .collect();
+            Self {
+                dir,
+                ports,
+                _reserved: reserved,
+            }
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.dir.path().join(rel)
+        }
+
+        fn up(&self, args: &[&str]) -> Output {
+            let daemon = self.path("tapekeepd");
+            let mut all = vec!["up", "--once", "--tapekeepd", daemon.to_str().unwrap()];
+            all.extend(args);
+            self.run(&all)
+        }
+
+        fn install(&self, args: &[&str]) -> Output {
+            let daemon = self.path("tapekeepd");
+            let mut all = vec!["service", "install", "--with-local-daemon", "--tapekeepd"];
+            all.push(daemon.to_str().unwrap());
+            all.extend(args);
+            self.run(&all)
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            self.command(args).output().unwrap()
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tapekeep"));
+            command
+                .args(args)
+                .env_clear()
+                .env("HOME", self.dir.path())
+                .env("USER", "tester")
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.dir.path().display()),
+                );
+            command
+        }
+
+        fn starts(&self) -> usize {
+            let starts = fs::read_to_string(self.path("starts")).unwrap_or_default();
+            starts.lines().count()
+        }
+
+        fn wait_for_a_start(&self) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while self.starts() == 0 {
+                assert!(Instant::now() < end, "no server was started");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn up_on(&self, port: u16, more: &[&str]) -> String {
+            let port = port.to_string();
+            let mut args = vec!["--port", &port];
+            args.extend(more);
+            text_of_success(&self.up(&args))
+        }
+
+        fn serving(&self) -> Vec<u16> {
+            let is_serving = |port: &&u16| self.path(&format!("serving-{port}")).exists();
+            self.ports.iter().filter(is_serving).copied().collect()
+        }
+
+        fn config(&self) -> String {
+            fs::read_to_string(self.path(".config/tapekeep/config.toml")).unwrap()
+        }
+
+        fn stop_server(&self, port: u16) {
+            fs::remove_file(self.path(&format!("serving-{port}"))).unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            while TcpListener::bind(("127.0.0.1", port)).is_err() {
+                assert!(Instant::now() < end, "the server on {port} did not stop");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn server_file(&self) -> PathBuf {
+            self.path(".local/state/tapekeep/local-archive.db.server")
+        }
+
+        fn serve_by_hand(&self, port: u16) -> Child {
+            Command::new(self.path("tapekeepd"))
+                .arg("--db")
+                .arg(self.path(".local/state/tapekeep/local-archive.db"))
+                .args(["serve", "--listen", &format!("127.0.0.1:{port}")])
+                .env("HOME", self.dir.path())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+
+        fn wait_for_server(&self, port: u16) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !self.serving().contains(&port) {
+                assert!(Instant::now() < end, "no server on {port}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn unit(&self) -> String {
+            fs::read_to_string(self.path(".config/systemd/user/tapekeepd.service"))
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            for port in &self.ports {
+                let _ = fs::remove_file(self.path(&format!("serving-{port}")));
+            }
+        }
+    }
+
+    struct Stranger {
+        port: u16,
+        heads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Stranger {
+        fn start(port: u16, body: &'static str) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let heads = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&heads);
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut head = [0; 4096];
+                    let read = stream.read(&mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..read]).to_lowercase();
+                    seen.lock().unwrap().push(head);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            Self { port, heads }
+        }
+
+        fn assert_got_no_token(&self) {
+            for head in self.heads.lock().unwrap().iter() {
+                assert!(
+                    !head.contains("authorization") && !head.contains("tk_"),
+                    "{head}"
+                );
+            }
+        }
+    }
+
+    const HEALTH: &str = r#"{"ok":true,"service":"tapekeepd","backend":"sqlite-wal"}"#;
+
+    const WRONG_PROOF: &str = r#"{"ok":true,"service":"tapekeepd","backend":"sqlite-wal","proof":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+
+    fn text(out: &Output) -> String {
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    }
+
+    fn text_of_success(out: &Output) -> String {
+        assert!(out.status.success(), "{}", text(out));
+        text(out)
+    }
+
+    #[test]
+    fn another_port_moves_the_server_and_plain_up_stays_there() {
+        let home = Home::new(2);
+        let (old, new) = (home.ports[0], home.ports[1]);
+        assert!(!home.up_on(old, &[]).contains("Moved"));
+        assert_eq!(home.serving(), [old]);
+        let shown = home.up_on(new, &[]);
+        assert!(
+            shown.contains(&format!("Moved the server from http://127.0.0.1:{old}")),
+            "{shown}"
+        );
+        assert_eq!(home.serving(), [new]);
+        assert!(!text_of_success(&home.up(&[])).contains("Moved"));
+        assert_eq!(home.serving(), [new]);
+        assert_eq!(home.unit(), "");
+    }
+
+    #[test]
+    fn up_keeps_the_namespace_of_its_archive() {
+        let home = Home::new(1);
+        home.up_on(home.ports[0], &[]);
+        assert!(home.config().contains("namespace = \"local\"\n"));
+        text_of_success(&home.run(&["init", "--allow-repo", "acme/api"]));
+        assert!(home.config().contains("namespace = \"local\"\n"));
+        text_of_success(&home.run(&["init", "--namespace", "team"]));
+        text_of_success(&home.up(&[]));
+        assert!(home.config().contains("namespace = \"team\"\n"));
+    }
+
+    #[test]
+    fn two_ups_at_once_with_different_ports_leave_one_server() {
+        for _ in 0..5 {
+            let home = Home::new(3);
+            home.up_on(home.ports[0], &[]);
+            thread::scope(|s| {
+                for port in &home.ports[1..] {
+                    s.spawn(|| home.up_on(*port, &[]));
+                }
+            });
+            assert_eq!(home.serving().len(), 1, "{:?}", home.serving());
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_still_stopping_is_no_stranger() {
+        for seconds in [0.1, 0.9] {
+            let home = Home::new(1);
+            let port = home.ports[0];
+            home.up_on(port, &[]);
+            fs::write(home.path("stops-slowly"), "").unwrap();
+            let file = fs::read_to_string(home.server_file()).unwrap();
+            let pid = file.lines().next().unwrap();
+            let status = Command::new("kill").args(["-TERM", pid]).status().unwrap();
+            assert!(status.success());
+            thread::sleep(Duration::from_secs_f64(seconds));
+            home.up_on(port, &[]);
+            assert_eq!((home.serving(), home.starts()), (vec![port], 2));
+        }
+    }
+
+    #[test]
+    fn the_start_at_login_service_moves_too() {
+        let home = Home::new(3);
+        let [first, second, third] = home.ports[..] else {
+            unreachable!()
+        };
+        home.up_on(first, &["--background"]);
+        assert_eq!(home.serving(), [first]);
+        for (port, more) in [(second, &["--background"][..]), (third, &[])] {
+            let shown = home.up_on(port, more);
+            assert!(shown.contains("Moved the server"), "{shown}");
+            assert_eq!(home.serving(), [port]);
+            assert!(home.unit().contains(&format!("127.0.0.1:{port}\n")));
+            assert!(home.path("service.pid").exists());
+        }
+    }
+
+    #[test]
+    fn the_service_takes_over_from_a_plain_up() {
+        let home = Home::new(1);
+        let port = home.ports[0];
+        home.up_on(port, &[]);
+        assert!(!home.path("service.pid").exists());
+        home.up_on(port, &["--background"]);
+        assert_eq!(home.serving(), [port]);
+        let service = fs::read_to_string(home.path("service.pid")).unwrap();
+        let serving = fs::read_to_string(home.path(&format!("serving-{port}"))).unwrap();
+        assert_eq!(serving.split_whitespace().next(), Some(service.trim()));
+    }
+
+    #[test]
+    fn a_server_that_does_not_stop_is_named_and_nothing_else_starts() {
+        let home = Home::new(2);
+        let (old, new) = (home.ports[0], home.ports[1]);
+        fs::write(home.path("stubborn"), "").unwrap();
+        home.up_on(old, &[]);
+        let config = fs::read_to_string(home.path(".config/tapekeep/config.toml")).unwrap();
+        let start = Instant::now();
+        let out = home.up(&["--port", &new.to_string()]);
+        assert!(start.elapsed() < Duration::from_secs(40));
+        assert!(!out.status.success());
+        let shown = text(&out);
+        assert!(
+            shown.contains(&format!("http://127.0.0.1:{old}")),
+            "{shown}"
+        );
+        assert!(shown.contains(&format!("up --port {old}")), "{shown}");
+        assert_eq!(home.serving(), [old]);
+        assert_eq!(
+            fs::read_to_string(home.path(".config/tapekeep/config.toml")).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn another_archive_keeps_its_server_and_its_port() {
+        let home = Home::new(2);
+        let (mine, other) = (home.ports[0], home.ports[1]);
+        let other_db = home.path("other.db");
+        let other_db = other_db.to_str().unwrap();
+        home.up_on(mine, &["--background"]);
+        home.up_on(other, &["--db", other_db]);
+        assert_eq!(home.serving(), [mine, other]);
+        assert!(home.unit().contains(&format!("127.0.0.1:{mine}\n")));
+
+        let out = home.up(&["--port", &other.to_string()]);
+        assert!(!out.status.success());
+        assert!(
+            text(&out).contains("does not have this archive open"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(home.serving(), [mine, other]);
+    }
+
+    #[test]
+    fn a_stranger_on_the_old_port_gets_no_token_and_blocks_nothing() {
+        for body in ["{}", HEALTH, WRONG_PROOF] {
+            let home = Home::new(2);
+            let (old, new) = (home.ports[0], home.ports[1]);
+            home.up_on(old, &[]);
+            let status = text(&home.run(&["status"]));
+            assert!(status.contains("Server Reachable : yes"), "{status}");
+            home.stop_server(old);
+            let stranger = Stranger::start(old, body);
+            let status = text(&home.run(&["status"]));
+            assert!(status.contains("Server Reachable : no"), "{status}");
+            for args in [
+                &["search", "x"][..],
+                &["stats"],
+                &["watch", "--once"],
+                &["connect", "--no-service"],
+                &["connect", "--read-token", "tk_rd_new", "--no-service"],
+            ] {
+                let shown = text(&home.run(args));
+                assert!(!shown.contains("tk_"), "{shown}");
+            }
+            let refused = home.up(&[]);
+            assert!(!refused.status.success());
+            assert!(
+                text(&refused).contains(&format!("using port {old}")),
+                "{}",
+                text(&refused)
+            );
+            assert_eq!(home.serving(), []);
+
+            let shown = home.up_on(new, &[]);
+            assert!(!shown.contains("Moved"), "{shown}");
+            assert_eq!(home.serving(), [new]);
+            assert!(home.config().contains(&format!("127.0.0.1:{new}\"")));
+            assert_eq!(stranger.port, old);
+            stranger.assert_got_no_token();
+        }
+    }
+
+    #[test]
+    fn a_stranger_on_the_new_port_is_refused_and_the_server_stays() {
+        for body in ["{}", HEALTH, WRONG_PROOF] {
+            let home = Home::new(1);
+            let old = home.ports[0];
+            home.up_on(old, &[]);
+            let config = home.config();
+            let stranger = Stranger::start(0, body);
+            let out = home.up(&["--port", &stranger.port.to_string()]);
+            assert!(!out.status.success(), "{}", text(&out));
+            assert_eq!(home.serving(), [old]);
+            assert_eq!(home.config(), config);
+            stranger.assert_got_no_token();
+        }
+    }
+
+    #[test]
+    fn an_old_server_file_never_stops_another_program() {
+        let home = Home::new(3);
+        let [first, other, new] = home.ports[..] else {
+            unreachable!()
+        };
+        let other_db = home.path("other.db");
+        home.up_on(other, &["--db", other_db.to_str().unwrap()]);
+        let other_pid = fs::read_to_string(home.path(&format!("serving-{other}"))).unwrap();
+        home.up_on(first, &[]);
+        let ours = fs::read_to_string(home.server_file()).unwrap();
+        home.stop_server(first);
+        let mut sleeper = Command::new("sleep").arg("60").spawn().unwrap();
+        for (pid, port) in [(other_pid, other), (sleeper.id().to_string(), first)] {
+            let key = ours.lines().nth(2).unwrap();
+            let old = format!("{pid}\n127.0.0.1:{port}\n{key}\nhand\n");
+            fs::write(home.server_file(), &old).unwrap();
+            home.run(&["down"]);
+            fs::write(home.server_file(), &old).unwrap();
+            let next = if port == first { new } else { first };
+            home.up_on(next, &[]);
+            assert_eq!(home.serving().len(), 2);
+            assert!(home.serving().contains(&other) && home.serving().contains(&next));
+            home.stop_server(next);
+        }
+        assert!(sleeper.try_wait().unwrap().is_none());
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        home.up_on(first, &[]);
+        text_of_success(&home.run(&["down"]));
+        assert_eq!(home.serving(), [other]);
+    }
+
+    #[test]
+    fn a_server_started_by_hand_is_used_and_moved() {
+        let home = Home::new(2);
+        let (old, new) = (home.ports[0], home.ports[1]);
+        home.up_on(old, &[]);
+        home.stop_server(old);
+        let mut by_hand = home.serve_by_hand(old);
+        home.wait_for_server(old);
+        text_of_success(&home.up(&[]));
+        assert_eq!(home.serving(), [old]);
+        assert!(home.up_on(new, &[]).contains("Moved the server"));
+        assert_eq!(home.serving(), [new]);
+        by_hand.wait().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_was_still_starting_does_not_become_a_second_one() {
+        let home = Home::new(2);
+        let (old, new) = (home.ports[0], home.ports[1]);
+        home.up_on(old, &[]);
+        home.stop_server(old);
+        fs::write(home.path("upgrade"), "Upgrading the archive: now\n1\n").unwrap();
+        let mut left_over = home.serve_by_hand(old);
+        thread::sleep(Duration::from_millis(300));
+        home.up_on(new, &[]);
+        assert_eq!(home.serving(), [new]);
+        left_over.wait().unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_lock_still_has_one_server() {
+        let home = Home::new(2);
+        let (old, new) = (home.ports[0], home.ports[1]);
+        let state = home.path(".local/state/tapekeep");
+        fs::create_dir_all(&state).unwrap();
+        let lock = state.join("local-archive.db.server.lock");
+        std::os::unix::fs::symlink(&lock, &lock).unwrap();
+        home.up_on(old, &[]);
+        assert!(home.up_on(new, &[]).contains("Moved the server"));
+        assert_eq!(home.serving(), [new]);
+        home.up_on(old, &[]);
+        assert_eq!(home.serving(), [old]);
+        text_of_success(&home.run(&["down"]));
+        assert_eq!(home.serving(), []);
+        drop(TcpListener::bind(("127.0.0.1", old)).unwrap());
+    }
+
+    #[test]
+    fn an_up_that_cannot_recognize_its_server_leaves_none_running() {
+        let home = Home::new(1);
+        let port = home.ports[0];
+        fs::write(home.path("no-server-file"), "").unwrap();
+        let out = home.up(&["--port", &port.to_string()]);
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(
+            text(&out).contains("local-archive.db.server"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(home.serving(), []);
+        fs::remove_file(home.path("no-server-file")).unwrap();
+        home.up_on(port, &[]);
+        assert_eq!(home.serving(), [port]);
+        fs::write(home.server_file(), "damaged").unwrap();
+        let out = home.up(&[]);
+        assert!(
+            text(&out).contains("does not say which one"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(home.serving(), [port]);
+    }
+
+    #[test]
+    fn an_answer_without_end_is_not_read_to_its_end() {
+        let home = Home::new(1);
+        let port = home.ports[0];
+        home.up_on(port, &[]);
+        let ours = fs::read_to_string(home.server_file()).unwrap();
+        home.stop_server(port);
+        fs::write(home.server_file(), ours).unwrap();
+        let lock = home.server_file().with_extension("server.lock");
+        let held = fs::File::create(lock).unwrap();
+        held.lock().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let sent = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let part = [b'x'; 1 << 16];
+            (0..1000)
+                .take_while(|_| stream.write_all(&part).is_ok())
+                .count()
+        });
+        assert!(!home.run(&["stats"]).status.success());
+        assert!(sent.join().unwrap() < 1000);
+    }
+
+    #[test]
+    fn a_silent_server_is_named_by_down() {
+        let home = Home::new(1);
+        home.up_on(home.ports[0], &[]);
+        let serving = home.path(&format!("serving-{}", home.ports[0]));
+        let pid = fs::read_to_string(serving).unwrap();
+        let signal = |name: &str| {
+            Command::new("kill")
+                .args([name, pid.as_str()])
+                .status()
+                .unwrap()
+        };
+        signal("-STOP");
+        let out = home.run(&["down"]);
+        signal("-CONT");
+        assert!(!out.status.success());
+        assert!(
+            text(&out).contains(&format!("process {pid}")),
+            "{}",
+            text(&out)
+        );
+        text_of_success(&home.run(&["down"]));
+        assert_eq!(home.serving(), []);
+    }
+
+    #[test]
+    fn service_install_moves_the_server_and_the_saved_address() {
+        for first in [&["--background"][..], &[]] {
+            let home = Home::new(2);
+            let (old, new) = (home.ports[0], home.ports[1]);
+            home.up_on(old, first);
+            let new_port = new.to_string();
+            let shown = text_of_success(&home.install(&["--enable", "--port", &new_port]));
+            assert!(shown.contains("Moved the server"), "{shown}");
+            assert_eq!(home.serving(), [new]);
+            assert!(home.unit().contains(&format!("127.0.0.1:{new}\n")));
+            assert!(home.config().contains(&format!("127.0.0.1:{new}\"")));
+
+            let again = text_of_success(&home.install(&["--enable"]));
+            assert!(!again.contains("Moved"), "{again}");
+            assert_eq!(home.serving(), [new]);
+        }
+    }
+
+    #[test]
+    fn service_install_without_enable_does_not_change_the_port() {
+        let home = Home::new(2);
+        let (old, new) = (home.ports[0], home.ports[1]);
+        home.up_on(old, &["--background"]);
+        let (unit, config) = (home.unit(), home.config());
+        let out = home.install(&["--port", &new.to_string()]);
+        assert!(!out.status.success());
+        assert!(text(&out).contains("--enable"), "{}", text(&out));
+        assert_eq!((home.unit(), home.config()), (unit, config));
+        assert_eq!(home.serving(), [old]);
+
+        text_of_success(&home.install(&[]));
+        assert!(home.unit().contains(&format!("127.0.0.1:{old}\n")));
+    }
+
+    #[test]
+    fn service_install_moves_the_local_server_while_a_team_server_is_saved() {
+        let home = Home::new(3);
+        let [old, new, other] = home.ports[..] else {
+            unreachable!()
+        };
+        home.up_on(old, &["--background"]);
+        let team: String = home
+            .config()
+            .lines()
+            .filter(|l| !l.starts_with("local_archive") && !l.starts_with("read_token"))
+            .map(|l| match l.split(" = ").next() {
+                Some("server_url") => "server_url = \"https://team.invalid\"\n".into(),
+                Some("namespace") => "namespace = \"team\"\n".into(),
+                _ => format!("{l}\n"),
+            })
+            .collect();
+        fs::write(home.path(".config/tapekeep/config.toml"), &team).unwrap();
+        let shown = text_of_success(&home.install(&["--enable", "--port", &new.to_string()]));
+        assert!(shown.contains("Moved the server"), "{shown}");
+        assert_eq!(home.serving(), [new]);
+        assert_eq!(home.config(), team);
+
+        let stranger = Stranger::start(other, HEALTH);
+        let out = home.install(&["--enable", "--port", &other.to_string()]);
+        assert!(!out.status.success());
+        assert!(text(&out).contains("service install"), "{}", text(&out));
+        assert_eq!(home.serving(), [new]);
+        assert_eq!(home.config(), team);
+        stranger.assert_got_no_token();
+    }
+
+    #[test]
+    fn service_install_never_sends_a_token_to_a_stranger() {
+        for body in ["{}", HEALTH, WRONG_PROOF] {
+            let home = Home::new(2);
+            let (old, new) = (home.ports[0], home.ports[1]);
+            home.up_on(old, &[]);
+            let stranger = Stranger::start(0, body);
+            let out = home.install(&["--enable", "--port", &stranger.port.to_string()]);
+            assert!(!out.status.success(), "{}", text(&out));
+            assert_eq!(home.serving(), [old]);
+            stranger.assert_got_no_token();
+
+            home.stop_server(old);
+            let stranger = Stranger::start(old, body);
+            text_of_success(&home.install(&["--enable", "--port", &new.to_string()]));
+            assert_eq!(home.serving(), [new]);
+            stranger.assert_got_no_token();
+        }
+    }
+
+    #[test]
+    fn service_install_as_the_first_command_makes_an_archive_that_up_can_use() {
+        let home = Home::new(1);
+        let port = home.ports[0].to_string();
+        let shown = text_of_success(&home.install(&["--enable", "--port", &port]));
+        assert!(shown.contains("password"), "{shown}");
+        assert_eq!(home.serving(), home.ports);
+        let shown = text_of_success(&home.up(&[]));
+        assert!(
+            !shown.contains("password") && !shown.contains("Moved"),
+            "{shown}"
+        );
+        assert_eq!(home.serving(), home.ports);
+    }
+
+    const STILL_STARTING: &str = "still starting";
+
+    #[test]
+    fn up_waits_for_a_slow_server_and_says_so_once() {
+        let home = Home::new(1);
+        fs::write(home.path("slow"), "7\n").unwrap();
+        let shown = home.up_on(home.ports[0], &[]);
+        assert_eq!(shown.matches(STILL_STARTING).count(), 1, "{shown}");
+        assert_eq!((home.serving(), home.starts()), (home.ports.clone(), 1));
+    }
+
+    #[test]
+    fn a_server_that_ends_late_still_gives_its_reason() {
+        let home = Home::new(1);
+        fs::write(home.path("slow"), "6\nmade-up reason").unwrap();
+        let start = Instant::now();
+        let out = home.up(&["--port", &home.ports[0].to_string()]);
+        assert!(start.elapsed() < Duration::from_secs(40));
+        assert!(!out.status.success());
+        assert!(text(&out).contains("made-up reason"), "{}", text(&out));
+    }
+
+    #[test]
+    fn a_slow_service_gets_no_second_server_beside_it() {
+        for (name, notes) in [
+            ("slow", "7\n"),
+            ("upgrade", "Upgrading the archive: now\n7\n"),
+        ] {
+            let home = Home::new(1);
+            fs::write(home.path(name), notes).unwrap();
+            let shown = home.up_on(home.ports[0], &["--background"]);
+            let is_upgrade = name == "upgrade";
+            assert_eq!(shown.contains(STILL_STARTING), !is_upgrade, "{shown}");
+            assert_eq!(shown.contains("is upgraded"), is_upgrade, "{shown}");
+            assert_eq!((home.serving(), home.starts()), (home.ports.clone(), 1));
+        }
+    }
+
+    #[test]
+    fn a_service_that_ends_is_noticed_and_the_reason_is_shown() {
+        let home = Home::new(1);
+        fs::write(home.path("slow"), "0\nmade-up reason").unwrap();
+        let out = home.up(&["--background", "--port", &home.ports[0].to_string()]);
+        let shown = text(&out);
+        assert!(!out.status.success(), "{shown}");
+        assert!(shown.contains("background service ended"), "{shown}");
+        assert!(shown.contains("made-up reason"), "{shown}");
+        assert!(!shown.contains(STILL_STARTING), "{shown}");
+    }
+
+    #[test]
+    fn up_works_after_one_that_was_interrupted_while_it_waited() {
+        let home = Home::new(1);
+        let port = home.ports[0].to_string();
+        let daemon = home.path("tapekeepd");
+        let args = [
+            "up",
+            "--port",
+            &port,
+            "--tapekeepd",
+            daemon.to_str().unwrap(),
+        ];
+        fs::write(home.path("slow"), "7\n").unwrap();
+        let mut first = home.command(&args).process_group(0).spawn().unwrap();
+        home.wait_for_a_start();
+        let group = format!("-{}", first.id());
+        // why: programs started in the background ignore Ctrl+C, and a gate can start this test there
+        let sent = Command::new("kill").args(["-TERM", "--", &group]).status();
+        assert!(sent.unwrap().success());
+        let end = Instant::now() + Duration::from_secs(5);
+        while first.try_wait().unwrap().is_none() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = first.kill();
+        assert_eq!(first.wait().unwrap().signal(), Some(15));
+        home.up_on(home.ports[0], &[]);
+        assert_eq!(home.serving(), home.ports);
+    }
+
+    #[test]
+    fn a_second_up_waits_for_the_first_and_uses_its_server() {
+        let home = Home::new(1);
+        fs::write(home.path("slow"), "7\n").unwrap();
+        thread::scope(|s| {
+            let first = s.spawn(|| home.up_on(home.ports[0], &[]));
+            home.wait_for_a_start();
+            let shown = home.up_on(home.ports[0], &[]);
+            assert!(shown.contains("Waiting for it"), "{shown}");
+            first.join().unwrap();
+        });
+        assert_eq!((home.serving(), home.starts()), (home.ports.clone(), 1));
+    }
+
+    #[test]
+    fn down_says_when_a_stopped_service_starts_again() {
+        for (more, is_service) in [(&["--background"][..], true), (&[], false)] {
+            let home = Home::new(1);
+            home.up_on(home.ports[0], more);
+            let shown = text_of_success(&home.run(&["down"]));
+            assert_eq!(shown.contains("at your next login"), is_service, "{shown}");
+            assert_eq!(home.serving(), []);
+        }
+    }
+}

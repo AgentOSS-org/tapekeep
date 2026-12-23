@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+# shellcheck source=tests/say-why.sh
+source tests/say-why.sh
+
+if ! command -v cargo >/dev/null 2>&1; then
+  if [[ "${REQUIRE_GATE_DEPS:-0}" == "1" ]]; then
+    echo "FATAL: missing gate dependency: cargo (REQUIRE_GATE_DEPS=1)" >&2
+    exit 2
+  fi
+  echo "SKIP: cargo not installed"
+  exit 0
+fi
+
+bash -n deploy/serve-lib.sh
+bash -n deploy-app.sh
+
+CARGO_FLAGS=()
+if cargo metadata --offline --locked >/dev/null 2>&1; then
+  CARGO_FLAGS+=(--offline)
+fi
+echo "[deploy-gate] building release binaries (tapekeepd)..."
+cargo build --release ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} -p tapekeep-server --bin tapekeepd
+
+TMP_DIR="$(mktemp -d)"
+FOREIGN_PID=""
+cleanup() {
+  ./deploy-app.sh --state-dir "$TMP_DIR/app-state" --stop >/dev/null 2>&1 || true
+  if [[ -n "$FOREIGN_PID" ]] && kill -0 "$FOREIGN_PID" 2>/dev/null; then
+    kill -TERM "$FOREIGN_PID" 2>/dev/null || true
+    wait "$FOREIGN_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+GATE_FILES="$TMP_DIR"
+
+pick_free_port() {
+  python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+echo "[deploy-gate] verifying invalid port rejection..."
+for bad_port in 0 65536 abc ""; do
+  if ./deploy-app.sh --state-dir "$TMP_DIR/bad" --port "$bad_port" --dry-run >/dev/null 2>&1; then
+    echo "FAIL: deploy-app.sh accepted invalid port '${bad_port}'" >&2
+    exit 1
+  fi
+done
+if ./deploy-app.sh --state-dir "$TMP_DIR/bad" --port >/dev/null 2>&1; then
+  echo "FAIL: deploy-app.sh accepted missing --port value" >&2
+  exit 1
+fi
+
+OCC_PORT="$(pick_free_port)"
+echo "[deploy-gate] verifying occupied-port refusal (exit 2, foreign listener untouched) on port ${OCC_PORT}..."
+python3 - "$OCC_PORT" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(5)
+time.sleep(60)
+PY
+FOREIGN_PID=$!
+sleep 0.3
+kill -0 "$FOREIGN_PID"
+
+set +e
+./deploy-app.sh --state-dir "$TMP_DIR/occ-app" --port "$OCC_PORT" --no-build --dry-run >"$TMP_DIR/occupied.txt" 2>&1
+rc=$?
+set -e
+if [[ "$rc" -ne 2 ]]; then
+  echo "FAIL: expected exit 2 on occupied port, got ${rc}" >&2
+  cat "$TMP_DIR/occupied.txt" >&2
+  exit 1
+fi
+if ! kill -0 "$FOREIGN_PID" 2>/dev/null; then
+  echo "FAIL: foreign listener was killed during occupied-port refusal!" >&2
+  exit 1
+fi
+kill -TERM "$FOREIGN_PID" 2>/dev/null || true
+wait "$FOREIGN_PID" 2>/dev/null || true
+FOREIGN_PID=""
+
+APP_PORT="$(pick_free_port)"
+
+echo "[deploy-gate] checking dry-run and live deploy for deploy-app.sh on port ${APP_PORT}..."
+./deploy-app.sh --state-dir "$TMP_DIR/app-state" --port "$APP_PORT" --no-build --dry-run > "$TMP_DIR/dry-run.txt"
+grep -q "port_preflight=ok" "$TMP_DIR/dry-run.txt"
+./deploy-app.sh --state-dir "$TMP_DIR/app-state" --port "$APP_PORT" --no-build
+
+PID1="$(cat "$TMP_DIR/app-state/run.pid")"
+EXE1="$(readlink -f "/proc/${PID1}/exe")"
+case "$EXE1" in
+  "$TMP_DIR/app-state/releases/"*) ;;
+  *)
+    echo "FAIL: tapekeepd ran from unexpected path '${EXE1}' (must run from staged release dir)" >&2
+    exit 1 ;;
+esac
+
+./deploy-app.sh --state-dir "$TMP_DIR/app-state" --port "$APP_PORT" --no-build
+PID2="$(cat "$TMP_DIR/app-state/run.pid")"
+if [[ "$PID1" != "$PID2" ]]; then
+  echo "FAIL: idempotent redeploy changed PID (${PID1} -> ${PID2})" >&2
+  exit 1
+fi
+
+BROKEN_BIN="$TMP_DIR/broken-tapekeepd"
+cat > "$BROKEN_BIN" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$BROKEN_BIN"
+
+echo "[deploy-gate] verifying automatic rollback on broken release..."
+if TAPEKEEP_HEALTH_TIMEOUT=3 ./deploy-app.sh --state-dir "$TMP_DIR/app-state" --port "$APP_PORT" --binary "$BROKEN_BIN" >"$TMP_DIR/broken.txt" 2>&1; then
+  echo "FAIL: broken binary deploy unexpectedly succeeded" >&2
+  cat "$TMP_DIR/broken.txt" >&2
+  exit 1
+fi
+PID_RB="$(cat "$TMP_DIR/app-state/run.pid")"
+kill -0 "$PID_RB"
+python3 - "$APP_PORT" "$PID_RB" <<'PY'
+import json, sys, urllib.request
+port, pid = sys.argv[1], int(sys.argv[2])
+data = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2).read())
+assert data["ok"] is True and data["service"] == "tapekeepd" and data["pid"] == pid, data
+PY
+
+rm -rf "$TMP_DIR/app-state/releases"
+./deploy-app.sh --state-dir "$TMP_DIR/app-state" --stop
+# shellcheck source=deploy/serve-lib.sh
+source deploy/serve-lib.sh
+if tk_pid_alive "$PID_RB"; then
+  echo "FAIL: tapekeepd still alive after --stop" >&2
+  exit 1
+fi
+
+echo "[deploy-gate] PASS"

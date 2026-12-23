@@ -1,0 +1,5 @@
+# why: pin the exact Rust compiler version so local and CI builds stay deterministic
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

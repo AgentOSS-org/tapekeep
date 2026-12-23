@@ -1,0 +1,3289 @@
+import {
+  type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  type AdminOverview,
+  ApiClientError,
+  type ArchiveStats,
+  type FailureAggregate,
+  type KindCounts,
+  type ListedSession,
+  type PrincipalInfo,
+  type SessionCounts,
+  type SessionDetail,
+  type SessionFamily,
+  type SessionKind,
+  type SessionSummary,
+  type StoredEvent,
+  fetchAdminOverview,
+  fetchFailures,
+  fetchFamily,
+  fetchMe,
+  fetchSessionCounts,
+  fetchSessionDetail,
+  fetchSessions,
+  fetchStats,
+  isAbort,
+  isUnreachable,
+  loginWithPassword,
+  logoutSession,
+  mintAdminToken,
+  revokeAdminToken,
+  setSignInExpiredHandler,
+} from "./api";
+
+type Route =
+  | { readonly kind: "login" }
+  | { readonly kind: "sessions" }
+  | { readonly kind: "session"; readonly uid: string }
+  | { readonly kind: "failures" }
+  | { readonly kind: "admin" };
+
+type ZoomLevel = 1 | 2 | 4 | 8 | 16 | 32;
+type SpanFilter = "all" | "tools" | "errors" | "redacted" | "empty";
+
+interface ComputedSpan {
+  readonly event: StoredEvent;
+  readonly index: number;
+  readonly offsetMs: number;
+  readonly durationMs: number;
+  readonly startUnit: number;
+  readonly widthUnit: number;
+  readonly kindLabel: string;
+  readonly kindTone: "user" | "asst" | "meta" | "tool" | "err";
+  readonly barTone: "user" | "asst" | "meta" | "tool" | "ok" | "err";
+  readonly summary: string;
+}
+
+interface MinimapSlot {
+  readonly key: string;
+  readonly x: number;
+  readonly width: number;
+  readonly tone: ComputedSpan["barTone"];
+  readonly hasRedaction: boolean;
+  readonly selected: boolean;
+  readonly span: ComputedSpan;
+  readonly count: number;
+}
+
+const ZOOM_LEVELS: ReadonlyArray<ZoomLevel> = [1, 2, 4, 8, 16, 32];
+const VIRTUALIZE_THRESHOLD = 150;
+const OVERSCAN_ROWS = 24;
+const SESSIONS_PER_PAGE = 120;
+const RECONNECT_MS = 5000;
+
+interface SessionFilters {
+  readonly query: string;
+  readonly harness: string;
+  readonly actor: string;
+  readonly repo: string;
+  readonly onlyErrors: boolean;
+  readonly onlySubAgents: boolean;
+}
+
+type Unfolded = ReadonlyMap<string, ReadonlyArray<ListedSession>>;
+
+interface SessionRow {
+  readonly key: string;
+  readonly session: ListedSession;
+  readonly depth: number;
+}
+
+function inFamilyOrder(
+  topUid: string,
+  below: ReadonlyArray<ListedSession>,
+): ReadonlyArray<SessionRow> {
+  const uids = new Set(below.map((s) => s.session_uid));
+  const childrenOf = new Map<string, ListedSession[]>();
+  for (const s of [...below].sort((a, b) => a.started_at.localeCompare(b.started_at))) {
+    const parent = s.parent_session_uid;
+    const under = parent && uids.has(parent) ? parent : topUid;
+    childrenOf.set(under, [...(childrenOf.get(under) ?? []), s]);
+  }
+  const rows: SessionRow[] = [];
+  const add = (parent: string, depth: number) => {
+    const children = childrenOf.get(parent) ?? [];
+    childrenOf.delete(parent);
+    for (const session of children) {
+      rows.push({ key: `${topUid}/${session.session_uid}`, session, depth });
+      add(session.session_uid, depth + 1);
+    }
+  };
+  add(topUid, 1);
+  return rows;
+}
+
+function indentClass(depth: number): string {
+  return depth > 0 ? `sub-${Math.min(depth, 3)}` : "";
+}
+
+function subAgentsText(count: number): string {
+  return `${count.toLocaleString()} sub-agent${count === 1 ? "" : "s"}`;
+}
+
+function nameOf(s: SessionSummary): string {
+  return s.title || s.external_session_id;
+}
+
+function Chevron({ open }: { readonly open: boolean }) {
+  return (
+    <svg className="chevron" viewBox="0 0 8 8" width="8" height="8" aria-hidden="true">
+      <path d={open ? "M1 2.5 4 5.5 7 2.5" : "M2.5 1 5.5 4 2.5 7"} />
+    </svg>
+  );
+}
+
+interface SessionListSnapshot {
+  readonly search: string;
+  readonly sessions: ReadonlyArray<ListedSession>;
+  readonly unfolded: Unfolded;
+  readonly counts: Counted | null;
+  readonly nextOffset: number;
+  readonly hasMore: boolean;
+  readonly selectedIdx: number;
+  readonly scrollY: number;
+}
+
+function filtersFromSearch(search: string): SessionFilters {
+  const params = new URLSearchParams(search);
+  return {
+    query: params.get("q") ?? "",
+    harness: params.get("harness") ?? "",
+    actor: params.get("actor") ?? "",
+    repo: params.get("repo") ?? "",
+    onlyErrors: params.get("has_error") === "true",
+    onlySubAgents: params.get("kind") === "subagents",
+  };
+}
+
+function filtersToParams(f: SessionFilters): URLSearchParams {
+  const params = new URLSearchParams();
+  if (f.query.trim()) params.set("q", f.query.trim());
+  if (f.harness) params.set("harness", f.harness);
+  if (f.actor.trim()) params.set("actor", f.actor.trim().replace(/^@/, ""));
+  if (f.repo.trim()) params.set("repo", f.repo.trim());
+  if (f.onlyErrors) params.set("has_error", "true");
+  if (f.onlySubAgents) params.set("kind", "subagents");
+  return params;
+}
+
+function kindShown(f: SessionFilters): SessionKind {
+  if (f.onlySubAgents) return "subagents";
+  return f.query.trim() ? "any" : "main";
+}
+
+function sumCounts(
+  a: ReadonlyArray<readonly [string, number]>,
+  b: ReadonlyArray<readonly [string, number]>,
+): ReadonlyArray<readonly [string, number]> {
+  const sums = new Map(a);
+  for (const [name, n] of b) sums.set(name, (sums.get(name) ?? 0) + n);
+  return [...sums].sort((x, y) => y[1] - x[1]);
+}
+
+interface Counted extends SessionCounts {
+  readonly kind: SessionKind;
+  readonly query: string;
+}
+
+function countsOf(counts: Counted | null): KindCounts {
+  if (!counts) return { total: 0, with_errors: 0, by_actor: [], by_harness: [], by_repo: [] };
+  const { kind, main, sub_agents: sub } = counts;
+  if (kind === "main") return main;
+  if (kind === "subagents") return sub;
+  return {
+    total: main.total + sub.total,
+    with_errors: main.with_errors + sub.with_errors,
+    by_actor: sumCounts(main.by_actor, sub.by_actor),
+    by_harness: sumCounts(main.by_harness, sub.by_harness),
+    by_repo: sumCounts(main.by_repo, sub.by_repo),
+  };
+}
+
+function errorText(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
+function useReconnect(
+  offline: boolean,
+  setOffline: (offline: boolean) => void,
+  retry: () => void,
+) {
+  useEffect(() => {
+    if (!offline) return;
+    let stopped = false;
+    let timer = 0;
+    const wait = () => {
+      timer = window.setTimeout(() => void check(), RECONNECT_MS);
+    };
+    const check = async () => {
+      const reachable = await fetchMe().then(
+        () => true,
+        (err: unknown) => !isUnreachable(err),
+      );
+      if (stopped) return;
+      if (reachable) {
+        setOffline(false);
+        retry();
+      } else {
+        wait();
+      }
+    };
+    wait();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [offline, setOffline, retry]);
+}
+
+function isShortcutChord(ev: KeyboardEvent): boolean {
+  return ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey;
+}
+
+function dropButtonFocus() {
+  const el = document.activeElement;
+  if (el instanceof HTMLElement && el !== document.body) el.blur();
+}
+
+function focusTakesEnter(): boolean {
+  return document.activeElement?.closest("button, a, [role=button]") != null;
+}
+
+function ExportLink({
+  className = "btn",
+  href,
+  onProblem,
+  children,
+}: {
+  readonly className?: string;
+  readonly href: string;
+  readonly onProblem: (message: string | null) => void;
+  readonly children: ReactNode;
+}) {
+  const onClick = (ev: ReactMouseEvent) => {
+    if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+    ev.preventDefault();
+    onProblem(null);
+    void fetchMe()
+      .then(() => window.location.assign(href))
+      .catch((err) => onProblem(errorText(err, "Export failed.")));
+  };
+  return (
+    <a className={className} href={href} onClick={onClick}>
+      {children}
+    </a>
+  );
+}
+
+function parseLocation(pathname: string): Route {
+  if (pathname === "/login") return { kind: "login" };
+  if (pathname === "/failures") return { kind: "failures" };
+  if (pathname === "/settings/admin") return { kind: "admin" };
+  if (pathname.startsWith("/session/")) {
+    const uid = decodeURIComponent(pathname.slice("/session/".length));
+    if (uid.length > 0) return { kind: "session", uid };
+  }
+  return { kind: "sessions" };
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // why: fall back to textarea selection when Clipboard API is blocked on plain-HTTP VPC origins
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.className = "sr-copy-buf";
+  document.body.appendChild(ta);
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  ta.focus();
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(ta);
+    prevFocus?.focus();
+  }
+  return ok;
+}
+
+function renderRedactedText(text: string): ReactNode {
+  const parts = text.split(/(\[REDACTED:[a-z0-9_]+[:#][0-9a-f]{4,16}\])/g);
+  return parts.map((part, idx) =>
+    /^\[REDACTED:[a-z0-9_]+[:#][0-9a-f]{4,16}\]$/.test(part) ? (
+      <span key={idx} className="redact-pill">
+        {part}
+      </span>
+    ) : (
+      <span key={idx}>{part}</span>
+    ),
+  );
+}
+
+function computeCachePct(s: SessionSummary): number | null {
+  const denom = s.input_tokens + s.cache_read_tokens;
+  if (denom <= 0) return null;
+  return Math.round((s.cache_read_tokens / denom) * 100);
+}
+
+function formatCachePct(s: SessionSummary): string {
+  const pct = computeCachePct(s);
+  return pct === null ? "-" : `${pct}%`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function shortRepo(slug: string | null): string {
+  if (!slug) return "-";
+  const withoutScheme = slug.startsWith("https://")
+    ? slug.slice(8)
+    : slug.startsWith("http://")
+      ? slug.slice(7)
+      : slug;
+  return withoutScheme.startsWith("github.com/") ? withoutScheme.slice(11) : withoutScheme;
+}
+
+function formatRelativeAge(iso: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso.slice(0, 10);
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  return `${Math.floor(diffHr / 24)}d`;
+}
+
+function formatDurationMs(ms: number): string {
+  if (ms <= 0) return "0s";
+  if (ms < 999.5) return `${Math.max(1, Math.round(ms))}ms`;
+  if (ms < 9950) return `${(ms / 1000).toFixed(1)}s`;
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+}
+
+function extractRawDurationMs(rawJson: string | null): number | null {
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as { readonly duration_ms?: unknown };
+    if (typeof parsed.duration_ms === "number" && Number.isFinite(parsed.duration_ms) && parsed.duration_ms >= 0) {
+      return parsed.duration_ms;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function formatPrettyJson(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+type JsonPart = Readonly<Record<string, unknown>>;
+
+function jsonPart(value: unknown): JsonPart {
+  return typeof value === "object" && value !== null ? (value as JsonPart) : {};
+}
+
+function textsIn(content: unknown): string | null {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  const texts = content.map((c) => jsonPart(c).text).filter((t) => typeof t === "string" && t !== "");
+  return texts.length > 0 ? texts.join("\n") : null;
+}
+
+const CUT_AFTER_CHARS = 512;
+
+// why: only these two readers keep the start of a tool's output, and one step for all of an entry
+function wholeText(ev: StoredEvent, harness: string): string {
+  const isCut =
+    (harness === "claude-code" || harness === "codex") &&
+    ev.event_kind === "tool_result" &&
+    ev.text_body.length > CUT_AFTER_CHARS &&
+    ev.text_body.includes("…");
+  if (!isCut || !ev.raw_verbatim_json) return ev.text_body;
+  try {
+    const raw = jsonPart(JSON.parse(ev.raw_verbatim_json));
+    const blocks = jsonPart(raw.message).content;
+    if (!Array.isArray(blocks)) return textsIn(jsonPart(raw.payload).output) || ev.text_body;
+    const parts = blocks.map((b) => {
+      const { type, content, text } = jsonPart(b);
+      return type === "tool_result" ? textsIn(content) : type === "text" ? textsIn(text) : null;
+    });
+    return parts.includes(null) ? ev.text_body : parts.join("\n") || ev.text_body;
+  } catch {
+    return ev.text_body;
+  }
+}
+
+function isEmptyRecord(ev: StoredEvent): boolean {
+  return (
+    ev.event_kind === "meta" &&
+    !ev.text_body.trim() &&
+    !ev.tool_name &&
+    !ev.error_summary
+  );
+}
+
+function emptyRecordsHidden(count: number): string {
+  return `${count.toLocaleString()} empty record${count === 1 ? "" : "s"} hidden`;
+}
+
+function buildWaterfallSpans(events: ReadonlyArray<StoredEvent>): {
+  readonly spans: ReadonlyArray<ComputedSpan>;
+  readonly totalMs: number;
+} {
+  if (events.length === 0) {
+    return { spans: [], totalMs: 0 };
+  }
+  const parsedTs = events.map((ev) => Date.parse(ev.occurred_at));
+  const firstValid = parsedTs.find((t) => !Number.isNaN(t)) ?? 0;
+  const rawOffsets = parsedTs.map((t, i) =>
+    Number.isNaN(t) ? i * 1000 : Math.max(0, t - firstValid),
+  );
+  const maxRawOffset = rawOffsets[rawOffsets.length - 1] ?? 0;
+  const useSequenceFallback = maxRawOffset <= 0 && events.length > 1;
+
+  const offsets = useSequenceFallback
+    ? events.map((_, i) => i * 1000)
+    : rawOffsets;
+
+  const durations = events.map((ev, i) => {
+    const fromRaw = extractRawDurationMs(ev.raw_verbatim_json);
+    if (fromRaw !== null) return Math.max(10, fromRaw);
+    const nextOff = offsets[i + 1];
+    const curOff = offsets[i] ?? 0;
+    if (nextOff !== undefined && nextOff > curOff) {
+      return Math.max(20, Math.min(nextOff - curOff, 60000));
+    }
+    return 400;
+  });
+
+  let totalMs = 0;
+  for (let i = 0; i < events.length; i += 1) {
+    const end = (offsets[i] ?? 0) + (durations[i] ?? 0);
+    if (end > totalMs) totalMs = end;
+  }
+  const safeTotal = Math.max(totalMs, 100);
+
+  const spans: ComputedSpan[] = events.map((ev, index) => {
+    const off = offsets[index] ?? 0;
+    const dur = durations[index] ?? 0;
+    const isErr = ev.tool_status === "error" || Boolean(ev.error_summary);
+    const isTool = Boolean(ev.tool_name) || ev.role === "tool" || ev.event_kind.includes("tool");
+    const isEmpty = isEmptyRecord(ev);
+    const isUser = !isEmpty && (ev.role === "user" || ev.event_kind === "user_msg");
+
+    let kindLabel = (ev.role ?? ev.event_kind).toUpperCase();
+    let kindTone: ComputedSpan["kindTone"] = "asst";
+    let barTone: ComputedSpan["barTone"] = "asst";
+
+    if (isErr) {
+      kindLabel = ev.tool_name ? `ERR ${ev.tool_name}` : "ERROR";
+      kindTone = "err";
+      barTone = "err";
+    } else if (isTool) {
+      kindLabel = ev.tool_name ? `TOOL ${ev.tool_name}` : "TOOL";
+      kindTone = "tool";
+      barTone = ev.tool_status === "ok" && ev.tool_name === "bash" ? "ok" : "tool";
+    } else if (isUser) {
+      kindLabel = "USER";
+      kindTone = "user";
+      barTone = "user";
+    } else if (ev.event_kind === "meta") {
+      kindLabel = "META";
+      kindTone = "meta";
+      barTone = "meta";
+    } else {
+      kindLabel = ev.event_kind === "thinking" ? "THINK" : "ASST";
+      kindTone = "asst";
+      barTone = "asst";
+    }
+
+    const startUnit = Math.max(0, Math.min(992, (off / safeTotal) * 1000));
+    const widthUnit = Math.max(6, Math.min(1000 - startUnit, (dur / safeTotal) * 1000));
+    const nothingSaid = isEmpty ? (ev.role ?? "empty record") : ev.event_kind;
+    const firstLine = (ev.error_summary || ev.text_body.trim() || nothingSaid)
+      .replace(/\s+/g, " ")
+      .trim();
+
+    return {
+      event: ev,
+      index,
+      offsetMs: off,
+      durationMs: dur,
+      startUnit,
+      widthUnit,
+      kindLabel,
+      kindTone,
+      barTone,
+      summary: firstLine,
+    };
+  });
+
+  return { spans, totalMs };
+}
+
+function buildMinimapSlots(
+  spans: ReadonlyArray<ComputedSpan>,
+  selectedUid: string | null,
+): ReadonlyArray<MinimapSlot> {
+  if (spans.length === 0) return [];
+  const maxBuckets = 240;
+  const bucketCount = Math.min(spans.length, maxBuckets);
+  const slotWidth = 1000 / bucketCount;
+  const slots: MinimapSlot[] = [];
+
+  for (let b = 0; b < bucketCount; b += 1) {
+    const startIdx = Math.floor((b * spans.length) / bucketCount);
+    const endIdx = Math.max(startIdx + 1, Math.floor(((b + 1) * spans.length) / bucketCount));
+    let chosen = spans[startIdx]!;
+    let hasRedaction = false;
+    let selected = false;
+
+    for (let i = startIdx; i < endIdx; i += 1) {
+      const candidate = spans[i]!;
+      if (candidate.event.redaction_count > 0) hasRedaction = true;
+      if (candidate.event.event_uid === selectedUid) {
+        selected = true;
+        chosen = candidate;
+      } else if (!selected && candidate.barTone === "err" && chosen.barTone !== "err") {
+        chosen = candidate;
+      }
+    }
+
+    slots.push({
+      key: `${b}-${chosen.event.event_uid}`,
+      x: b * slotWidth,
+      width: Math.max(2, slotWidth - (bucketCount > 80 ? 0.5 : 1.5)),
+      tone: chosen.barTone,
+      hasRedaction,
+      selected,
+      span: chosen,
+      count: endIdx - startIdx,
+    });
+  }
+  return slots;
+}
+
+export const SIGNED_OUT_KEY = "tapekeep-signed-out";
+
+export function App() {
+  const [route, setRoute] = useState<Route>(() => parseLocation(window.location.pathname));
+  const [me, setMe] = useState<PrincipalInfo | null>(null);
+  const [stats, setStats] = useState<ArchiveStats | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [expired, setExpired] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const listSnapshot = useRef<SessionListSnapshot | null>(null);
+  const restoreList = useRef(false);
+  const lastPerson = useRef<string | null>(null);
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    const saved = window.localStorage.getItem("tapekeep-console-theme");
+    if (saved === "light" || saved === "dark") return saved;
+    return "light";
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    window.localStorage.setItem("tapekeep-console-theme", theme);
+  }, [theme]);
+
+  const navigate = useCallback((path: string) => {
+    const target = new URL(path, window.location.origin);
+    if (window.location.pathname !== target.pathname) {
+      window.history.pushState({}, "", path);
+    }
+    restoreList.current = false;
+    setNotice(null);
+    setRoute(parseLocation(target.pathname));
+  }, []);
+
+  useEffect(() => {
+    setSignInExpiredHandler(() => {
+      setExpired(true);
+      setMe(null);
+    });
+    return () => setSignInExpiredHandler(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => {
+      restoreList.current = true;
+      setNotice(null);
+      setRoute(parseLocation(window.location.pathname));
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const refreshStats = useCallback(async () => {
+    try {
+      setStats(await fetchStats());
+    } catch {
+      setStats(null);
+    }
+  }, []);
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      const info = await fetchMe();
+      // why: after an expired sign-in somebody else may sign in in this tab, and the kept list shows private titles
+      if (lastPerson.current !== info.actor_handle) {
+        listSnapshot.current = null;
+        setStats(null);
+      }
+      lastPerson.current = info.actor_handle;
+      setMe(info);
+      setExpired(false);
+      void refreshStats();
+    } catch {
+      setExpired(false);
+      setMe(null);
+      setStats(null);
+      if (window.location.pathname !== "/login") {
+        window.history.replaceState({}, "", "/login");
+        setRoute({ kind: "login" });
+      }
+    } finally {
+      setAuthChecked(true);
+    }
+  }, [refreshStats]);
+
+  useEffect(() => {
+    void refreshAuth();
+  }, [refreshAuth]);
+
+  const handleOpenSession = useCallback(
+    (uid: string) => navigate(`/session/${encodeURIComponent(uid)}`),
+    [navigate],
+  );
+
+  const handleBackToSessions = useCallback(() => {
+    navigate(`/sessions${listSnapshot.current?.search ?? ""}`);
+    restoreList.current = true;
+  }, [navigate]);
+
+  const handleLeaveList = useCallback((snapshot: SessionListSnapshot) => {
+    listSnapshot.current = snapshot;
+  }, []);
+
+  const handleListRefreshed = useCallback(() => {
+    listSnapshot.current = null;
+    void refreshStats();
+  }, [refreshStats]);
+
+  const handleLogout = async () => {
+    try {
+      await logoutSession();
+    } catch (err) {
+      setNotice(errorText(err, "Sign out failed. You are still signed in."));
+      return;
+    }
+    listSnapshot.current = null;
+    setMe(null);
+    setStats(null);
+    navigate("/login");
+    // why: this fails when the browser's storage is full, so this page has to be cleared before it
+    window.localStorage.setItem(SIGNED_OUT_KEY, String(Date.now()));
+  };
+
+  const overallCachePct = useMemo(() => {
+    if (!stats) return "-";
+    const denom = stats.total_input_tokens + stats.total_cache_read_tokens;
+    return denom > 0 ? `${Math.round((stats.total_cache_read_tokens / denom) * 100)}%` : "-";
+  }, [stats]);
+
+  if (!authChecked) {
+    return (
+      <div className="boot-screen">
+        <div className="empty-state">Loading Tapekeep archive console...</div>
+      </div>
+    );
+  }
+
+  if (!me || route.kind === "login") {
+    return (
+      <LoginView
+        theme={theme}
+        onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+        expired={expired}
+        onLoggedIn={async () => {
+          await refreshAuth();
+          if (parseLocation(window.location.pathname).kind === "login") navigate("/sessions");
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="app-root">
+      <header className="topbar">
+        <div className="topbar-left">
+          <span className="brand-mark">
+            <img
+              src="/assets/mark.svg"
+              alt=""
+              width="22"
+              height="22"
+              className="brand-icon brand-icon-light"
+            />
+            <img
+              src="/assets/mark-dark.svg"
+              alt=""
+              width="22"
+              height="22"
+              className="brand-icon brand-icon-dark"
+            />
+            tapekeep
+          </span>
+          <button
+            type="button"
+            className="nav-tab"
+            aria-current={route.kind === "sessions" || route.kind === "session" ? "page" : undefined}
+            onClick={() => navigate("/sessions")}
+          >
+            Sessions
+          </button>
+          <button
+            type="button"
+            className="nav-tab"
+            aria-current={route.kind === "failures" ? "page" : undefined}
+            onClick={() => navigate("/failures")}
+          >
+            Failures
+          </button>
+          {me.can_manage ? (
+            <button
+              type="button"
+              className="nav-tab"
+              aria-current={route.kind === "admin" ? "page" : undefined}
+              onClick={() => navigate("/settings/admin")}
+            >
+              Admin
+            </button>
+          ) : null}
+        </div>
+        <div className="topbar-right">
+          {stats ? (
+            <div className="kpi-ticker" aria-label="Archive summary metrics">
+              <span>
+                <strong>{stats.session_count.toLocaleString()}</strong> sess
+              </span>
+              <span>
+                <strong>{stats.event_count.toLocaleString()}</strong> ev
+              </span>
+              <span>
+                <strong>{overallCachePct}</strong> cache
+              </span>
+              <span className={stats.error_count > 0 ? "kpi-err" : undefined}>
+                <strong>{stats.error_count.toLocaleString()}</strong> err
+              </span>
+              <span>
+                <strong>{formatBytes(stats.total_raw_compressed_bytes)}</strong> zstd
+              </span>
+            </div>
+          ) : null}
+          <span className="tb-meta">
+            {me.actor_handle} ({me.role})
+          </span>
+          <span className="tb-meta">{me.backend}</span>
+          <button
+            type="button"
+            className="tb-action"
+            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+          >
+            {theme === "dark" ? "Light" : "Dark"}
+          </button>
+          <button type="button" className="tb-action" onClick={() => void handleLogout()}>
+            Sign out
+          </button>
+        </div>
+      </header>
+
+      <main className="app-main">
+        {notice ? (
+          <div className="alert alert-danger" role="alert">
+            {notice}
+          </div>
+        ) : null}
+        {route.kind === "sessions" ? (
+          <SessionsView
+            onOpen={handleOpenSession}
+            onRefreshed={handleListRefreshed}
+            restored={restoreList.current ? listSnapshot.current : null}
+            onLeave={handleLeaveList}
+            onProblem={setNotice}
+          />
+        ) : null}
+        {route.kind === "session" ? (
+          <SessionDetailView
+            key={route.uid}
+            uid={route.uid}
+            onOpen={handleOpenSession}
+            onBack={handleBackToSessions}
+            onProblem={setNotice}
+          />
+        ) : null}
+        {route.kind === "failures" ? (
+          <div className="shell-stage">
+            <div className="shell-tracks" aria-hidden="true">
+              <div className="shell-track shell-track-left" />
+              <div className="shell-track shell-track-right" />
+            </div>
+            <div className="shell">
+              <FailuresView onProblem={setNotice} />
+            </div>
+          </div>
+        ) : null}
+        {route.kind === "admin" ? (
+          <div className="shell-stage">
+            <div className="shell-tracks" aria-hidden="true">
+              <div className="shell-track shell-track-left" />
+              <div className="shell-track shell-track-right" />
+            </div>
+            <div className="shell">
+              <AdminView />
+            </div>
+          </div>
+        ) : null}
+      </main>
+    </div>
+  );
+}
+
+function LoginView({
+  theme,
+  expired,
+  onToggleTheme,
+  onLoggedIn,
+}: {
+  readonly theme: "light" | "dark";
+  readonly expired: boolean;
+  readonly onToggleTheme: () => void;
+  readonly onLoggedIn: () => Promise<void>;
+}) {
+  const [handle, setHandle] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [error, setError] = useState<string | null>(
+    expired ? "Your sign-in has expired. Sign in again to carry on where you were." : null,
+  );
+  const [busy, setBusy] = useState(false);
+
+  const onSubmit = async (ev: FormEvent) => {
+    ev.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      await loginWithPassword(handle.trim(), password);
+      await onLoggedIn();
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setError(err.hint ? `${err.message} ${err.hint}` : err.message);
+      } else {
+        setError("Sign in failed. Verify tapekeepd is running.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="login-page">
+      <div className="login-tracks" aria-hidden="true">
+        <div className="login-track login-track-left" />
+        <div className="login-track login-track-right" />
+      </div>
+
+      <header className="login-header">
+        <div className="login-wrap login-header-inner">
+          <div className="login-brand">
+            <img
+              src="/assets/mark.svg"
+              alt=""
+              width="26"
+              height="26"
+              className="brand-icon brand-icon-lg brand-icon-light"
+            />
+            <img
+              src="/assets/mark-dark.svg"
+              alt=""
+              width="26"
+              height="26"
+              className="brand-icon brand-icon-lg brand-icon-dark"
+            />
+            <span className="login-brand-name">tapekeep</span>
+            <span className="badge badge-accent">Archive Console</span>
+          </div>
+          <div className="login-header-actions">
+            <span className="login-status-pill">
+              <span className="status-dot" aria-hidden="true" />
+              Local &amp; VPC Vault
+            </span>
+            <button
+              type="button"
+              className="login-theme-btn"
+              onClick={onToggleTheme}
+              aria-label="Toggle light or dark theme"
+            >
+              {theme === "dark" ? "Light" : "Dark"}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div className="login-seam" aria-hidden="true">
+        <div className="login-wrap login-seam-inner" />
+      </div>
+
+      <main className="login-main">
+        <div className="login-wrap login-grid">
+          <section className="login-showcase" aria-label="Tapekeep archive overview">
+            <div className="login-showcase-top">
+              <div className="login-hero-mark" aria-hidden="true">
+                <img
+                  src="/assets/mark.svg"
+                  alt=""
+                  width="36"
+                  height="36"
+                  className="brand-icon-xl brand-icon-light"
+                />
+                <img
+                  src="/assets/mark-dark.svg"
+                  alt=""
+                  width="36"
+                  height="36"
+                  className="brand-icon-xl brand-icon-dark"
+                />
+              </div>
+              <h1 className="login-title">
+                Welcome back to your <span className="login-title-accent">trace vault.</span>
+              </h1>
+              <p className="login-lead">
+                Search, inspect, and export redacted coding-agent sessions from Claude Code, Codex,
+                Cursor, GitHub Copilot, Gemini CLI, OpenCode, Cline/Roo/Kilo, Amp, Goose, and Pi in
+                one place.
+              </p>
+
+              <div className="login-spec-card">
+                <div className="login-spec-head">
+                  <span>VAULT PIPELINE</span>
+                  <span className="login-spec-ok">CLIENT-SIDE REDACTED</span>
+                </div>
+                <div className="login-spec-rows">
+                  <div className="login-spec-row">
+                    <span className="login-spec-num">01</span>
+                    <span className="login-spec-key">Redaction</span>
+                    <span className="login-spec-val">Secrets scrubbed on laptops before upload</span>
+                  </div>
+                  <div className="login-spec-row">
+                    <span className="login-spec-num">02</span>
+                    <span className="login-spec-key">Storage</span>
+                    <span className="login-spec-val">SQLite WAL / PostgreSQL + raw zstd vault</span>
+                  </div>
+                  <div className="login-spec-row">
+                    <span className="login-spec-num">03</span>
+                    <span className="login-spec-key">Exports</span>
+                    <span className="login-spec-val">Parquet, JSONL, Eval cases, and MCP read-only</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="login-meta-rail">
+              <div className="login-meta-cell">
+                <span>Auth</span>
+                <strong>Argon2id + HttpOnly</strong>
+              </div>
+              <div className="login-meta-cell">
+                <span>Audit</span>
+                <strong>Sign-ins, tokens, exports</strong>
+              </div>
+              <div className="login-meta-cell">
+                <span>License</span>
+                <strong>Apache-2.0 OSS</strong>
+              </div>
+            </div>
+          </section>
+
+          <section className="login-panel" aria-label="Operator sign in">
+            <div className="login-panel-inner">
+              <div className="login-panel-head">
+                <h2 className="login-form-title">Sign in to console</h2>
+                <p className="login-form-sub">
+                  Use your local or team operator handle and password.
+                </p>
+              </div>
+
+              {error ? (
+                <div className="alert alert-danger" role="alert">
+                  {error}
+                </div>
+              ) : null}
+
+              <form
+                method="POST"
+                action="/login"
+                className="login-form"
+                onSubmit={(e) => void onSubmit(e)}
+              >
+                <label className="field-label">
+                  <span>Operator handle</span>
+                  <input
+                    className="input login-input"
+                    name="handle"
+                    placeholder="e.g. demo or kwalsh"
+                    value={handle}
+                    onChange={(e) => setHandle(e.target.value)}
+                    autoComplete="username"
+                    autoFocus
+                    required
+                  />
+                </label>
+
+                <label className="field-label">
+                  <span>Password</span>
+                  <div className="password-wrap">
+                    <input
+                      className="input login-input password-input"
+                      type={showPassword ? "text" : "password"}
+                      name="password"
+                      placeholder="Enter operator password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      autoComplete="current-password"
+                      required
+                    />
+                    <button
+                      type="button"
+                      className="password-toggle"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                    >
+                      {showPassword ? "Hide" : "Show"}
+                    </button>
+                  </div>
+                </label>
+
+                <button type="submit" className="btn btn-primary login-submit" disabled={busy}>
+                  {busy ? "Signing in..." : "Sign in to archive"}
+                </button>
+              </form>
+
+              <div className="login-recovery">
+                <div className="login-recovery-title">Locked out or rotating credentials?</div>
+                <pre className="login-recovery-cmd">
+                  <code>
+                    tapekeepd --db ~/.local/state/tapekeep/local-archive.db reset-password{" "}
+                    <span>--handle &lt;name&gt;</span> <span>--password &lt;new&gt;</span>
+                  </code>
+                </pre>
+                <p className="login-recovery-note">
+                  Run it on the machine that holds the archive. That path is the one{" "}
+                  <code>tapekeep up</code> uses; a team server has its own <code>--db</code> path or{" "}
+                  <code>--postgres-url</code>.
+                </p>
+                <p className="login-recovery-note">
+                  Connecting a developer laptop or CI runner? Use a scoped ingest token with{" "}
+                  <code>tapekeep connect</code>.
+                </p>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <div className="login-seam" aria-hidden="true">
+        <div className="login-wrap login-seam-inner" />
+      </div>
+
+      <footer className="login-footer">
+        <div className="login-wrap login-footer-inner">
+          <span>Tapekeep Archive Console</span>
+          <div className="login-footer-links">
+            <span>Zero unredacted bytes leave developer machines</span>
+            <a href="https://tapekeep.dev/docs" rel="noopener noreferrer">
+              Docs
+            </a>
+            <a href="https://tapekeep.dev" rel="noopener noreferrer">
+              tapekeep.dev
+            </a>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+interface RowActions {
+  readonly open: (uid: string, idx: number) => void;
+  readonly fold: (uid: string, idx: number, open: boolean) => void;
+}
+
+// why: a chat can unfold thousands of rows, and a key press must not draw all of them again
+const SessionListRow = memo(function SessionListRow({
+  session: s,
+  depth,
+  idx,
+  selected,
+  unfolded,
+  actions,
+  onActor,
+}: {
+  readonly session: ListedSession;
+  readonly depth: number;
+  readonly idx: number;
+  readonly selected: boolean;
+  readonly unfolded: boolean;
+  readonly actions: { readonly current: RowActions };
+  readonly onActor: (handle: string) => void;
+}) {
+  const cachePct = computeCachePct(s);
+  const chat = depth === 0 ? s.parents[0] : undefined;
+  const foldable = depth === 0 && s.sub_agents > 0;
+  const inFamily = foldable || depth > 0 || chat !== undefined;
+  return (
+    <tr
+      data-selected={selected ? "true" : "false"}
+      onClick={() => actions.current.open(s.session_uid, idx)}
+    >
+      <td title={`${s.title || s.external_session_id} (${s.visibility})`}>
+        <span className={inFamily ? `sess-cell ${indentClass(depth)}` : undefined}>
+          <span
+            className={
+              s.error_count > 0 ? "status-dot status-dot-err" : "status-dot"
+            }
+          />
+          <span className="sess-title">{nameOf(s)}</span>
+          {chat ? (
+            <span className="sess-model sess-chat" title={chat.title}>
+              in {chat.title}
+            </span>
+          ) : s.primary_model ? (
+            <span className={foldable ? "sess-model sess-model-wide" : "sess-model"}>
+              {s.primary_model}
+            </span>
+          ) : null}
+          {foldable ? (
+            <button
+              type="button"
+              className="dev-link sess-subs"
+              aria-expanded={unfolded}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                actions.current.fold(s.session_uid, idx, !unfolded);
+              }}
+            >
+              {subAgentsText(s.sub_agents)}
+              {s.sub_agent_errors > 0 ? (
+                <span className="sub-err">
+                  {s.sub_agent_errors.toLocaleString()} err
+                </span>
+              ) : null}
+              <Chevron open={unfolded} />
+            </button>
+          ) : null}
+        </span>
+      </td>
+      <td>
+        <button
+          type="button"
+          className="dev-link"
+          onClick={(ev) => {
+            ev.stopPropagation();
+            onActor(s.actor_handle);
+          }}
+          title={`Filter sessions by @${s.actor_handle}`}
+        >
+          @{s.actor_handle}
+        </button>
+      </td>
+      <td>
+        <span className="badge">{s.harness}</span>
+      </td>
+      <td className="mono muted" title={s.repo_slug ?? "-"}>
+        {shortRepo(s.repo_slug)}
+      </td>
+      <td className="num-cell">{s.event_count}</td>
+      <td>
+        <span className="cache-inline">
+          {cachePct !== null ? (
+            <svg
+              className="cache-svg"
+              viewBox="0 0 100 6"
+              width="34"
+              height="6"
+              aria-hidden="true"
+            >
+              <rect className="cache-track" x="0" y="0" width="100" height="6" rx="2" />
+              <rect
+                className="cache-fill"
+                x="0"
+                y="0"
+                width={cachePct}
+                height="6"
+                rx="2"
+              />
+            </svg>
+          ) : null}
+          <span>{formatCachePct(s)}</span>
+        </span>
+      </td>
+      <td className="num-cell">
+        {s.error_count > 0 ? (
+          <span className="badge badge-danger">{s.error_count}</span>
+        ) : (
+          <span className="muted">0</span>
+        )}
+      </td>
+      <td className="num-cell muted" title={s.ended_at}>
+        {formatRelativeAge(s.ended_at)}
+      </td>
+    </tr>
+  );
+});
+
+function SessionsView({
+  onOpen,
+  onRefreshed,
+  restored,
+  onLeave,
+  onProblem,
+}: {
+  readonly onOpen: (uid: string) => void;
+  readonly onRefreshed: () => void;
+  readonly restored: SessionListSnapshot | null;
+  readonly onLeave: (snapshot: SessionListSnapshot) => void;
+  readonly onProblem: (message: string | null) => void;
+}) {
+  const [initial] = useState(() => filtersFromSearch(window.location.search));
+  const [snapshot] = useState(() =>
+    restored && restored.search === window.location.search ? restored : null,
+  );
+  const [sessions, setSessions] = useState(snapshot?.sessions ?? []);
+  const [unfolded, setUnfolded] = useState<Unfolded>(snapshot?.unfolded ?? new Map());
+  const [counts, setCounts] = useState(snapshot?.counts ?? null);
+  const [nextOffset, setNextOffset] = useState(snapshot?.nextOffset ?? 0);
+  const [hasMore, setHasMore] = useState(snapshot?.hasMore ?? false);
+  const [query, setQuery] = useState(initial.query);
+  const [harness, setHarness] = useState(initial.harness);
+  const [actor, setActor] = useState(initial.actor);
+  const [repo, setRepo] = useState(initial.repo);
+  const [onlyErrors, setOnlyErrors] = useState(initial.onlyErrors);
+  const [onlySubAgents, setOnlySubAgents] = useState(initial.onlySubAgents);
+  const [selectedIdx, setSelectedIdx] = useState(snapshot?.selectedIdx ?? 0);
+  const [loading, setLoading] = useState(snapshot === null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const tableRef = useRef<HTMLDivElement>(null);
+  const pending = useRef<AbortController | null>(null);
+  const skipFirstLoad = useRef(snapshot !== null);
+
+  const filterParams = useMemo(
+    () => filtersToParams({ query, harness, actor, repo, onlyErrors, onlySubAgents }),
+    [query, harness, actor, repo, onlyErrors, onlySubAgents],
+  );
+  const qs = filterParams.toString();
+  const hasFilters = qs !== "";
+
+  const load = useCallback(
+    async (offset = 0, quiet = false) => {
+      pending.current?.abort();
+      const request = new AbortController();
+      pending.current = request;
+      const more = offset > 0;
+      setLoading(!more && !quiet);
+      setLoadingMore(more);
+      if (!quiet) setError(null);
+      try {
+        const f = filtersFromSearch(qs);
+        const kind = kindShown(f);
+        const list = fetchSessions(
+          {
+            kind,
+            query: f.query,
+            harness: f.harness,
+            actor: f.actor,
+            repo: f.repo,
+            hasError: f.onlyErrors,
+            limit: SESSIONS_PER_PAGE + 1,
+            offset,
+          },
+          request.signal,
+        );
+        const counting = more ? null : fetchSessionCounts(f.query, request.signal);
+        counting?.catch(() => undefined);
+        const page = await list;
+        if (request.signal.aborted) return;
+        const rows = page.slice(0, SESSIONS_PER_PAGE);
+        const pageHasMore = page.length > SESSIONS_PER_PAGE;
+        const append = (prev: ReadonlyArray<ListedSession>) => {
+          if (!more) return rows;
+          const seen = new Set(prev.map((s) => s.session_uid));
+          return [...prev, ...rows.filter((s) => !seen.has(s.session_uid))];
+        };
+        setSessions(append);
+        setCounts((known) => (known?.query === f.query ? { ...known, kind } : known));
+        setHasMore(pageHasMore);
+        setNextOffset(offset + rows.length);
+        if (!more) {
+          setSelectedIdx(0);
+          setUnfolded(new Map());
+          onRefreshed();
+        }
+        setLoading(false);
+        const fresh = await counting;
+        if (request.signal.aborted) return;
+        if (fresh) setCounts({ ...fresh, kind, query: f.query });
+        setError(null);
+        setOffline(false);
+      } catch (err) {
+        if (request.signal.aborted || isAbort(err)) return;
+        setError(errorText(err, "Failed to load sessions."));
+        setOffline(isUnreachable(err));
+      } finally {
+        if (pending.current === request) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [qs, onRefreshed],
+  );
+
+  const loadMore = useCallback(() => {
+    if (hasMore && !loading && !loadingMore) void load(nextOffset);
+  }, [hasMore, loading, loadingMore, load, nextOffset]);
+
+  const reconnect = useCallback(() => void load(0, true), [load]);
+  useReconnect(offline, setOffline, reconnect);
+
+  useEffect(() => {
+    if (skipFirstLoad.current) {
+      skipFirstLoad.current = false;
+      return;
+    }
+    const search = qs ? `?${qs}` : "";
+    if (window.location.pathname === "/sessions" && window.location.search !== search) {
+      window.history.replaceState({}, "", `/sessions${search}`);
+    }
+    void load();
+  }, [load, qs]);
+
+  const waitsForFirst = !hasFilters && !loading && !error && sessions.length === 0;
+  useEffect(() => {
+    if (!waitsForFirst) return;
+    const timer = window.setTimeout(() => void load(0, true), RECONNECT_MS);
+    return () => window.clearTimeout(timer);
+  }, [waitsForFirst, sessions, load]);
+
+  useEffect(() => () => pending.current?.abort(), []);
+
+  useLayoutEffect(() => {
+    if (snapshot) window.scrollTo(0, snapshot.scrollY);
+  }, [snapshot]);
+
+  const openRow = (uid: string, idx: number) => {
+    onLeave({
+      search: window.location.search,
+      sessions,
+      unfolded,
+      counts,
+      nextOffset,
+      hasMore,
+      selectedIdx: idx,
+      scrollY: window.scrollY,
+    });
+    onOpen(uid);
+  };
+
+  const rows = useMemo(
+    () =>
+      sessions.flatMap((session): ReadonlyArray<SessionRow> => {
+        const uid = session.session_uid;
+        const top = { key: uid, session, depth: 0 };
+        const below = unfolded.get(uid);
+        return below ? [top, ...inFamilyOrder(uid, below)] : [top];
+      }),
+    [sessions, unfolded],
+  );
+
+  const fold = (uid: string, idx: number, open: boolean) => {
+    setSelectedIdx(idx);
+    if (!open) {
+      setUnfolded((known) => new Map([...known].filter(([key]) => key !== uid)));
+      return;
+    }
+    if (unfolded.has(uid)) return;
+    void fetchFamily(uid)
+      .then((family) => {
+        setError(null);
+        setUnfolded((known) => new Map([...known, [uid, family.sub_agents]]));
+        setSelectedIdx((at) => (at > idx ? at + family.sub_agents.length : at));
+      })
+      .catch((err) => setError(errorText(err, "Failed to load the sub-agents.")));
+  };
+
+  const foldSelected = (open: boolean) => {
+    let idx = selectedIdx;
+    while (idx > 0 && (rows[idx]?.depth ?? 0) > 0) idx -= 1;
+    const top = rows[idx]?.session;
+    if (!top || top.sub_agents === 0) return;
+    if (!open) moveSelection(idx);
+    fold(top.session_uid, idx, open);
+  };
+
+  const rowActions = useRef<RowActions>({ open: openRow, fold });
+  useLayoutEffect(() => {
+    rowActions.current = { open: openRow, fold };
+  });
+
+  const moveSelection = (idx: number) => {
+    dropButtonFocus();
+    setSelectedIdx(idx);
+    tableRef.current
+      ?.querySelectorAll("tbody tr")
+      [idx]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  };
+
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (isShortcutChord(ev)) return;
+      const activeTag = document.activeElement?.tagName;
+      if (activeTag === "INPUT" || activeTag === "SELECT" || activeTag === "TEXTAREA") {
+        if (ev.key === "Escape") {
+          (document.activeElement as HTMLElement).blur();
+        }
+        return;
+      }
+      if (ev.key === "/") {
+        ev.preventDefault();
+        searchRef.current?.focus();
+      } else if (ev.key === "j") {
+        if (selectedIdx >= rows.length - 1) loadMore();
+        moveSelection(Math.min(selectedIdx + 1, Math.max(rows.length - 1, 0)));
+      } else if (ev.key === "k") {
+        moveSelection(Math.max(selectedIdx - 1, 0));
+      } else if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+        foldSelected(ev.key === "ArrowRight");
+      } else if (ev.key === "e") {
+        setOnlyErrors((v) => !v);
+      } else if (ev.key === "r") {
+        void load();
+      } else if (ev.key === "Enter" && !loading && !focusTakesEnter()) {
+        const chosen = rows[selectedIdx];
+        if (chosen) openRow(chosen.session.session_uid, selectedIdx);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  const facets = useMemo(() => countsOf(counts), [counts]);
+  const subAgents = counts?.sub_agents.total ?? 0;
+  const hasSubAgents = (counts?.sub_agents.by_harness.length ?? 0) > 0;
+
+  const exportHref = (fmt: string) => `/v1/export?format=${fmt}${qs ? `&${qs}` : ""}`;
+  const onlyKind = !filtersToParams({
+    query,
+    harness,
+    actor,
+    repo,
+    onlyErrors,
+    onlySubAgents: false,
+  }).toString();
+  const shownTotal = hasMore && onlyKind && counts ? ` of ${facets.total.toLocaleString()}` : "";
+
+  return (
+    <div className="sessions-layout">
+      <aside className="facet-rail" aria-label="Session filters">
+        <div>
+          <div className="facet-group-title">Origin Developer</div>
+          <button
+            type="button"
+            className="facet-btn"
+            aria-pressed={actor === ""}
+            onClick={() => setActor("")}
+          >
+            <span className="facet-label">All developers</span>
+            <span className="facet-count">
+              {counts ? facets.total.toLocaleString() : ""}
+            </span>
+          </button>
+          {facets.by_actor.map(([handle, count]) => (
+            <button
+              key={handle}
+              type="button"
+              className="facet-btn"
+              aria-pressed={actor === handle}
+              onClick={() => setActor((cur) => (cur === handle ? "" : handle))}
+            >
+              <span className="facet-label mono">@{handle}</span>
+              <span className="facet-count">{count.toLocaleString()}</span>
+            </button>
+          ))}
+        </div>
+
+        <div>
+          <div className="facet-group-title">Harness</div>
+          {facets.by_harness.map(([h, count]) => (
+            <button
+              key={h}
+              type="button"
+              className="facet-btn"
+              aria-pressed={harness === h}
+              onClick={() => setHarness((cur) => (cur === h ? "" : h))}
+            >
+              <span className="facet-label mono">{h}</span>
+              <span className="facet-count">{count.toLocaleString()}</span>
+            </button>
+          ))}
+        </div>
+
+        <div>
+          <div className="facet-group-title">Signals</div>
+          <button
+            type="button"
+            className="facet-btn"
+            aria-pressed={onlyErrors}
+            onClick={() => setOnlyErrors((v) => !v)}
+          >
+            <span className="facet-label">Has tool errors</span>
+            <span className="facet-count">
+              {counts ? facets.with_errors.toLocaleString() : ""}
+            </span>
+          </button>
+          {hasSubAgents || onlySubAgents ? (
+            <button
+              type="button"
+              className="facet-btn"
+              aria-pressed={onlySubAgents}
+              onClick={() => setOnlySubAgents((v) => !v)}
+            >
+              <span className="facet-label">Sub-agents</span>
+              <span className="facet-count">{counts ? subAgents.toLocaleString() : ""}</span>
+            </button>
+          ) : null}
+        </div>
+
+        {facets.by_repo.length > 0 ? (
+          <div>
+            <div className="facet-group-title">Repositories</div>
+            {facets.by_repo.map(([slug, count]) => (
+              <button
+                key={slug}
+                type="button"
+                className="facet-btn"
+                aria-pressed={repo === slug}
+                onClick={() => setRepo((cur) => (cur === slug ? "" : slug))}
+                title={slug}
+              >
+                <span className="facet-label mono">{shortRepo(slug)}</span>
+                <span className="facet-count">{count.toLocaleString()}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        <div className="facet-rail-foot" aria-hidden="true">
+          <span>CLIENT-REDACTED VAULT</span>
+        </div>
+      </aside>
+
+      <section className="sessions-main">
+        <div className="bar-strip">
+          <div className="bar-group">
+            <input
+              ref={searchRef}
+              className="input input-wide"
+              placeholder="Search traces, tool errors, files (press /)..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label="Search traces"
+            />
+            <button
+              type="button"
+              className={onlyErrors ? "btn btn-danger" : "btn"}
+              aria-pressed={onlyErrors}
+              onClick={() => setOnlyErrors((v) => !v)}
+            >
+              Errors only
+            </button>
+            {hasFilters ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setQuery("");
+                  setActor("");
+                  setRepo("");
+                  setHarness("");
+                  setOnlyErrors(false);
+                  setOnlySubAgents(false);
+                }}
+              >
+                Clear
+              </button>
+            ) : null}
+            <button type="button" className="btn" onClick={() => void load()}>
+              Refresh
+            </button>
+          </div>
+
+          <div className="bar-group">
+            <ExportLink href={exportHref("parquet")} onProblem={onProblem}>
+              Parquet
+            </ExportLink>
+            <ExportLink href={exportHref("jsonl")} onProblem={onProblem}>
+              JSONL
+            </ExportLink>
+            <ExportLink href={exportHref("eval-cases")} onProblem={onProblem}>
+              Eval cases
+            </ExportLink>
+            <ExportLink href={exportHref("raw-bundle")} onProblem={onProblem}>
+              Raw zstd
+            </ExportLink>
+          </div>
+        </div>
+
+        {error ? <div className="alert alert-danger">{error}</div> : null}
+
+        <div className="table-wrap" ref={tableRef}>
+          {loading ? (
+            <div className="empty-state">Loading archived sessions...</div>
+          ) : sessions.length === 0 && error ? null : sessions.length === 0 ? (
+            <div className="empty-state">
+              {hasFilters ? (
+                "No matching sessions."
+              ) : (
+                <>
+                  No sessions yet. If <code>tapekeep up</code> is running, the first ones appear
+                  here in a few seconds.
+                </>
+              )}
+            </div>
+          ) : (
+            <table className="dense-table">
+              <colgroup>
+                <col className="col-session" />
+                <col className="col-dev" />
+                <col className="col-harness" />
+                <col className="col-repo" />
+                <col className="col-ev" />
+                <col className="col-cache" />
+                <col className="col-err" />
+                <col className="col-age" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>Session</th>
+                  <th>Dev</th>
+                  <th>Harness</th>
+                  <th>Repo</th>
+                  <th className="num-cell">Ev</th>
+                  <th>Cache</th>
+                  <th className="num-cell">Err</th>
+                  <th className="num-cell">Age</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map(({ key, session, depth }, idx) => (
+                  <SessionListRow
+                    key={key}
+                    session={session}
+                    depth={depth}
+                    idx={idx}
+                    selected={idx === selectedIdx}
+                    unfolded={unfolded.has(session.session_uid)}
+                    actions={rowActions}
+                    onActor={setActor}
+                  />
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <div className="sess-foot">
+          <span>
+            j/k select   Enter open waterfall   / search   e errors only
+            {sessions.some((s) => s.sub_agents > 0) ? "   ←/→ sub-agents" : ""}
+          </span>
+          <span>
+            {sessions.length.toLocaleString()}
+            {shownTotal} session{sessions.length === 1 ? "" : "s"} shown
+            {hasMore ? (
+              <>
+                {"  "}
+                <button type="button" className="dev-link" onClick={loadMore}>
+                  {loadingMore ? "Loading..." : "Load more"}
+                </button>
+              </>
+            ) : null}
+          </span>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+interface FamilyLink {
+  readonly what: "sub-agent" | "main chat" | "parent";
+  readonly uid: string;
+  readonly name: string;
+}
+
+function SessionDetailView({
+  uid,
+  onOpen,
+  onBack,
+  onProblem,
+}: {
+  readonly uid: string;
+  readonly onOpen: (uid: string) => void;
+  readonly onBack: () => void;
+  readonly onProblem: (message: string | null) => void;
+}) {
+  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [family, setFamily] = useState<SessionFamily | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [copiedMd, setCopiedMd] = useState(false);
+  const [copiedSpan, setCopiedSpan] = useState(false);
+
+  const [spanFilter, setSpanFilter] = useState<SpanFilter>("all");
+  const [spanSearch, setSpanSearch] = useState("");
+  const [zoom, setZoom] = useState<ZoomLevel>(1);
+  const [denseRows, setDenseRows] = useState(false);
+  const [compactLabels, setCompactLabels] = useState(false);
+  const [fullScreen, setFullScreen] = useState(false);
+  const [showFiles, setShowFiles] = useState(false);
+  const [inspectedUid, setInspectedUid] = useState<string | null>(null);
+  const [hoveredSpan, setHoveredSpan] = useState<ComputedSpan | null>(null);
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(640);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const reconnect = useCallback(() => setAttempt((n) => n + 1), []);
+  useReconnect(offline, setOffline, reconnect);
+
+  useEffect(() => {
+    let active = true;
+    setInspectedUid(null);
+    setHoveredSpan(null);
+    setActiveIdx(0);
+    const load = async () => {
+      try {
+        const d = await fetchSessionDetail(uid);
+        if (!active) return;
+        setError(null);
+        setOffline(false);
+        setDetail(d);
+        const rows = d.events.filter((ev) => !isEmptyRecord(ev)).length;
+        if (rows > 400) {
+          setZoom(8);
+          setDenseRows(true);
+        } else if (rows > 100) {
+          setZoom(4);
+        } else {
+          setZoom(1);
+          setDenseRows(false);
+        }
+      } catch (err) {
+        if (!active) return;
+        setError(errorText(err, "Failed to load session."));
+        setOffline(isUnreachable(err));
+        return;
+      }
+      try {
+        const f = await fetchFamily(uid);
+        if (active) setFamily(f);
+      } catch (err) {
+        if (!active) return;
+        if (isUnreachable(err)) setOffline(true);
+        else onProblem(errorText(err, "Failed to load the sub-agents."));
+      }
+    };
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [uid, attempt, onProblem]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const syncSize = () => setViewportH(el.clientHeight || 640);
+    syncSize();
+    window.addEventListener("resize", syncSize);
+    return () => window.removeEventListener("resize", syncSize);
+  }, [fullScreen, detail]);
+
+  const { spans: allSpans, totalMs } = useMemo(
+    () => buildWaterfallSpans(detail?.events ?? []),
+    [detail],
+  );
+
+  const [shownSpans, emptySpans] = useMemo(() => {
+    const shown: ComputedSpan[] = [];
+    const empty: ComputedSpan[] = [];
+    for (const s of allSpans) (isEmptyRecord(s.event) ? empty : shown).push(s);
+    return [shown, empty];
+  }, [allSpans]);
+
+  const familyLinks = useMemo(() => {
+    const links = new Map<string, FamilyLink>();
+    for (const s of family?.sub_agents ?? []) {
+      if (!s.started_by_event) continue;
+      links.set(s.started_by_event, { what: "sub-agent", uid: s.session_uid, name: nameOf(s) });
+    }
+    const parent = family?.parents[family.parents.length - 1];
+    const task = shownSpans.find((s) => s.kindTone === "user") ?? shownSpans[0];
+    if (parent && task) {
+      const what = parent.sub_agent ? "parent" : "main chat";
+      links.set(task.event.event_uid, { what, uid: parent.session_uid, name: parent.title });
+    }
+    return links;
+  }, [family, shownSpans]);
+
+  const counts = useMemo(() => {
+    let tools = 0;
+    let errors = 0;
+    const redacted = allSpans.filter((s) => s.event.redaction_count > 0).length;
+    for (const s of shownSpans) {
+      if (s.kindTone === "tool" || s.event.tool_name) tools += 1;
+      if (s.kindTone === "err") errors += 1;
+    }
+    return { total: shownSpans.length, tools, errors, redacted, empty: emptySpans.length };
+  }, [allSpans, shownSpans, emptySpans]);
+
+  const filteredSpans = useMemo(() => {
+    const needle = spanSearch.trim().toLowerCase();
+    const rest = spanFilter === "redacted" ? allSpans : shownSpans;
+    const from = spanFilter === "empty" ? emptySpans : rest;
+    return from.filter((s) => {
+      if (spanFilter === "tools" && !(s.kindTone === "tool" || s.event.tool_name)) return false;
+      if (spanFilter === "errors" && s.kindTone !== "err") return false;
+      if (spanFilter === "redacted" && s.event.redaction_count <= 0) return false;
+      if (needle) {
+        const hay = `${s.kindLabel} ${s.summary} ${s.event.text_body}`.toLowerCase();
+        if (!hay.includes(needle)) return false;
+      }
+      return true;
+    });
+  }, [allSpans, shownSpans, emptySpans, spanFilter, spanSearch]);
+
+  const inspectedIdx = useMemo(
+    () =>
+      inspectedUid
+        ? filteredSpans.findIndex((s) => s.event.event_uid === inspectedUid)
+        : -1,
+    [filteredSpans, inspectedUid],
+  );
+
+  const inspectedSpan = inspectedIdx >= 0 ? filteredSpans[inspectedIdx] ?? null : null;
+
+  const inspectedEvent = inspectedSpan?.event;
+  const detailHarness = detail?.session.harness ?? "";
+  const inspectedText = useMemo(
+    () => (inspectedEvent ? wholeText(inspectedEvent, detailHarness) : ""),
+    [inspectedEvent, detailHarness],
+  );
+
+  const inspectedLink = inspectedUid ? familyLinks.get(inspectedUid) : undefined;
+
+  const minimapSlots = useMemo(
+    () => buildMinimapSlots(filteredSpans, inspectedUid),
+    [filteredSpans, inspectedUid],
+  );
+
+  const rowHeight = denseRows ? 23 : 30;
+
+  const scrollToSpan = useCallback(
+    (span: ComputedSpan, visiblePos: number) => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const targetTop = Math.max(0, visiblePos * rowHeight - el.clientHeight * 0.35);
+      const trackScrollable = Math.max(0, el.scrollWidth - el.clientWidth);
+      const targetLeft =
+        trackScrollable > 0
+          ? Math.max(0, (span.startUnit / 1000) * trackScrollable - el.clientWidth * 0.15)
+          : 0;
+      el.scrollTo({ top: targetTop, left: targetLeft, behavior: "smooth" });
+    },
+    [rowHeight],
+  );
+
+  const openSpan = useCallback(
+    (span: ComputedSpan, visiblePos: number, alsoScroll = false) => {
+      setActiveIdx(visiblePos);
+      setInspectedUid(span.event.event_uid);
+      setCopiedSpan(false);
+      if (alsoScroll) {
+        scrollToSpan(span, visiblePos);
+      }
+    },
+    [scrollToSpan],
+  );
+
+  const jumpNextError = useCallback(() => {
+    if (filteredSpans.length === 0) return;
+    const start = activeIdx + 1;
+    for (let offset = 0; offset < filteredSpans.length; offset += 1) {
+      const idx = (start + offset) % filteredSpans.length;
+      const cand = filteredSpans[idx]!;
+      if (cand.kindTone === "err") {
+        openSpan(cand, idx, true);
+        return;
+      }
+    }
+  }, [filteredSpans, activeIdx, openSpan]);
+
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (isShortcutChord(ev)) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
+        if (ev.key === "Escape") (document.activeElement as HTMLElement).blur();
+        return;
+      }
+      if (ev.key === "Escape") {
+        if (inspectedUid) {
+          setInspectedUid(null);
+        } else if (fullScreen) {
+          setFullScreen(false);
+        }
+      } else if (ev.key === "f") {
+        ev.preventDefault();
+        setFullScreen((v) => !v);
+      } else if (ev.key === "e") {
+        ev.preventDefault();
+        jumpNextError();
+      } else if (ev.key === "j" && filteredSpans.length > 0) {
+        dropButtonFocus();
+        const next = Math.min(activeIdx + 1, filteredSpans.length - 1);
+        const span = filteredSpans[next]!;
+        setActiveIdx(next);
+        if (inspectedUid) setInspectedUid(span.event.event_uid);
+        scrollToSpan(span, next);
+      } else if (ev.key === "k" && filteredSpans.length > 0) {
+        dropButtonFocus();
+        const prev = Math.max(activeIdx - 1, 0);
+        const span = filteredSpans[prev]!;
+        setActiveIdx(prev);
+        if (inspectedUid) setInspectedUid(span.event.event_uid);
+        scrollToSpan(span, prev);
+      } else if (ev.key === "Enter" && filteredSpans.length > 0 && !focusTakesEnter()) {
+        const span = filteredSpans[activeIdx];
+        if (span) openSpan(span, activeIdx, false);
+      } else if (ev.key === "+" || ev.key === "=") {
+        const i = ZOOM_LEVELS.indexOf(zoom);
+        if (i < ZOOM_LEVELS.length - 1) setZoom(ZOOM_LEVELS[i + 1]!);
+      } else if (ev.key === "-") {
+        const i = ZOOM_LEVELS.indexOf(zoom);
+        if (i > 0) setZoom(ZOOM_LEVELS[i - 1]!);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectedUid, fullScreen, filteredSpans, activeIdx, zoom, jumpNextError, openSpan, scrollToSpan]);
+
+  if (error) {
+    return (
+      <div className="shell">
+        <button type="button" className="btn" onClick={onBack}>
+          Sessions
+        </button>
+        <div className="alert alert-danger mt-md">{error}</div>
+      </div>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <div className="shell">
+        <div className="empty-state">Loading trace waterfall...</div>
+      </div>
+    );
+  }
+
+  const { session, events, files_touched } = detail;
+
+  const copyMarkdown = async () => {
+    const lines = [
+      `# ${session.title || session.external_session_id}`,
+      `- Origin dev: @${session.actor_handle}`,
+      `- Visibility: ${session.visibility}`,
+      `- Harness: ${session.harness}`,
+      `- Repo: ${session.repo_slug ?? "-"}`,
+      `- Model: ${session.primary_model ?? "-"}`,
+      ...(counts.empty > 0 ? [`- ${emptyRecordsHidden(counts.empty)}`] : []),
+      "",
+      ...events
+        .filter((ev) => !isEmptyRecord(ev))
+        .map(
+          (ev) => `### #${ev.seq_num} ${ev.role ?? ev.event_kind} (${ev.occurred_at})\n\n${ev.text_body}\n`,
+        ),
+    ];
+    const ok = await copyTextToClipboard(lines.join("\n"));
+    if (ok) {
+      setCopiedMd(true);
+      window.setTimeout(() => setCopiedMd(false), 1600);
+    }
+  };
+
+  const copySpanJson = async () => {
+    if (!inspectedSpan) return;
+    const payload =
+      inspectedSpan.event.raw_verbatim_json ?? JSON.stringify(inspectedSpan.event, null, 2);
+    const ok = await copyTextToClipboard(payload);
+    if (ok) {
+      setCopiedSpan(true);
+      window.setTimeout(() => setCopiedSpan(false), 1600);
+    }
+  };
+
+  const tickCount = zoom >= 16 ? 16 : zoom >= 4 ? 8 : 4;
+  const axisTicks = Array.from({ length: tickCount + 1 }, (_, idx) =>
+    formatDurationMs((totalMs * idx) / tickCount),
+  );
+
+  const shouldVirtualize = filteredSpans.length > VIRTUALIZE_THRESHOLD;
+  const startIdx = shouldVirtualize
+    ? Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN_ROWS)
+    : 0;
+  const endIdx = shouldVirtualize
+    ? Math.min(filteredSpans.length, Math.ceil((scrollTop + viewportH) / rowHeight) + OVERSCAN_ROWS)
+    : filteredSpans.length;
+  const visibleSlice = filteredSpans.slice(startIdx, endIdx);
+  const topSpacerPx = startIdx * rowHeight;
+  const bottomSpacerPx = Math.max(0, (filteredSpans.length - endIdx) * rowHeight);
+
+  const hudSpan = hoveredSpan ?? inspectedSpan;
+
+  return (
+    <div className={fullScreen ? "wf-workspace wf-workspace-full" : "wf-workspace"}>
+      <div className="wf-header">
+        <div className="wf-title-group">
+          {!fullScreen ? (
+            <button type="button" className="btn" onClick={onBack}>
+              Sessions
+            </button>
+          ) : null}
+          <span className="wf-title" title={session.title || session.external_session_id}>
+            {session.title || session.external_session_id}
+          </span>
+          <span className="badge badge-accent">@{session.actor_handle}</span>
+          <span className="badge">{session.harness}</span>
+          {session.primary_model ? <span className="badge">{session.primary_model}</span> : null}
+          {counts.errors > 0 ? (
+            <span className="badge badge-danger">{counts.errors} err</span>
+          ) : null}
+        </div>
+        <div className="bar-group">
+          <button
+            type="button"
+            className={fullScreen ? "btn btn-active" : "btn"}
+            onClick={() => setFullScreen((v) => !v)}
+            title="Toggle full-screen all-turns trace waterfall (shortcut: f)"
+          >
+            {fullScreen ? "Exit full screen" : "Full screen"}
+          </button>
+          <button type="button" className="btn" onClick={() => void copyMarkdown()}>
+            {copiedMd ? "Copied MD" : "Copy MD"}
+          </button>
+          <ExportLink
+            href={`/v1/export?format=parquet&session=${encodeURIComponent(session.session_uid)}`}
+            onProblem={onProblem}
+          >
+            Parquet
+          </ExportLink>
+          <ExportLink
+            href={`/v1/export?format=jsonl&session=${encodeURIComponent(session.session_uid)}`}
+            onProblem={onProblem}
+          >
+            JSONL
+          </ExportLink>
+          <ExportLink
+            className="btn btn-primary"
+            href={`/v1/export?format=eval-cases&session=${encodeURIComponent(session.session_uid)}`}
+            onProblem={onProblem}
+          >
+            Eval cases
+          </ExportLink>
+          <ExportLink
+            href={`/v1/export?format=raw-bundle&session=${encodeURIComponent(session.session_uid)}`}
+            onProblem={onProblem}
+          >
+            Raw zstd
+          </ExportLink>
+        </div>
+      </div>
+
+      <div className="summary-strip">
+        <div className="sum-cell">
+          <span>Duration</span>
+          <strong>{formatDurationMs(totalMs)}</strong>
+        </div>
+        <div className="sum-cell">
+          <span>Spans</span>
+          <strong>{counts.total.toLocaleString()}</strong>
+        </div>
+        <div className="sum-cell">
+          <span>Input / Cache</span>
+          <strong className="sum-acc">
+            {session.input_tokens.toLocaleString()} ({formatCachePct(session)})
+          </strong>
+        </div>
+        <div className="sum-cell">
+          <span>Output</span>
+          <strong>{session.output_tokens.toLocaleString()} tok</strong>
+        </div>
+        <div className="sum-cell">
+          <span>Errors / Redacted</span>
+          <strong className={counts.errors > 0 ? "sum-err" : undefined}>
+            {counts.errors} err / {counts.redacted} red
+          </strong>
+        </div>
+        <div className="sum-cell">
+          <span>Files</span>
+          <button
+            type="button"
+            className="dev-link"
+            onClick={() => setShowFiles((v) => !v)}
+          >
+            {files_touched.length} {showFiles ? "(hide)" : "(show)"}
+          </button>
+        </div>
+      </div>
+
+      {showFiles && files_touched.length > 0 ? (
+        <div className="files-drawer">
+          <span className="muted">Files touched:</span>
+          {files_touched.map(([path, op], idx) => (
+            <span key={`${path}-${op}-${idx}`} className="badge">
+              {path} ({op})
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="wf-controls">
+        <div className="bar-group">
+          <div className="seg-group" role="group" aria-label="Filter spans">
+            <button
+              type="button"
+              className="seg-btn"
+              aria-pressed={spanFilter === "all"}
+              onClick={() => setSpanFilter("all")}
+            >
+              All {counts.total}
+            </button>
+            <button
+              type="button"
+              className="seg-btn"
+              aria-pressed={spanFilter === "tools"}
+              onClick={() => setSpanFilter("tools")}
+            >
+              Tools {counts.tools}
+            </button>
+            <button
+              type="button"
+              className="seg-btn"
+              aria-pressed={spanFilter === "errors"}
+              onClick={() => setSpanFilter("errors")}
+            >
+              Errors {counts.errors}
+            </button>
+            <button
+              type="button"
+              className="seg-btn"
+              aria-pressed={spanFilter === "redacted"}
+              onClick={() => setSpanFilter("redacted")}
+            >
+              Redacted {counts.redacted}
+            </button>
+            {counts.empty > 0 ? (
+              <button
+                type="button"
+                className="seg-btn"
+                aria-pressed={spanFilter === "empty"}
+                onClick={() => setSpanFilter("empty")}
+                title="Internal records without text. Exports keep them."
+              >
+                Empty {counts.empty}
+              </button>
+            ) : null}
+          </div>
+
+          <input
+            className="input input-sm"
+            placeholder="Filter spans..."
+            value={spanSearch}
+            onChange={(e) => setSpanSearch(e.target.value)}
+            aria-label="Filter spans by text"
+          />
+
+          {counts.errors > 0 ? (
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={jumpNextError}
+              title="Jump to next tool error (shortcut: e)"
+            >
+              Next error
+            </button>
+          ) : null}
+        </div>
+
+        <div className="bar-group">
+          <div className="seg-group" role="group" aria-label="Horizontal timeline zoom">
+            {ZOOM_LEVELS.map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                className="seg-btn"
+                aria-pressed={zoom === lvl}
+                onClick={() => setZoom(lvl)}
+              >
+                {lvl === 1 ? "Fit" : `${lvl}x`}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className={denseRows ? "btn btn-active" : "btn"}
+            aria-pressed={denseRows}
+            onClick={() => setDenseRows((v) => !v)}
+          >
+            Dense
+          </button>
+
+          <button
+            type="button"
+            className={compactLabels ? "btn btn-active" : "btn"}
+            aria-pressed={compactLabels}
+            onClick={() => setCompactLabels((v) => !v)}
+            title="Collapse span summary column to maximize horizontal timeline width"
+          >
+            {compactLabels ? "Show labels" : "Wide timeline"}
+          </button>
+        </div>
+      </div>
+
+      <div className="minimap-band">
+        <div className="minimap-head">
+          <span>
+            ALL TURNS OVERVIEW ({filteredSpans.length.toLocaleString()} spans
+            {counts.empty > 0 && spanFilter !== "empty" ? `, ${emptyRecordsHidden(counts.empty)}` : ""}
+            , click any bar to inspect)
+          </span>
+          <span className="minimap-hud">
+            {hudSpan
+              ? `#${String(hudSpan.event.seq_num).padStart(2, "0")} ${hudSpan.kindLabel} (+${formatDurationMs(hudSpan.offsetMs)}) ${hudSpan.summary.slice(0, 72)}`
+              : "Hover or click any turn bar to open the side inspection pane"}
+          </span>
+        </div>
+        <svg
+          className="minimap-svg"
+          viewBox="0 0 1000 26"
+          preserveAspectRatio="none"
+          role="img"
+          aria-label="All turns overview strip"
+        >
+          {minimapSlots.map((slot) => {
+            const barH = slot.tone === "err" ? 22 : slot.tone === "asst" ? 18 : 13;
+            const barY = 24 - barH;
+            const cls = [
+              "mm-bar",
+              `mm-${slot.tone}`,
+              slot.selected ? "mm-selected" : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            return (
+              <g key={slot.key}>
+                <rect
+                  className={cls}
+                  x={slot.x}
+                  y={barY}
+                  width={slot.width}
+                  height={barH}
+                  onMouseEnter={() => setHoveredSpan(slot.span)}
+                  onMouseLeave={() => setHoveredSpan(null)}
+                  onClick={() => {
+                    const pos = filteredSpans.findIndex(
+                      (s) => s.event.event_uid === slot.span.event.event_uid,
+                    );
+                    if (pos >= 0) openSpan(slot.span, pos, true);
+                  }}
+                />
+                {slot.hasRedaction ? (
+                  <circle
+                    className="mm-red-dot"
+                    cx={slot.x + slot.width / 2}
+                    cy={3}
+                    r={2.2}
+                  />
+                ) : null}
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+
+      <div className="wf-stage">
+        <div
+          ref={scrollRef}
+          className={[
+            "wf-scroll",
+            `wf-zoom-${zoom}`,
+            denseRows ? "wf-dense" : "",
+            compactLabels ? "wf-compact-labels" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          onScroll={(ev) => {
+            if (shouldVirtualize) {
+              setScrollTop(ev.currentTarget.scrollTop);
+            }
+          }}
+        >
+          <div className="wf-canvas">
+            <div className="wf-row-head">
+              <div className="wf-sticky-left">
+                <span className="wf-seq">SEQ</span>
+                <span className="wf-kind">KIND</span>
+                <span className="wf-summary">OPERATION / SUMMARY</span>
+              </div>
+              <div className="wf-track-head">
+                {axisTicks.map((lbl, idx) => (
+                  <span key={`${lbl}-${idx}`}>{lbl}</span>
+                ))}
+              </div>
+              <div className="wf-dur-head">TIME</div>
+            </div>
+
+            {filteredSpans.length === 0 ? (
+              <div className="empty-state">No spans match the current filter.</div>
+            ) : (
+              <>
+                {topSpacerPx > 0 ? (
+                  <svg
+                    className="wf-spacer"
+                    width="1"
+                    height={topSpacerPx}
+                    aria-hidden="true"
+                  />
+                ) : null}
+
+                {visibleSlice.map((span, slicePos) => {
+                  const pos = startIdx + slicePos;
+                  const isSelected = span.event.event_uid === inspectedUid;
+                  const link = familyLinks.get(span.event.event_uid);
+                  const rowCls = [
+                    "wf-row",
+                    span.kindTone === "err" ? "wf-row-err" : "",
+                    isSelected ? "wf-row-selected" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ");
+
+                  return (
+                    <div
+                      key={span.event.event_uid}
+                      className={rowCls}
+                      role="button"
+                      tabIndex={0}
+                      onMouseEnter={() => setHoveredSpan(span)}
+                      onMouseLeave={() => setHoveredSpan(null)}
+                      onClick={() => openSpan(span, pos, false)}
+                      onKeyDown={(ev) => {
+                        if (ev.key === "Enter" || ev.key === " ") {
+                          ev.preventDefault();
+                          openSpan(span, pos, false);
+                        }
+                      }}
+                    >
+                      <div className="wf-sticky-left">
+                        <span className="wf-seq">
+                          #{String(span.event.seq_num).padStart(2, "0")}
+                        </span>
+                        <span className={`wf-kind kind-${span.kindTone}`}>{span.kindLabel}</span>
+                        <span className="wf-summary" title={span.summary}>
+                          {span.summary}
+                        </span>
+                        {link ? (
+                          <button
+                            type="button"
+                            className="dev-link wf-link"
+                            title={link.name}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onOpen(link.uid);
+                            }}
+                            onKeyDown={(ev) => ev.stopPropagation()}
+                          >
+                            Open<span className="wide-only"> {link.what}</span>
+                          </button>
+                        ) : null}
+                      </div>
+
+                      <div className="wf-track-cell">
+                        <svg
+                          className="wf-bar-svg"
+                          viewBox="0 0 1000 16"
+                          preserveAspectRatio="none"
+                          aria-hidden="true"
+                        >
+                          <rect
+                            className={`wf-bar-${span.barTone}`}
+                            x={span.startUnit}
+                            y="3"
+                            width={span.widthUnit}
+                            height="10"
+                            rx="2"
+                          />
+                          {span.event.redaction_count > 0 ? (
+                            <rect
+                              className="wf-bar-red"
+                              x={Math.min(994, span.startUnit + span.widthUnit / 2 - 2)}
+                              y="1"
+                              width="4"
+                              height="14"
+                              rx="1"
+                            />
+                          ) : null}
+                        </svg>
+                        <span className="wf-hover-hint">Inspect</span>
+                      </div>
+
+                      <div className="wf-dur-cell">{formatDurationMs(span.durationMs)}</div>
+                    </div>
+                  );
+                })}
+
+                {bottomSpacerPx > 0 ? (
+                  <svg
+                    className="wf-spacer"
+                    width="1"
+                    height={bottomSpacerPx}
+                    aria-hidden="true"
+                  />
+                ) : null}
+              </>
+            )}
+          </div>
+        </div>
+
+        {inspectedSpan ? (
+          <aside
+            className="pullout-drawer"
+            aria-label={`Event #${inspectedSpan.event.seq_num} inspection pane`}
+          >
+            <div
+              className={
+                inspectedSpan.kindTone === "err"
+                  ? "pullout-head pullout-head-err"
+                  : "pullout-head"
+              }
+            >
+              <div className="pullout-title">
+                <span>SPAN #{String(inspectedSpan.event.seq_num).padStart(2, "0")}</span>
+                <span>{inspectedSpan.kindLabel}</span>
+                {inspectedSpan.event.redaction_count > 0 ? (
+                  <span className="badge badge-accent">
+                    {inspectedSpan.event.redaction_count} redacted
+                  </span>
+                ) : null}
+              </div>
+              <div className="bar-group">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={inspectedIdx <= 0}
+                  onClick={() => {
+                    const prev = filteredSpans[inspectedIdx - 1];
+                    if (prev) openSpan(prev, inspectedIdx - 1, true);
+                  }}
+                >
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={inspectedIdx < 0 || inspectedIdx >= filteredSpans.length - 1}
+                  onClick={() => {
+                    const next = filteredSpans[inspectedIdx + 1];
+                    if (next) openSpan(next, inspectedIdx + 1, true);
+                  }}
+                >
+                  Next
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setInspectedUid(null)}
+                  aria-label="Close inspection pane"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <div className="pullout-body" tabIndex={0}>
+              <div className="kv-grid">
+                <span className="kv-k">Timestamp</span>
+                <span className="kv-v">
+                  {inspectedSpan.event.occurred_at.slice(0, 19).replace("T", " ")} UTC (+
+                  {formatDurationMs(inspectedSpan.offsetMs)})
+                </span>
+                <span className="kv-k">Duration</span>
+                <span className="kv-v">{formatDurationMs(inspectedSpan.durationMs)}</span>
+                <span className="kv-k">Origin dev</span>
+                <span className="kv-v">
+                  @{session.actor_handle} ({session.harness} / {session.visibility})
+                </span>
+                <span className="kv-k">Model</span>
+                <span className="kv-v">
+                  {inspectedSpan.event.model ?? session.primary_model ?? "-"}
+                </span>
+                <span className="kv-k">Event kind</span>
+                <span className="kv-v">
+                  {inspectedSpan.event.event_kind}
+                  {inspectedSpan.event.tool_name ? ` / ${inspectedSpan.event.tool_name}` : ""}
+                </span>
+                {inspectedLink ? (
+                  <>
+                    <span className="kv-k">{inspectedLink.what}</span>
+                    <span className="kv-v">
+                      <button
+                        type="button"
+                        className="dev-link"
+                        onClick={() => onOpen(inspectedLink.uid)}
+                      >
+                        {inspectedLink.name}
+                      </button>
+                    </span>
+                  </>
+                ) : null}
+                <span className="kv-k">Redactions</span>
+                <span className="kv-v">
+                  {inspectedSpan.event.redaction_count} in span ({counts.redacted} in session)
+                </span>
+              </div>
+
+              {inspectedSpan.event.error_summary ? (
+                <div>
+                  <div className="sec-lbl">Error Summary</div>
+                  <div className="alert alert-danger">
+                    {renderRedactedText(inspectedSpan.event.error_summary)}
+                  </div>
+                </div>
+              ) : null}
+
+              {inspectedText ? (
+                <div>
+                  <div className="sec-lbl">Redacted Output</div>
+                  <div className="event-body-box">
+                    {renderRedactedText(inspectedText)}
+                  </div>
+                </div>
+              ) : null}
+
+              {inspectedSpan.event.raw_verbatim_json ? (
+                <div>
+                  <div className="sec-lbl">Verbatim Post-Redaction JSON</div>
+                  <pre tabIndex={0}>{formatPrettyJson(inspectedSpan.event.raw_verbatim_json)}</pre>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="pullout-foot">
+              <button type="button" className="btn" onClick={() => void copySpanJson()}>
+                {copiedSpan ? "Copied span JSON" : "Copy span JSON"}
+              </button>
+              <ExportLink
+                className="btn btn-primary"
+                href={`/v1/export?format=eval-cases&session=${encodeURIComponent(session.session_uid)}`}
+                onProblem={onProblem}
+              >
+                Export Eval cases
+              </ExportLink>
+            </div>
+          </aside>
+        ) : null}
+      </div>
+
+      <div className="wf-foot">
+        <span>
+          j/k move   Enter inspect   e next error   f full screen   +/- horizontal zoom   Esc close
+        </span>
+        <span>
+          scroll horizontally to pan timeline ({zoom === 1 ? "Fit" : `${zoom}x`})
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function FailuresView({
+  onProblem,
+}: {
+  readonly onProblem: (message: string | null) => void;
+}) {
+  const [items, setItems] = useState<ReadonlyArray<FailureAggregate>>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
+
+  const load = useCallback(() => {
+    void fetchFailures(50)
+      .then((rows) => {
+        setItems(rows);
+        setError(null);
+        setOffline(false);
+      })
+      .catch((err) => {
+        setError(errorText(err, "Failed to load failures."));
+        setOffline(isUnreachable(err));
+      })
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(load, [load]);
+  useReconnect(offline, setOffline, load);
+
+  return (
+    <div className="panel">
+      <div className="panel-head">
+        <strong>Recurring tool failures</strong>
+        <ExportLink href="/v1/export?format=eval-cases&has_error=true" onProblem={onProblem}>
+          Export eval cases (JSONL)
+        </ExportLink>
+      </div>
+      {error ? <div className="alert alert-danger">{error}</div> : null}
+      <div className="table-wrap">
+        {loading ? (
+          <div className="empty-state">Loading failure clusters...</div>
+        ) : items.length === 0 && error ? null : items.length === 0 ? (
+          <div className="empty-state">No recurring tool failures recorded yet.</div>
+        ) : (
+          <table className="std-table">
+            <thead>
+              <tr>
+                <th>Harness</th>
+                <th>Tool</th>
+                <th>Occurrences</th>
+                <th>Sample error</th>
+                <th>Last seen</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => (
+                <tr key={`${item.harness}-${item.error_fingerprint}`}>
+                  <td>
+                    <span className="badge">{item.harness}</span>
+                  </td>
+                  <td className="mono">{item.tool_name}</td>
+                  <td>
+                    <span className="badge badge-danger">{item.occurrences}</span>
+                  </td>
+                  <td>{renderRedactedText(item.sample_summary)}</td>
+                  <td className="mono muted">{item.last_seen_at.slice(0, 19).replace("T", " ")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface HarnessSpec {
+  readonly slug: string;
+  readonly name: string;
+  readonly defaultPaths: string;
+  readonly placeholder: string;
+}
+
+const HARNESS_SPECS: ReadonlyArray<HarnessSpec> = [
+  {
+    slug: "claude-code",
+    name: "Claude Code",
+    defaultPaths: "~/.claude/projects/*/*.jsonl",
+    placeholder: "~/claude-work",
+  },
+  {
+    slug: "codex",
+    name: "Codex CLI",
+    defaultPaths: "~/.codex/sessions/**/rollout-*.jsonl",
+    placeholder: "~/codex-work",
+  },
+  {
+    slug: "cursor",
+    name: "Cursor",
+    defaultPaths: "~/.config/Cursor/User/globalStorage/state.vscdb",
+    placeholder: "~/Library/Application Support/Cursor/User",
+  },
+  {
+    slug: "copilot",
+    name: "GitHub Copilot (VS Code)",
+    defaultPaths: "<Code>/User/workspaceStorage/*/chatSessions/*.{jsonl,json}",
+    placeholder: "~/.config/Code - Insiders/User",
+  },
+  {
+    slug: "gemini-cli",
+    name: "Gemini CLI",
+    defaultPaths: "~/.gemini/tmp/*/chats/session-*.json",
+    placeholder: "~/gemini-work",
+  },
+  {
+    slug: "opencode",
+    name: "OpenCode",
+    defaultPaths: "~/.local/share/opencode/opencode.db",
+    placeholder: "/data/opencode",
+  },
+  {
+    slug: "cline",
+    name: "Cline / Roo / Kilo",
+    defaultPaths: "<Code|Cursor>/User/globalStorage/{claude-dev,roo-cline,kilo-code}/tasks/*",
+    placeholder: "~/.config/VSCodium/User",
+  },
+  {
+    slug: "pi",
+    name: "Pi",
+    defaultPaths: "~/.pi/agent/sessions/**/*.jsonl",
+    placeholder: "~/pi-work",
+  },
+  {
+    slug: "amp",
+    name: "Amp",
+    defaultPaths: "~/.local/share/amp/threads/T-*.json",
+    placeholder: "/data/amp/threads",
+  },
+  {
+    slug: "goose",
+    name: "Goose",
+    defaultPaths: "~/.local/share/goose/sessions/sessions.db (+ *.jsonl)",
+    placeholder: "/data/goose/sessions",
+  },
+  {
+    slug: "grok",
+    name: "Grok Build (terminal)",
+    defaultPaths: "~/.grok/sessions/*/*/updates.jsonl or ~/.grok/agent-host/sessions/*/session.sqlite",
+    placeholder: "/data/grok",
+  },
+  {
+    slug: "antigravity",
+    name: "Antigravity",
+    defaultPaths: "~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl",
+    placeholder: "~/antigravity-brain",
+  },
+];
+
+function shellQuoteArg(raw: string): string {
+  if (/^[A-Za-z0-9_./:~=-]+$/.test(raw)) {
+    return raw;
+  }
+  return `"${raw.replace(/["\\$`]/g, "\\$&")}"`;
+}
+
+function loadSavedAdminCustomDirs(): Record<string, ReadonlyArray<string>> {
+  try {
+    const raw = window.localStorage.getItem("tk_admin_custom_dirs");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, ReadonlyArray<string>> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(v)) {
+        const clean = v.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        if (clean.length > 0) out[k] = clean;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function AdminView() {
+  const [data, setData] = useState<AdminOverview | null>(null);
+  const [actorHandle, setActorHandle] = useState("");
+  const [scope, setScope] = useState("ingest");
+  const [minted, setMinted] = useState<{
+    readonly actor: string;
+    readonly scope: string;
+    readonly plaintext: string;
+  } | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedAddCmd, setCopiedAddCmd] = useState(false);
+  const [customDirs, setCustomDirs] = useState<Record<string, ReadonlyArray<string>>>(
+    loadSavedAdminCustomDirs,
+  );
+  const [selectedHarness, setSelectedHarness] = useState("claude-code");
+  const [newDirInput, setNewDirInput] = useState("");
+  const dirInputRef = useRef<HTMLInputElement | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
+  const [confirmingRevoke, setConfirmingRevoke] = useState<string | null>(null);
+  const [mintError, setMintError] = useState<string | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const mintedRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (minted) mintedRef.current?.scrollIntoView({ block: "center" });
+  }, [minted]);
+
+  const load = useCallback(async () => {
+    try {
+      setData(await fetchAdminOverview());
+      setError(null);
+      setOffline(false);
+    } catch (err) {
+      setError(errorText(err, "Failed to load admin overview."));
+      setOffline(isUnreachable(err));
+    }
+  }, []);
+
+  const reconnect = useCallback(() => void load(), [load]);
+  useReconnect(offline, setOffline, reconnect);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const updateCustomDirs = (next: Record<string, ReadonlyArray<string>>) => {
+    setCustomDirs(next);
+    try {
+      window.localStorage.setItem("tk_admin_custom_dirs", JSON.stringify(next));
+    } catch {
+      // why: ignore storage quota failures in restricted private browser windows
+    }
+  };
+
+  const handleAddCustomDir = (ev: FormEvent) => {
+    ev.preventDefault();
+    const cleaned = newDirInput.trim();
+    if (!cleaned) return;
+    const prev = customDirs[selectedHarness] ?? [];
+    if (!prev.includes(cleaned)) {
+      updateCustomDirs({ ...customDirs, [selectedHarness]: [...prev, cleaned] });
+    }
+    setNewDirInput("");
+  };
+
+  const handleRemoveCustomDir = (slug: string, dirPath: string) => {
+    const prev = customDirs[slug] ?? [];
+    const remaining = prev.filter((d) => d !== dirPath);
+    const next = { ...customDirs };
+    if (remaining.length === 0) {
+      delete next[slug];
+    } else {
+      next[slug] = remaining;
+    }
+    updateCustomDirs(next);
+  };
+
+  const handleMint = async (ev: FormEvent) => {
+    ev.preventDefault();
+    setMintError(null);
+    setMinted(null);
+    setCopiedCmd(false);
+    const trimmedActor = actorHandle.trim();
+    try {
+      const res = await mintAdminToken(trimmedActor, scope);
+      setMinted({ actor: trimmedActor, scope: res.scope, plaintext: res.plaintext });
+      setActorHandle("");
+      await load();
+    } catch (err) {
+      setMintError(errorText(err, "Failed to mint token."));
+    }
+  };
+
+  const handleRevoke = async (tokenId: string) => {
+    setRevokeError(null);
+    setConfirmingRevoke(null);
+    try {
+      await revokeAdminToken(tokenId);
+      await load();
+    } catch (err) {
+      setRevokeError(errorText(err, "Failed to revoke token."));
+    }
+  };
+
+  const serverOrigin = window.location.origin;
+
+  const extraFlagList = useMemo(() => {
+    const flags: string[] = [];
+    for (const spec of HARNESS_SPECS) {
+      for (const dir of customDirs[spec.slug] ?? []) {
+        if (spec.slug === "claude-code") {
+          flags.push(`--claude-dir ${shellQuoteArg(dir)}`);
+        } else {
+          flags.push(`--harness-dir ${shellQuoteArg(`${spec.slug}=${dir}`)}`);
+        }
+      }
+    }
+    return flags;
+  }, [customDirs]);
+
+  const extraFlagsSuffix = extraFlagList.length > 0 ? ` \\\n  ${extraFlagList.join(" ")}` : "";
+
+  const onboardCmd = minted
+    ? minted.scope === "ingest"
+      ? `tapekeep connect --url ${serverOrigin} --token "${minted.plaintext}"${extraFlagsSuffix}`
+      : `tapekeep login --url ${serverOrigin} --read-token "${minted.plaintext}"\ntapekeep mcp config --client claude-code --write`
+    : "";
+
+  const additiveHarnessCmd = useMemo(() => {
+    const lines: string[] = [];
+    for (const spec of HARNESS_SPECS) {
+      for (const dir of customDirs[spec.slug] ?? []) {
+        lines.push(`tapekeep harnesses add ${spec.slug} ${shellQuoteArg(dir)}`);
+      }
+    }
+    if (lines.length === 0) {
+      return "tapekeep harnesses add";
+    }
+    return lines.join("\n");
+  }, [customDirs]);
+
+  const activeHarnessSpec =
+    HARNESS_SPECS.find((s) => s.slug === selectedHarness) ?? HARNESS_SPECS[0];
+
+  const copyOnboard = async () => {
+    if (!onboardCmd) return;
+    const ok = await copyTextToClipboard(onboardCmd);
+    if (ok) {
+      setCopiedCmd(true);
+      window.setTimeout(() => setCopiedCmd(false), 1600);
+    }
+  };
+
+  const copyAddCmd = async () => {
+    const ok = await copyTextToClipboard(additiveHarnessCmd);
+    if (ok) {
+      setCopiedAddCmd(true);
+      window.setTimeout(() => setCopiedAddCmd(false), 1600);
+    }
+  };
+
+  return (
+    <div>
+      {error ? <div className="alert alert-danger">{error}</div> : null}
+      {minted ? (
+        <div className="onboard-box" ref={mintedRef}>
+          <div className="onboard-head">
+            <strong>
+              Minted {minted.scope} token for @{minted.actor} (shown once)
+            </strong>
+            <button type="button" className="btn btn-primary" onClick={() => void copyOnboard()}>
+              {copiedCmd ? "Copied setup command" : "Copy setup command"}
+            </button>
+          </div>
+          <p className="muted">
+            Send this command to @{minted.actor} to connect their machine to this archive server.
+          </p>
+          <pre>{onboardCmd}</pre>
+        </div>
+      ) : null}
+
+      <div className="panel">
+        <div className="panel-head">
+          <strong>Harnesses &amp; collector paths</strong>
+          <span className="muted">Client-side read-only scrape locations</span>
+        </div>
+        <div className="p-md">
+          <p className="muted harness-setup-intro">
+            By default, the thin <code>tapekeep</code> client scans each harness&apos;s standard
+            location on developer laptops and streams redacted traces here in the background. Add
+            extra directories per harness whenever your team uses custom profiles or multiple
+            accounts, or run <code>tapekeep harnesses add</code> interactively on any machine.
+          </p>
+
+          <form className="bar-group harness-add-form" onSubmit={handleAddCustomDir}>
+            <select
+              className="select"
+              aria-label="Select harness for custom folder"
+              value={selectedHarness}
+              onChange={(e) => setSelectedHarness(e.target.value)}
+            >
+              {HARNESS_SPECS.map((spec) => (
+                <option key={spec.slug} value={spec.slug}>
+                  {spec.name} ({spec.slug})
+                </option>
+              ))}
+            </select>
+            <input
+              ref={dirInputRef}
+              className="input harness-dir-input"
+              placeholder={activeHarnessSpec ? `e.g. ${activeHarnessSpec.placeholder}` : "~/path"}
+              value={newDirInput}
+              onChange={(e) => setNewDirInput(e.target.value)}
+            />
+            <button type="submit" className="btn btn-primary">
+              Add folder
+            </button>
+          </form>
+        </div>
+
+        <div className="table-wrap">
+          <table className="std-table">
+            <thead>
+              <tr>
+                <th>Harness</th>
+                <th>Standard default path</th>
+                <th>Extra folders (additive)</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {HARNESS_SPECS.map((spec) => {
+                const extras = customDirs[spec.slug] ?? [];
+                return (
+                  <tr key={spec.slug}>
+                    <td>
+                      <div className="harness-cell-name">{spec.name}</div>
+                      <div className="mono muted harness-cell-slug">{spec.slug}</div>
+                    </td>
+                    <td>
+                      <div className="mono harness-default-path">{spec.defaultPaths}</div>
+                    </td>
+                    <td>
+                      {extras.length === 0 ? (
+                        <span className="muted">Default only</span>
+                      ) : (
+                        <div className="dir-chip-list">
+                          {extras.map((dir) => (
+                            <span key={dir} className="dir-chip">
+                              <span className="mono">{dir}</span>
+                              <button
+                                type="button"
+                                className="dir-chip-rm"
+                                aria-label={`Remove ${dir} from ${spec.name}`}
+                                onClick={() => handleRemoveCustomDir(spec.slug, dir)}
+                              >
+                                x
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setSelectedHarness(spec.slug);
+                          dirInputRef.current?.focus();
+                        }}
+                      >
+                        + Add
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="harness-cmd-foot">
+          <div className="harness-cmd-head">
+            <span className="mono muted">
+              {extraFlagList.length > 0
+                ? `Run on an existing laptop (${extraFlagList.length} extra folder${extraFlagList.length === 1 ? "" : "s"}, hot-reloaded in 5s)`
+                : "Interactive CLI folder setup on any developer laptop"}
+            </span>
+            <button type="button" className="btn" onClick={() => void copyAddCmd()}>
+              {copiedAddCmd ? "Copied" : "Copy command"}
+            </button>
+          </div>
+          <pre className="harness-cmd-pre">{additiveHarnessCmd}</pre>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel-head">
+          <strong>Mint scoped bearer token</strong>
+        </div>
+        {mintError ? (
+          <div className="alert alert-danger" role="alert">
+            {mintError}
+          </div>
+        ) : null}
+        <div className="p-md">
+          <form className="bar-group" onSubmit={(e) => void handleMint(e)}>
+            <input
+              className="input"
+              placeholder="Actor handle (e.g. alice)"
+              value={actorHandle}
+              onChange={(e) => setActorHandle(e.target.value)}
+              required
+            />
+            <select
+              className="select"
+              aria-label="Token scope"
+              value={scope}
+              onChange={(e) => setScope(e.target.value)}
+            >
+              <option value="ingest">ingest</option>
+              <option value="read">read</option>
+              <option value="mcp_read">mcp_read</option>
+              <option value="export">export</option>
+              <option value="admin">admin</option>
+            </select>
+            <button type="submit" className="btn btn-primary">
+              Mint token
+            </button>
+          </form>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel-head">
+          <strong>Scoped tokens</strong>
+        </div>
+        {revokeError ? (
+          <div className="alert alert-danger" role="alert">
+            {revokeError}
+          </div>
+        ) : null}
+        <div className="table-wrap">
+          <table className="std-table">
+            <thead>
+              <tr>
+                <th>Prefix</th>
+                <th>Actor</th>
+                <th>Scope</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(data?.tokens ?? []).map((tok) => (
+                <tr key={tok.token_id}>
+                  <td className="mono">{tok.token_prefix}</td>
+                  <td className="mono">{tok.actor_handle}</td>
+                  <td>
+                    <span className="badge">{tok.scope}</span>
+                  </td>
+                  <td>
+                    {tok.revoked_at ? (
+                      <span className="badge badge-danger">revoked</span>
+                    ) : (
+                      <span className="badge badge-ok">active</span>
+                    )}
+                  </td>
+                  <td>
+                    {tok.revoked_at ? (
+                      "-"
+                    ) : confirmingRevoke === tok.token_id ? (
+                      <div className="bar-group">
+                        <button
+                          type="button"
+                          className="btn"
+                          autoFocus
+                          onClick={() => setConfirmingRevoke(null)}
+                        >
+                          Keep
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          onClick={() => void handleRevoke(tok.token_id)}
+                        >
+                          Revoke for good
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        aria-label={`Revoke token ${tok.token_prefix}`}
+                        onClick={() => setConfirmingRevoke(tok.token_id)}
+                      >
+                        Revoke
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel-head">
+          <strong>Recent audit trail</strong>
+        </div>
+        <div className="table-wrap">
+          <table className="std-table">
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Actor</th>
+                <th>Action</th>
+                <th>Target</th>
+                <th>Outcome</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(data?.audits ?? []).map((a) => (
+                <tr key={a.audit_seq}>
+                  <td className="mono muted">{a.occurred_at.slice(0, 19).replace("T", " ")}</td>
+                  <td className="mono">{a.actor_handle}</td>
+                  <td className="mono">{a.action}</td>
+                  <td className="mono">{a.target_id ?? "-"}</td>
+                  <td>
+                    <span className="badge">{a.outcome}</span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}

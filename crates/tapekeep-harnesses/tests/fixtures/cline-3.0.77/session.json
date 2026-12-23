@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "session_id": "1797952996890_ssh4j",
+  "source": "cli",
+  "pid": 14259,
+  "started_at": "2026-12-22T15:23:16.898Z",
+  "ended_at": "2026-12-22T15:24:01.397Z",
+  "exit_code": 0,
+  "status": "completed",
+  "interactive": false,
+  "provider": "openai-compatible",
+  "model": "mock",
+  "cwd": "/tmp/qa/cline2/proj",
+  "workspace_root": "/tmp/qa/cline2/proj",
+  "enable_tools": true,
+  "enable_spawn": false,
+  "enable_teams": false,
+  "prompt": "Probe one: platypus-turnstile",
+  "metadata": {
+    "sessionHistoryOrigin": {
+      "mode": "user",
+      "version": "3.0.77"
+    },
+    "git": {
+      "url": "git@github.com:acme/alpha.git"
+    },
+    "title": "Probe one: platypus-turnstile",
+    "totalCost": 0,
+    "aggregatedAgentsCost": 0,
+    "usage": {
+      "inputTokens": 1212,
+      "outputTokens": 172,
+      "cacheReadTokens": 80,
+      "cacheWriteTokens": 0,
+      "totalCost": 0
+    },
+    "aggregateUsage": {
+      "inputTokens": 1212,
+      "outputTokens": 172,
+      "cacheReadTokens": 80,
+      "cacheWriteTokens": 0,
+      "totalCost": 0
+    },
+    "terminal_marker": "failed_external_process_exit",
+    "terminal_marker_at": "2026-12-22T15:24:01.324Z",
+    "terminal_marker_pid": 14259,
+    "terminal_marker_source": "stale_session_reconciler"
+  },
+  "messages_path": "/tmp/qa/cline2/.cline/data/sessions/1797952996890_ssh4j/1797952996890_ssh4j.messages.json"
+}

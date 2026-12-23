@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  # why: GitHub starts nothing for pushes made before Actions was turned on, so the tests must be startable by hand
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The organisation's rules look for these two names: "rust-ci / Secrets Scan" and "ci".
+  rust-ci:
+    uses: AgentOSS-org/.github/.github/workflows/rust-ci-reusable.yml@d9758a2f9c9b66e0dbefd68a3e58bcdc74f184f0
+
+  ci:
+    name: ci
+    # Without always(), a failure above would skip this job, and GitHub counts a skipped required check as passed.
+    if: always()
+    needs: [rust-ci]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every Rust CI job to have passed
+        env:
+          RESULT: ${{ needs.rust-ci.result }}
+        run: |
+          echo "rust-ci: ${RESULT}"
+          [ "$RESULT" = "success" ]

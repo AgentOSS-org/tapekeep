@@ -1,0 +1,158 @@
+name: Desktop Release Artifacts
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  # A manual run is a rehearsal: it builds and packages everything, then stops before any release is touched.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  # Keeps macOS tar from adding "._" metadata files to the archives.
+  COPYFILE_DISABLE: "1"
+
+jobs:
+  build-desktop:
+    name: Build ${{ matrix.artifact }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            packages: "-p tapekeep-cli -p tapekeep-server"
+            bins: "tapekeep tapekeepd"
+            artifact: "tapekeep-aarch64-apple-darwin.tar.gz"
+            archive: tar
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            packages: "-p tapekeep-cli -p tapekeep-server"
+            bins: "tapekeep tapekeepd"
+            artifact: "tapekeep-x86_64-apple-darwin.tar.gz"
+            archive: tar
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            packages: "-p tapekeep-cli -p tapekeep-server"
+            bins: "tapekeep.exe tapekeepd.exe"
+            artifact: "tapekeep-x86_64-pc-windows-msvc.zip"
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: |
+          channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          [ -n "$channel" ] || { echo "rust-toolchain.toml names no channel" >&2; exit 1; }
+          rustup toolchain install "$channel" --profile minimal --no-self-update --target "${{ matrix.target }}"
+      - name: Build release binaries
+        run: cargo build --locked --release --target "${{ matrix.target }}" ${{ matrix.packages }}
+      - name: Run each binary once
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          for b in ${{ matrix.bins }}; do
+            out="$("target/${{ matrix.target }}/release/${b}" --version)"
+            echo "${b}: ${out}"
+            if [ -n "$TAG" ] && [[ "$out" != *"${TAG#v}"* ]]; then
+              echo "${b} reports '${out}', expected ${TAG#v}" >&2
+              exit 1
+            fi
+          done
+      - name: Stage licences and binaries
+        run: |
+          mkdir -p dist/stage
+          for b in ${{ matrix.bins }}; do
+            cp "target/${{ matrix.target }}/release/${b}" dist/stage/
+          done
+          cp LICENSE NOTICE crates/tapekeep-server/assets/fonts/IBM-PLEX-OFL.txt dist/stage/
+          cargo metadata --format-version 1 --locked > dist/metadata.json
+          cat > dist/licenses.py <<'PY'
+          import json, pathlib
+
+          meta = json.loads(pathlib.Path("dist/metadata.json").read_text(encoding="utf-8"))
+          lines = set()
+          for p in meta["packages"]:
+              licence = p.get("license") or "UNSPECIFIED"
+              repo = p.get("repository") or ""
+              lines.add(f"{p['name']} {p['version']} ({licence}) {repo}".rstrip())
+          out = pathlib.Path("dist/stage/THIRD_PARTY_LICENSES")
+          out.write_text("\n".join(sorted(lines)) + "\n", encoding="utf-8", newline="\n")
+          PY
+          python3 dist/licenses.py || python dist/licenses.py
+          test -s dist/stage/THIRD_PARTY_LICENSES
+      - name: Package tar.gz
+        if: matrix.archive == 'tar'
+        run: tar -C dist/stage -czf "dist/${{ matrix.artifact }}" .
+      - name: Package zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path dist/stage/* -DestinationPath "dist/${{ matrix.artifact }}"
+      - name: Install it, run what the installer suggests, remove it
+        timeout-minutes: 8
+        run: python3 tests/installer-real.py "dist/${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  test-windows:
+    name: Tests on Windows
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep the line endings of the repo
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --no-self-update
+      - name: Test everything that ships
+        run: cargo test --locked --no-fail-fast -p tapekeep-schema -p tapekeep-redact -p tapekeep-spool -p tapekeep-harnesses -p tapekeep-store -p tapekeep-cli -p tapekeep-server
+
+  publish-desktop-draft:
+    name: Upload Desktop Artifacts to Draft Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build-desktop
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload the archives to a draft release
+        run: |
+          # Listing also shows drafts and, unlike a lookup by tag, tells "no such release" apart from a failed request.
+          state="$(gh api --paginate "repos/${GH_REPO}/releases" --jq '.[] | select(.tag_name == env.TAG) | if .draft then "draft" else "published" end')"
+          case "$state" in
+            "") gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "Draft: waiting for the Linux archives and the signed SHA256SUMS." ;;
+            draft) ;;
+            *) echo "Release ${TAG} is already published or duplicated (${state}); refusing to replace its files." >&2; exit 1 ;;
+          esac
+          gh release upload "$TAG" dist/* --clobber

@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a focused improvement within Tapekeep's collector, archive, or exporter scope
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We welcome feedback. External code and documentation contributions are closed for now.
+        Please leave out patches, implementation code, real transcripts and credentials.
+        [Report security problems privately](https://github.com/AgentOSS-org/tapekeep/blob/main/SECURITY.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What outcome would help?
+      description: Describe what you would like to happen in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives / Workarounds Considered

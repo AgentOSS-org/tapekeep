@@ -1,0 +1,32 @@
+services:
+  tapekeepd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:7620:7620"
+    command: ["--db", "/var/lib/tapekeep/archive.db", "serve", "--listen", "0.0.0.0:7620"]
+    volumes:
+      - tapekeep-data:/var/lib/tapekeep
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  postgres:
+    image: postgres:16-alpine
+    profiles:
+      - postgres
+    environment:
+      POSTGRES_DB: tapekeep
+      POSTGRES_USER: tapekeep
+      POSTGRES_PASSWORD: ${TAPEKEEP_PG_PASSWORD:?set TAPEKEEP_PG_PASSWORD}
+    volumes:
+      - tapekeep-pg:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  tapekeep-data:
+  tapekeep-pg:

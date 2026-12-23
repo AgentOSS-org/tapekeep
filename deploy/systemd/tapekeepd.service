@@ -1,0 +1,30 @@
+[Unit]
+Description=Tapekeep archive daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tapekeep
+Group=tapekeep
+UMask=0077
+StateDirectory=tapekeep
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/tapekeep
+ExecStart=/usr/local/bin/tapekeepd --db /var/lib/tapekeep/archive.db serve --listen 127.0.0.1:7620 --secure-cookies --trusted-proxies 127.0.0.1,::1
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/tapekeep
+
+[Install]
+WantedBy=multi-user.target

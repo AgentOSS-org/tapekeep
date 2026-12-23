@@ -1,0 +1,79 @@
+# Changelog
+
+All notable changes to Tapekeep are documented in this file. Format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-22
+
+The first release. Tapekeep records the sessions of your AI coding tools into one archive that you host and can search.
+
+### Known issues
+- **Teams: please wait for 1.0.1 before you connect Tapekeep to a team server (`tapekeep connect` or `tapekeep login`).** After `tapekeep connect` or `tapekeep login`, the team can receive chats you did not choose: chats from before you joined, and new chats from other repos. Using Tapekeep by yourself is not affected.
+- Keys of these services are not recognized yet when they stand alone in a chat, and are saved readable: Cerebras, Figma, Fireworks, Groq, Linear, Notion, NVIDIA, Perplexity, Replicate, Sentry, Supabase, Tavily and Vercel. The same is true for sign-in codes of Codex CLI and Google.
+- Chats of Codex CLI 0.31 and older are not read yet.
+- After an update, run `tapekeep down` once, then `tapekeep up`. Until then the old server keeps running.
+- Log files that your user may not open, for example after running a tool with `sudo`, are left out without a message.
+- Only with `--otlp-listen`: if you stop Tapekeep with Ctrl+C while an import is running, a repeated prompt from the last ten seconds can be lost. The log files of your tools are not affected.
+
+### Recording
+- Reads the logs your tools already write, read-only. Nothing to change in the tools themselves.
+- Amp is the exception: it keeps its chats on its own server. `tapekeep up` asks once whether your own `amp` program may fetch the ones made on this computer. `tapekeep amp off` or `on` changes your answer later.
+- Works with Amp, Antigravity, Claude Code, Cline, Codex CLI, Cursor (now Grok Build), Gemini CLI, GitHub Copilot (VS Code and CLI), Goose, Grok 1 and Grok 2 in the terminal, Kilo Code, OpenCode, Pi and Roo Code.
+- Saves prompts, replies, tool calls and their results, errors, times, token counts and the repository. The same log gives the same archive, however often it is read.
+- When a tool starts a helper agent, the helper gets a session of its own, linked to the chat that started it.
+- When you fork a chat in the Cline CLI, Codex CLI, GitHub Copilot, Kilo Code 7 or OpenCode, the tokens of the shared part are counted once, in the older chat. Outside Codex CLI, the fork keeps the copied messages, so you can read each chat on its own.
+- When you fork a Grok chat, the shared part is saved once, in the older chat.
+- When you fork a Claude Code chat, the tokens of the shared part are counted once, in whichever of the two chats Tapekeep reads first.
+- `tapekeep up` starts an archive on your own computer, brings in the sessions already there and keeps recording, in every repository. `--background` keeps it running with systemd on Linux or launchd on macOS; `tapekeep down` stops it, and `tapekeep up --port` moves it to another port.
+- On the first start the newest sessions come first, and you can look at them while older ones are still being read.
+- `tapekeep connect` sends sessions to a team server instead. Please read the first known issue above before you use it.
+- Offline, sessions wait on your disk, 512 MiB by default, and are sent later.
+- More than one folder per tool: `tapekeep harnesses add`.
+- `tapekeep ingest` brings in sessions from any other tool as JSON lines. The README describes the format.
+- `tapekeep watch --otlp-listen` receives OpenTelemetry over HTTP from tools on your own computer.
+
+### Privacy
+- Keys, tokens, passwords and card numbers that the rules recognize are removed on your computer, before anything is stored or sent. If the rules can't load, nothing is sent.
+- `tapekeep init` limits recording to the repositories you name. A session is then saved until it enters a repository that is not on your list, and `tapekeep status` says where it stopped.
+- A `.traceignore` file in a repository leaves out all or some of its folders. `tapekeep preview` shows what would be removed, without saving anything.
+- `tapekeep audit` shows secrets lying in your logs, sessions about to be deleted, and what your tokens would cost at the makers' list prices. Models it has no price for are named, not guessed. It changes nothing and sends nothing.
+- No telemetry. Sending feedback is off until you turn it on.
+
+### Searching and exporting
+- Web console with a session list, a timeline of each session and the most common failures.
+- The session list folds helper agents under the chat that started them, and the timeline links to them when the tool's log says which call started them.
+- The terminal, the MCP server and the exports also say which chat a helper belongs to.
+- `tapekeep search`, `show`, `failures` and `stats` in the terminal, all with `--json` and fixed exit codes for scripts.
+- MCP server, so a coding agent can search past sessions itself. `tapekeep mcp config` sets it up for Claude Code, Codex, Cursor, OpenCode, Gemini CLI and Antigravity.
+- HTTP API, described at `/v1/openapi.json`.
+- Export as JSON lines, Parquet, OpenAI chat, Anthropic chat, eval cases, or the raw logs with secrets removed.
+
+### Running a team server
+- `tapekeepd` stores in SQLite, or in PostgreSQL 16 or newer.
+- People sign in with a name and password. Each token has one purpose, such as sending or reading, and can be limited to some repositories. Turning a person off ends their logins and tokens, and you can turn them on again, with new tokens. A log keeps who did what.
+- `backup` and `restore` for SQLite. Before a later version changes a SQLite archive, the server copies it. PostgreSQL archives are not copied: back them up yourself first.
+- `/healthz`, `/readyz` and `/metrics` for monitoring, and `tapekeepd doctor` for a report without secrets.
+
+### Installing
+- Linux and macOS on x86-64 and ARM64, and Windows on x86-64. Every system gets both programs, `tapekeep` and the server `tapekeepd`. The installers check a signature and checksum before they install anything.
+- `tapekeep demo` opens a sample archive and removes it when you stop it.
+- `tapekeep uninstall` removes the programs and keeps your archive.
+
+### Known limits
+- Search covers everything that you and the agent wrote. Of a tool's output it covers only the first 512 characters for Claude Code and Codex CLI, and the first 2,048 for Cline. The whole output is saved and shown.
+- The Parquet export holds only that short text of a tool's output. JSON lines and the raw logs hold all of it.
+- Windows has no background service yet: run `tapekeep up` and keep that window open.
+- Windsurf is not supported.
+- In VS Code's classic Copilot chat, the input token count is too low and helper agents have no token counts, because VS Code doesn't write them down. What a helper says between its tool calls is saved only for about the 20 most recent chats of each workspace, because VS Code keeps no more. Its default mode is not affected.
+- OpenTelemetry over gRPC is not supported, and metrics are not stored. Telemetry also holds less than a tool's own log, so for Claude Code, Codex and Gemini CLI the log is the better source.
+- With a list of allowed repositories, Tapekeep goes by the folder the tool writes in its log. A command that reads a file of another repository by its full path is still saved.
+- In forks made with older GitHub Copilot versions, which don't note tokens for each call, the copied tokens count twice.
+- If the older chat was deleted before Tapekeep read it, a fork's shared tokens are missing, except in Claude Code and Grok.
+- If a Codex CLI log has no start times for its turns, a fork still counts the copied part again.
+- Token counts and the model of a Cursor chat are saved when Cursor writes them down. Its current version can leave out the counts and write only "default" as the model.
+- A chat whose file is very large is not saved: over 512 MB for GitHub Copilot in VS Code, over 64 MB for Cline, Gemini CLI, Roo Code and the older Kilo Code extension. `tapekeep status` names the file.
+- When Codex agents write to each other, those messages are saved without their text.
+- The Cline 3 extension keeps no log for its helper agents, so their work can't be saved as sessions of their own.

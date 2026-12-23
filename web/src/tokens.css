@@ -1,0 +1,162 @@
+/* why: single source of Cobalt Constellation + architectural vertical-rail design tokens for tapekeepd console matching tapekeep.dev with zero raw hex in component CSS */
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-sans-latin-400-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-sans-latin-500-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono-latin-500-normal.woff2") format("woff2");
+}
+
+:root {
+  color-scheme: light;
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --surface-subtle: #f5f7fb;
+  --surface-elevated: #eef2fa;
+  --surface-tint: #f3f6fd;
+  --ink: #0a0c10;
+  --ink-muted: #475467;
+  --ink-faint: #5b677b;
+  --line: #e2e7f0;
+  --line-strong: #cbd3e2;
+  --rail: #d8dfec;
+  --rail-guide: rgba(15, 23, 42, 0.055);
+  --rail-hatch: rgba(32, 89, 238, 0.085);
+  --rail-seam-bg: #f4f7fc;
+  --crosshair: #8fa1c2;
+  --cobalt-dot-tint: rgba(32, 89, 238, 0.085);
+  --cobalt-glow: rgba(32, 89, 238, 0.14);
+  --cobalt-wash: rgba(32, 89, 238, 0.055);
+  --accent: #2059ee;
+  --accent-hover: #1847c8;
+  --accent-ink: #ffffff;
+  --accent-subtle: #edf4ff;
+  --accent-border: #bfd4ff;
+  --danger: #b42318;
+  --danger-bar: #dc2626;
+  --danger-subtle: #fef3f2;
+  --danger-border: #fecaca;
+  --danger-row: #fff7f7;
+  --success: #047857;
+  --success-bar: #059669;
+  --success-subtle: #ecfdf5;
+  --warn: #b45309;
+  --warn-subtle: #fffbeb;
+  --bar-user: #334155;
+  --bar-tool: #64748b;
+  --bar-grid: rgba(15, 23, 42, 0.07);
+  --drawer-shadow: -8px 0 28px rgba(10, 12, 16, 0.12);
+  --card-shadow: 0 20px 50px rgba(32, 89, 238, 0.1), 0 1px 3px rgba(10, 12, 16, 0.05);
+  --focus-ring: #2059ee;
+  --code-bg: #0b0f17;
+  --code-surface: #111622;
+  --code-line: #1e2736;
+  --code-ink: #eef2f7;
+  --code-muted: #94a3b8;
+  --code-accent: #75b3ff;
+  --code-ok: #34d399;
+
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --text-xs: 11px;
+  --text-sm: 12.5px;
+  --text-base: 14px;
+  --text-lg: 18px;
+  --weight-regular: 400;
+  --weight-medium: 500;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+  --ease-fast: 100ms cubic-bezier(0.2, 0, 0, 1);
+  --ease-base: 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #07090e;
+  --surface: #0c1018;
+  --surface-subtle: #111623;
+  --surface-elevated: #172031;
+  --surface-tint: #0a101d;
+  --ink: #f1f5f9;
+  --ink-muted: #94a3b8;
+  --ink-faint: #7c8ba1;
+  --line: #1b2333;
+  --line-strong: #29354c;
+  --rail: #1e283b;
+  --rail-guide: rgba(148, 163, 184, 0.065);
+  --rail-hatch: rgba(117, 179, 255, 0.11);
+  --rail-seam-bg: #090d16;
+  --crosshair: #536b92;
+  --cobalt-dot-tint: rgba(117, 179, 255, 0.1);
+  --cobalt-glow: rgba(32, 89, 238, 0.28);
+  --cobalt-wash: rgba(117, 179, 255, 0.08);
+  --accent: #75b3ff;
+  --accent-hover: #9cc8ff;
+  --accent-ink: #081224;
+  --accent-subtle: #10203d;
+  --accent-border: #1e3a6d;
+  --danger: #fb7185;
+  --danger-bar: #f43f5e;
+  --danger-subtle: #2a121b;
+  --danger-border: #5b1d2e;
+  --danger-row: #1d1018;
+  --success: #34d399;
+  --success-bar: #10b981;
+  --success-subtle: #0d281f;
+  --warn: #fbbf24;
+  --warn-subtle: #291e0c;
+  --bar-user: #94a3b8;
+  --bar-tool: #64748b;
+  --bar-grid: rgba(148, 163, 184, 0.1);
+  --drawer-shadow: -8px 0 32px rgba(0, 0, 0, 0.55);
+  --card-shadow: 0 24px 56px rgba(0, 0, 0, 0.52);
+  --focus-ring: #75b3ff;
+  --code-bg: #060910;
+  --code-surface: #0c121e;
+  --code-line: #1b2538;
+  --code-ink: #eef2f7;
+  --code-muted: #94a3b8;
+  --code-accent: #75b3ff;
+  --code-ok: #34d399;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ease-fast: 0ms linear;
+    --ease-base: 0ms linear;
+  }
+}
