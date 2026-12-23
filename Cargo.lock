@@ -90,7 +90,7 @@ checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
 dependencies = [
  "base64ct",
  "blake2",
- "cpufeatures 0.3.2",
+ "cpufeatures",
  "password-hash",
 ]
 
@@ -253,7 +253,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "constant_time_eq",
- "cpufeatures 0.3.2",
+ "cpufeatures",
 ]
 
 [[package]]
@@ -357,7 +357,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.2",
+ "cpufeatures",
  "rand_core",
 ]
 
@@ -482,15 +482,6 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
-
-[[package]]
-name = "cpufeatures"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "cpufeatures"
@@ -1420,7 +1411,7 @@ dependencies = [
  "md-5",
  "memchr",
  "rand",
- "sha2 0.11.3",
+ "sha2",
  "stringprep",
 ]
 
@@ -1966,23 +1957,12 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.2",
+ "cpufeatures",
  "digest 0.11.3",
 ]
 
@@ -2145,7 +2125,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "serde",
- "sha2 0.10.9",
+ "sha2",
  "subtle",
  "tapekeep-schema",
  "thiserror",
@@ -2166,7 +2146,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tapekeep-harnesses",
  "tapekeep-redact",
  "tapekeep-schema",
@@ -2242,7 +2222,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tapekeep-schema",
  "tempfile",
  "thiserror",
@@ -2261,7 +2241,7 @@ dependencies = [
  "hmac 0.12.1",
  "rustix",
  "serde",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "thiserror",
  "zstd",
@@ -2282,7 +2262,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tapekeep-auth",
  "tapekeep-export",
  "tapekeep-mcp",
