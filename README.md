@@ -19,6 +19,21 @@ irm https://get.tapekeep.dev/install.ps1 | iex
 ```
 
 <details>
+<summary>npm, uv, Homebrew or Scoop</summary>
+
+| With | Run |
+|---|---|
+| npm | `npm install -g @agentoss/tapekeep` |
+| uv | `uv tool install tapekeep` |
+| pipx | `pipx install tapekeep` |
+| Homebrew | `brew install AgentOSS-org/tap/tapekeep` |
+| Scoop | `scoop bucket add agentoss https://github.com/AgentOSS-org/scoop-bucket`, then `scoop install tapekeep` |
+
+Update Tapekeep the same way you installed it. `tapekeep update` is for the install scripts above.
+
+</details>
+
+<details>
 <summary>Requirements</summary>
 
 The installer needs OpenSSH and, on Linux, glibc. You can also [build from source](docs/guide.md#build-from-source).

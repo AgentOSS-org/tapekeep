@@ -1,0 +1,19 @@
+# why: a weak test in the redaction could let a secret into the archive, so only that crate is looked at so far
+examine_globs = ["crates/tapekeep-redact/src/**/*.rs"]
+additional_cargo_args = ["--locked"]
+# why: a mutant that loops for ever must not hold up the run, and the tests take a few seconds
+minimum_test_timeout = 30
+
+# why: each of these changes nothing that a test could see. One more is always reported on Linux and Mac:
+# why: "replace == with != in TraceIgnore::is_ignored" at the backslash, which only Windows reads; two others there have that name
+exclude_re = [
+    # why: this wipes the key from memory when it is no longer needed, and safe code cannot look there afterwards
+    "<impl Drop for Redactor>::drop",
+    # why: the text before a cut is shortened to its last 512 or 64 bytes; this keeps up to three bytes more
+    "replace \\+= with -= in (Redactor::would_hide_at|ends_with_code)",
+    # why: twice a digit is even, so it is never exactly 9
+    "replace > with >= in validate_match",
+    # why: only Windows refuses to read a locked file, and elsewhere the answer is always no
+    "replace is_being_filled -> bool with false",
+    "replace == with != in is_being_filled",
+]

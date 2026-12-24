@@ -46,52 +46,38 @@ pub fn open_regular_under(
             _ => return Err(SafeFsError::UnsafePath(rel_path.display().to_string())),
         }
     }
-    if parts.is_empty() {
+    let Some((name, above)) = parts.split_last() else {
         return Err(SafeFsError::UnsafePath(rel_path.display().to_string()));
-    }
+    };
 
     #[cfg(unix)]
     {
-        use std::fs::OpenOptions;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::MetadataExt;
 
-        let base_meta = std::fs::symlink_metadata(base_dir)
-            .map_err(|e| SafeFsError::Io(base_dir.display().to_string(), e))?;
-        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
-            return Err(SafeFsError::RejectedFile(
-                base_dir.display().to_string(),
-                "base directory is symlink or non-directory".into(),
-            ));
-        }
+        use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
+        use rustix::io::{Errno, retry_on_intr};
 
-        let mut cur = base_dir.to_path_buf();
-        for seg in &parts[..parts.len() - 1] {
-            cur.push(seg);
-            let meta = std::fs::symlink_metadata(&cur)
-                .map_err(|e| SafeFsError::Io(rel_path.display().to_string(), e))?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(SafeFsError::RejectedFile(
-                    rel_path.display().to_string(),
-                    "symlink or non-directory intermediate component".into(),
-                ));
+        let refused = |e: Errno, why: &str| match e {
+            Errno::LOOP | Errno::NOTDIR => {
+                SafeFsError::RejectedFile(rel_path.display().to_string(), why.into())
             }
-        }
-        cur.push(&parts[parts.len() - 1]);
+            _ => SafeFsError::Io(rel_path.display().to_string(), e.into()),
+        };
+        let base = open_folder(CWD, base_dir.as_os_str())
+            .map_err(|e| why_base_is_refused(base_dir, rel_path, e))?;
+        let base_uid = fstat(&base)
+            .map_err(|e| SafeFsError::Io(base_dir.display().to_string(), e.into()))?
+            .st_uid;
 
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&cur)
-            .map_err(|err| {
-                if err.raw_os_error() == Some(libc::ELOOP) {
-                    SafeFsError::RejectedFile(
-                        rel_path.display().to_string(),
-                        "symlink leaf rejected".into(),
-                    )
-                } else {
-                    SafeFsError::Io(rel_path.display().to_string(), err)
-                }
-            })?;
+        let mut folder = base;
+        for part in above {
+            folder = open_folder(&folder, part)
+                .map_err(|e| refused(e, "symlink or non-directory intermediate component"))?;
+        }
+        let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = retry_on_intr(|| openat(&folder, name, how, Mode::empty()))
+            .map(File::from)
+            .map_err(|e| refused(e, "symlink leaf rejected"))?;
 
         let meta = file
             .metadata()
@@ -108,10 +94,10 @@ pub fn open_regular_under(
                 format!("hardlink count {} != 1 rejected", meta.nlink()),
             ));
         }
-        if meta.uid() != base_meta.uid() {
+        if meta.uid() != base_uid {
             return Err(SafeFsError::RejectedFile(
                 rel_path.display().to_string(),
-                format!("owner uid {} != base uid {}", meta.uid(), base_meta.uid()),
+                format!("owner uid {} != base uid {}", meta.uid(), base_uid),
             ));
         }
         let size_bytes = meta.size();
@@ -137,32 +123,49 @@ pub fn open_regular_under(
         ))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let full = base_dir.join(rel_path);
-        let meta = std::fs::symlink_metadata(&full)
-            .map_err(|e| SafeFsError::Io(full.display().to_string(), e))?;
-        if !meta.file_type().is_file() {
-            return Err(SafeFsError::RejectedFile(
-                full.display().to_string(),
-                "symlink or non-regular file".into(),
-            ));
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // why: FILE_FLAG_OPEN_REPARSE_POINT opens a link itself, FILE_FLAG_BACKUP_SEMANTICS a folder
+        const THE_LINK_ITSELF: u32 = 0x0020_0000 | 0x0200_0000;
+
+        let full = base_dir.join(above.iter().collect::<PathBuf>()).join(name);
+        let failed = |e| SafeFsError::Io(full.display().to_string(), e);
+        let refused = |why: String| SafeFsError::RejectedFile(full.display().to_string(), why);
+        let seen = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(THE_LINK_ITSELF)
+            .open(&full)
+            .map_err(failed)?;
+        if !seen.metadata().map_err(failed)?.is_file() {
+            return Err(refused("symlink or non-regular file".into()));
         }
+        // why: a file that OneDrive keeps online can only be read when it is opened without that flag
+        let file = File::open(&full).map_err(failed)?;
+        let info = |file| winapi_util::file::information(file).map_err(failed);
+        let (seen, opened) = (info(&seen)?, info(&file)?);
+        let (dev_id, inode) = (opened.volume_serial_number(), opened.file_index());
+        if (seen.volume_serial_number(), seen.file_index()) != (dev_id, inode) {
+            return Err(refused("replaced while it was opened".into()));
+        }
+        // why: some network folders count no links at all
+        if opened.number_of_links() > 1 {
+            let links = opened.number_of_links();
+            return Err(refused(format!("hardlink count {links} != 1 rejected")));
+        }
+        let meta = file.metadata().map_err(failed)?;
         if meta.len() > max_bytes {
             return Err(SafeFsError::FileTooLarge {
                 size_bytes: meta.len(),
                 max_bytes,
             });
         }
-        let failed = |e| SafeFsError::Io(full.display().to_string(), e);
-        let file = File::open(&full).map_err(failed)?;
-        let meta = file.metadata().map_err(failed)?;
         let mtime_ns = meta
             .modified()
             .map_err(failed)?
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-        let (dev_id, inode) = volume_and_file_id(&file).map_err(failed)?;
         Ok((
             file,
             FileIdentity {
@@ -175,15 +178,44 @@ pub fn open_regular_under(
     }
 }
 
-#[cfg(windows)]
-fn volume_and_file_id(file: &File) -> std::io::Result<(u64, u64)> {
-    let info = winapi_util::file::information(file)?;
-    Ok((info.volume_serial_number(), info.file_index()))
+// why: the handle stays on this folder, whatever takes its place later
+#[cfg(unix)]
+fn open_folder(
+    above: impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let open = |how| {
+        let how = how | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        rustix::io::retry_on_intr(|| openat(&above, name, how, Mode::empty()))
+    };
+    // why: a folder may let us open a file in it by name and still not let us list it
+    #[cfg(target_os = "linux")]
+    return open(OFlags::PATH);
+    #[cfg(not(target_os = "linux"))]
+    {
+        const O_EXEC_ON_MAC: u32 = 0x4000_0000;
+        match open(OFlags::RDONLY) {
+            Err(rustix::io::Errno::ACCESS) if cfg!(target_vendor = "apple") => {
+                open(OFlags::from_bits_retain(O_EXEC_ON_MAC))
+            }
+            opened => opened,
+        }
+    }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn volume_and_file_id(_file: &File) -> std::io::Result<(u64, u64)> {
-    Ok((0, 0))
+// why: only the message depends on this second look, the file stays closed either way
+#[cfg(unix)]
+fn why_base_is_refused(base_dir: &Path, rel_path: &Path, e: rustix::io::Errno) -> SafeFsError {
+    match std::fs::symlink_metadata(base_dir) {
+        Err(e) => SafeFsError::Io(base_dir.display().to_string(), e),
+        Ok(meta) if !meta.is_dir() => SafeFsError::RejectedFile(
+            base_dir.display().to_string(),
+            "base directory is symlink or non-directory".into(),
+        ),
+        Ok(_) => SafeFsError::Io(rel_path.display().to_string(), e.into()),
+    }
 }
 
 pub fn open_regular_path(path: &Path, max_bytes: u64) -> Result<(File, FileIdentity), SafeFsError> {
@@ -569,6 +601,159 @@ mod tests {
         std::fs::write(&other, b"[]\n").unwrap();
         std::fs::rename(&other, &log).unwrap();
         assert_ne!(look().inode, first.inode);
+    }
+
+    #[test]
+    fn a_folder_or_a_file_with_two_names_is_not_opened() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        std::fs::write(dir.path().join("log.jsonl"), b"{}\n").unwrap();
+        let open = |name: &str| open_regular_path(&dir.path().join(name), 1024);
+        assert!(open("log.jsonl").is_ok());
+        assert!(matches!(open("folder"), Err(SafeFsError::RejectedFile(..))));
+        std::fs::hard_link(dir.path().join("log.jsonl"), dir.path().join("twin")).unwrap();
+        for name in ["log.jsonl", "twin"] {
+            let said = open(name).unwrap_err().to_string();
+            assert!(said.ends_with("hardlink count 2 != 1 rejected"), "{said}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_count_only_from_the_last_folder_on() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("real/chats/deep")).unwrap();
+        for log in ["real/chats/a", "real/chats/deep/a"] {
+            std::fs::write(root.join(log), b"{}\n").unwrap();
+        }
+        symlink(root.join("real"), root.join("linked")).unwrap();
+        symlink(root.join("real/chats"), root.join("real/link")).unwrap();
+        let open = |base: &str, file: &str| {
+            let opened = open_regular_under(&root.join(base), Path::new(file), 1024);
+            opened.map(drop).map_err(|e| e.to_string())
+        };
+        assert_eq!(open("linked/chats", "a"), Ok(()));
+        assert_eq!(open("linked/chats", "deep/a"), Ok(()));
+        for (base, file, why) in [
+            (
+                "real/link",
+                "a",
+                "base directory is symlink or non-directory",
+            ),
+            (
+                "real/chats/a",
+                "a",
+                "base directory is symlink or non-directory",
+            ),
+            (
+                "real",
+                "link/a",
+                "symlink or non-directory intermediate component",
+            ),
+            (
+                "real",
+                "chats/a/a",
+                "symlink or non-directory intermediate component",
+            ),
+        ] {
+            let said = open(base, file).unwrap_err();
+            assert!(said.ends_with(why), "{base} {file}: {said}");
+        }
+        for (base, file) in [("gone", "a"), ("real", "gone/a"), ("real/chats", "gone")] {
+            let said = open(base, file).unwrap_err();
+            assert!(said.contains("No such file"), "{base} {file}: {said}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_folders_say_so_and_pipes_do_not_block() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("chats");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a"), b"{}\n").unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(folder.join("pipe"))
+            .status();
+        assert!(made.unwrap().success());
+        let refused = open_regular_path(&folder.join("pipe"), 1024);
+        assert!(matches!(refused, Err(SafeFsError::RejectedFile(..))));
+
+        let allow = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o311);
+        let without_a_list = open_regular_path(&folder.join("a"), 1024);
+        allow(0o600);
+        let closed = open_regular_path(&folder.join("a"), 1024);
+        let closed_below = open_regular_under(dir.path(), Path::new("chats/a"), 1024);
+        let is_root = File::open(folder.join("a")).is_ok();
+        allow(0o700);
+        assert!(without_a_list.is_ok());
+        for closed in [closed, closed_below].into_iter().filter(|_| !is_root) {
+            assert!(matches!(closed, Err(SafeFsError::Io(_, e)) if is_denied(&e)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_never_leads_outside() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for (folder, text) in [("mine/chats", "mine"), ("theirs", "theirs")] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("log"), text).unwrap();
+        }
+        let chats = root.join("mine/chats");
+        std::os::unix::fs::symlink(root.join("theirs"), root.join("mine/link")).unwrap();
+        let done = AtomicBool::new(false);
+        let (mut read, mut refused) = (0, 0);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let (link, aside) = (root.join("mine/link"), root.join("mine/aside"));
+                while !done.load(Ordering::Relaxed) {
+                    for (from, to) in [
+                        (&chats, &aside),
+                        (&link, &chats),
+                        (&chats, &link),
+                        (&aside, &chats),
+                    ] {
+                        std::fs::rename(from, to).unwrap();
+                    }
+                }
+            });
+            let above = root.join("mine");
+            let mut outside = None;
+            let start = std::time::Instant::now();
+            // why: a busy computer may run only one of the two threads for a while
+            for n in 0.. {
+                let waits = (read == 0 || refused == 0) && start.elapsed().as_secs() < 20;
+                if outside.is_some() || (n >= 20_000 && !waits) {
+                    break;
+                }
+                let (base, file) = [(&chats, "log"), (&above, "chats/log")][n % 2];
+                match open_regular_under(base, Path::new(file), 1024) {
+                    Ok((mut file, _)) => {
+                        let mut text = String::new();
+                        file.read_to_string(&mut text).unwrap();
+                        read += 1;
+                        outside = (text != "mine").then_some((n, text));
+                    }
+                    Err(SafeFsError::RejectedFile(..)) => refused += 1,
+                    Err(_) => {}
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(outside, None);
+        });
+        assert!(read > 0 && refused > 0, "{read} read, {refused} refused");
     }
 
     #[cfg(unix)]

@@ -43,7 +43,7 @@ This repository implements an automatic trace collector for AI coding harnesses 
 ## Security & Threat Model
 
 - **Client-side secret exfiltration prevention:** Deterministic two-pass Rust `RegexSet` redactor + keyed BLAKE3 placeholders run locally before spooling or upload; invalid policy fails closed.
-- **Symlink / TOCTOU / FIFO defense:** Zero-`unsafe` `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` file opening, `fstat` regular-file + `nlink == 1` + UID ownership checks, and hookless `.git/config` parsing.
+- **Symlink / TOCTOU / FIFO defense:** Zero-`unsafe` file opening relative to a folder handle with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `fstat` regular-file + `nlink == 1` + UID ownership checks, and hookless `.git/config` parsing.
 - **Reverse-proxy & VPC auth boundary:** `tapekeepd` enforces `--trusted-proxies` CIDR/IP checks before honoring `X-Forwarded-For`, explicit `--public-url`, `X-Frame-Options: DENY`, strict zero-inline CSP, off-async Argon2id, and append-only audit logs.
 - **MCP indirect prompt-injection defense:** Untrusted trace bodies returned over MCP are wrapped in per-response 128-bit cryptographic nonce fences with a hard token budget, and `send_feedback` is strictly disabled by default (`E_FEEDBACK_DISABLED`).
 
