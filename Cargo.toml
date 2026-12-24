@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 license = "Apache-2.0"
 description = "Automatic passive AI coding-harness trace collector with fail-closed client redaction, offline disk spooling, and SQLite/PostgreSQL archive."
@@ -47,6 +47,10 @@ clone_on_ref_ptr = "warn"
 needless_pass_by_value = "warn"
 inefficient_to_string = "warn"
 exit = "warn"
+
+# why: the update tests hash whole programs, which takes seconds each without this
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 opt-level = "z"

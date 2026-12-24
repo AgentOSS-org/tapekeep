@@ -1,0 +1,12 @@
+composerData:c1	{"composerId":"c1","name":"Parser","status":"completed","createdAt":1766300400000,"lastUpdatedAt":1766300409000,"fullConversationHeadersOnly":[{"bubbleId":"b1"},{"bubbleId":"b2"},{"bubbleId":"b3"}],"modelConfig":{"modelName":"model-u"},"workspaceIdentifier":{"id":"w1","uri":{"scheme":"file","path":"/work/alpha"}},"trackedGitRepos":[{"repoPath":"/work/alpha","branches":[{"branchName":"main"}]}],"subagentInfo":{"parentComposerId":"c0"}}
+bubbleId:c1:b1	{"_v":3,"type":1,"createdAt":"2025-12-21T07:00:01Z","text":"Fix it"}
+bubbleId:c1:b2	{"_v":3,"type":2,"createdAt":"2025-12-21T07:00:02Z","text":"","thinking":{"text":"Look"},"toolFormerData":{"toolCallId":"t1","name":"edit_file_v2","status":"completed","rawArgs":"{\"target_file\":\"a.rs\"}","result":"{\"beforeContentId\":\"composer.content.1\",\"afterContentId\":\"composer.content.2\"}"}}
+bubbleId:c1:b3	{"type":2,"text":"Done","tokenCount":{"inputTokens":100,"outputTokens":30},"errorDetails":{"error":{"details":{"title":"Oh","detail":"no"}}}}
+composer.content.1	a
+b
+c
+
+composer.content.2	a
+x
+c
+

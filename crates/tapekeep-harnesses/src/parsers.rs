@@ -13,6 +13,7 @@ use tapekeep_schema::{
 
 pub(crate) use crate::codex_exit::codex_exit_code;
 use crate::codex_exit::worst_codex_exit_code;
+use crate::codex_old::OldLog;
 
 #[derive(Debug, Default)]
 pub struct ParsedBatchFragment {
@@ -304,10 +305,16 @@ pub struct CodexRolloutState {
     #[serde(default)]
     continues_older_totals: bool,
     #[serde(default)]
+    pub(crate) old_form: Option<OldLog>,
+    #[serde(default)]
     copied_at: Option<DateTime<Utc>>,
 }
 
 impl CodexRolloutState {
+    pub(crate) fn is_new(&self) -> bool {
+        self.thread_id.is_none()
+    }
+
     // why: a fork or helper can start with a copy of the older chat, written anew but with the turns' old start times
     fn follow_copied_history(
         &mut self,
@@ -389,11 +396,11 @@ impl CodexRolloutState {
         }
         let prev = &self.totals;
         let added = CodexTokenTotals {
-            input: (cur.input - prev.input).max(0),
-            cached_input: (cur.cached_input - prev.cached_input).max(0),
-            cache_write: (cur.cache_write - prev.cache_write).max(0),
-            output: (cur.output - prev.output).max(0),
-            reasoning: (cur.reasoning - prev.reasoning).max(0),
+            input: cur.input.saturating_sub(prev.input).max(0),
+            cached_input: cur.cached_input.saturating_sub(prev.cached_input).max(0),
+            cache_write: cur.cache_write.saturating_sub(prev.cache_write).max(0),
+            output: cur.output.saturating_sub(prev.output).max(0),
+            reasoning: cur.reasoning.saturating_sub(prev.reasoning).max(0),
         };
         if added == CodexTokenTotals::default() {
             return None;
@@ -403,7 +410,7 @@ impl CodexRolloutState {
     }
 }
 
-fn codex_texts<'a>(payload: Option<&'a Value>, key: &str) -> Vec<&'a str> {
+pub(crate) fn codex_texts<'a>(payload: Option<&'a Value>, key: &str) -> Vec<&'a str> {
     match payload.and_then(|p| p.get(key)) {
         Some(Value::String(s)) => vec![s],
         Some(Value::Array(parts)) => parts
@@ -420,7 +427,7 @@ fn joined(texts: &[&str]) -> String {
 }
 
 // why: Codex sends its own setup text in the user's name; newer versions label each part, older ones only use tags
-fn codex_typed_texts<'a>(payload: Option<&Value>, texts: &[&'a str]) -> Vec<&'a str> {
+pub(crate) fn codex_typed_texts<'a>(payload: Option<&Value>, texts: &[&'a str]) -> Vec<&'a str> {
     const OWN_TEXT: [&str; 6] = [
         "<environment_context>",
         "<user_instructions>",
@@ -516,7 +523,10 @@ pub fn parse_codex_line(
     state: &mut CodexRolloutState,
     repo_of: impl FnOnce(&str) -> Option<String>,
 ) -> Option<ParsedBatchFragment> {
-    let val: Value = serde_json::from_str(raw_line).ok()?;
+    let mut val: Value = serde_json::from_str(raw_line).ok()?;
+    if let Some(old) = &mut state.old_form {
+        val = old.modernise(val);
+    }
     let own_time = parse_timestamp(val.get("timestamp"));
     let occurred_at = own_time.unwrap_or(fallback_time);
     let top_type = val.get("type").and_then(Value::as_str).unwrap_or("meta");
@@ -561,12 +571,18 @@ pub fn parse_codex_line(
         let ordinal = val.get("ordinal").and_then(Value::as_i64);
         state.follow_copied_history(opens_file, ordinal, (top_type, subtype), payload);
     }
+    let mut why_left_out = None;
+    if let Some(old) = &state.old_form {
+        state.is_in_copied_history = old.is_in_copy();
+        why_left_out = old.why_left_out();
+    }
 
     let is_copy = state.is_written_with_the_copy(opens_file, (top_type, subtype), own_time)
         || state.is_in_copied_history;
 
     // why: other lines carry the folder a single command ran in, which may be another repo
-    let cwd = field("cwd").filter(|_| opens_file || top_type == "turn_context");
+    let cwd = field("cwd")
+        .filter(|_| opens_file || top_type == "turn_context" || state.old_form.is_some());
     let mut model = field("model").map(str::to_string);
     if model.is_some() {
         state.model.clone_from(&model);
@@ -626,7 +642,11 @@ pub fn parse_codex_line(
                         total.input, total.output, total.reasoning
                     ),
                     // why: Codex counts tokens read from and written to a cache as input too, other tools keep them apart
-                    input_tokens: (added.input - added.cached_input - added.cache_write).max(0),
+                    input_tokens: added
+                        .input
+                        .saturating_sub(added.cached_input)
+                        .saturating_sub(added.cache_write)
+                        .max(0),
                     output_tokens: added.output,
                     cache_read_tokens: added.cached_input,
                     cache_write_tokens: added.cache_write,
@@ -683,6 +703,14 @@ pub fn parse_codex_line(
             text_body = format!("{name}({})", truncate_chars(input, 240));
             tool_call = Some(codex_call(field("call_id"), name));
         }
+        ("response_item", "local_shell_call") => {
+            event_kind = EventKind::ToolCall;
+            role = Some("assistant".into());
+            let action = payload.and_then(|p| p.get("action"));
+            let action = action.map(|a| compact_preview(a, 240)).unwrap_or_default();
+            text_body = format!("local_shell({action})");
+            tool_call = Some(codex_call(field("call_id"), "local_shell"));
+        }
         ("response_item", "web_search_call") => {
             event_kind = EventKind::ToolCall;
             role = Some("assistant".into());
@@ -698,9 +726,10 @@ pub fn parse_codex_line(
             let output = joined(&texts);
             text_body = truncate_chars(&output, 512);
             let exit_code = worst_codex_exit_code(&texts);
-            let failed = output
-                .get(..6)
-                .is_some_and(|start| start.eq_ignore_ascii_case("error:"));
+            let failed = output.starts_with("failed in sandbox ")
+                || output
+                    .get(..6)
+                    .is_some_and(|start| start.eq_ignore_ascii_case("error:"));
             if exit_code.is_some_and(|c| c != 0) || failed {
                 let summary = truncate_chars(&output, 400);
                 tool_call = Some(ToolCallRecord {
@@ -778,6 +807,9 @@ pub fn parse_codex_line(
             "function_call" => field("arguments")
                 .and_then(|a| serde_json::from_str::<Value>(a).ok())
                 .and_then(|a| Some(a.get("workdir")?.as_str()?.to_string())),
+            "local_shell_call" => payload
+                .and_then(|p| p.pointer("/action/working_directory")?.as_str())
+                .map(str::to_string),
             "item_completed" => payload.and_then(|p| folder_of(p.get("item")?)),
             "exec_command_begin" | "exec_command_end" => payload.and_then(folder_of),
             _ => None,
@@ -797,7 +829,10 @@ pub fn parse_codex_line(
             parent_link: parent.map(|(_, link)| link),
             parent_call_id: None,
             title: task_name.map(str::to_string),
-            repo_slug: cwd.and_then(repo_of),
+            repo_slug: cwd
+                .and_then(repo_of)
+                .filter(|_| why_left_out.is_none())
+                .or(why_left_out.map(str::to_string)),
             git_branch: None,
             cwd_hash: cwd.map(|c| blake3_hex(c.as_bytes())[..16].to_string()),
             primary_model: model.clone(),
@@ -1192,7 +1227,7 @@ pub(crate) fn extract_generic_usage(u: &Value, dedup_key: &str) -> Option<UsageR
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(0);
-    if input + output + cache_read + cache_write + reasoning == 0 {
+    if [input, output, cache_read, cache_write, reasoning] == [0; 5] {
         return None;
     }
     Some(UsageRecord {
@@ -1368,6 +1403,57 @@ mod fuzz_tests {
             let _ = parse_pi_line("fuzz", "s1", i as i64, &mutated, t, None);
             crate::goose::tests::parse_anything(&mutated);
         }
+    }
+
+    // why: every input here once stopped a reader; `bash fuzz/run.sh <target>` looks for more
+    #[test]
+    fn inputs_that_stopped_a_reader_are_read() {
+        const MOST: i64 = i64::MAX;
+        const LEAST: i64 = i64::MIN;
+        let codex = |counts: Value| {
+            let info = json!({"total_token_usage": counts});
+            json!({"type": "event_msg", "payload": {"type": "token_count", "info": info}})
+                .to_string()
+        };
+        let t = DateTime::UNIX_EPOCH;
+        let mut state = CodexRolloutState::default();
+        let mut used = |line: &str| {
+            let read = parse_codex_line("fuzz", "s1", 1, line, t, &mut state, |_| None);
+            read.unwrap().events[0].usage.clone()
+        };
+        used(&codex(json!({"input_tokens": LEAST, "output_tokens": 1})));
+        let most = used(&codex(json!({"input_tokens": MOST, "output_tokens": 1})));
+        assert_eq!(most.unwrap().input_tokens, MOST);
+        used(&codex(json!({
+            "input_tokens": MOST, "cached_input_tokens": MOST, "cache_write_input_tokens": MOST,
+        })));
+
+        let all = json!({"input_tokens": MOST, "output_tokens": MOST, "cached_tokens": MOST,
+            "input_tokens_details": {"cached_tokens": MOST}});
+        let line = json!({"role": "assistant", "content": "x", "usage": all});
+        let mut generic = crate::json_lines::JsonLines::new("fuzz", None);
+        generic.add_line(line.to_string().as_bytes());
+        let usage = generic.take().1.remove(0).usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.cache_read_tokens), (0, MOST));
+
+        let mut old = CodexRolloutState {
+            old_form: Some(OldLog::default()),
+            ..CodexRolloutState::default()
+        };
+        for line in ["\"x\"", "[1]", "7", "true", "null"] {
+            let read = parse_codex_line("fuzz", "s1", 1, line, t, &mut old, |_| None);
+            assert_eq!(read.unwrap().events[0].event_kind, EventKind::Meta);
+        }
+
+        for raw in [
+            json!({"workspaceIdentifier": {"uri": {"scheme": "file", "path": "\u{e9}:"}}}),
+            json!({"tokenCount": {"inputTokens": MOST, "outputTokens": MOST}}),
+        ] {
+            crate::cursor::tests::parse_anything(&raw.to_string());
+        }
+        let tokens = json!({"input": MOST, "tool": MOST});
+        let chat = json!({"messages": [{"type": "gemini", "content": "x", "tokens": tokens}]});
+        crate::gemini::tests::parse_anything(&chat.to_string());
     }
 }
 

@@ -6,6 +6,8 @@ on:
     branches: [main, develop]
   # why: GitHub starts nothing for pushes made before Actions was turned on, so the tests must be startable by hand
   workflow_dispatch:
+  # GitHub's merge queue tests a pull request together with everything ahead of it.
+  merge_group:
 
 permissions:
   contents: read
@@ -19,16 +21,57 @@ jobs:
   rust-ci:
     uses: AgentOSS-org/.github/.github/workflows/rust-ci-reusable.yml@d9758a2f9c9b66e0dbefd68a3e58bcdc74f184f0
 
+  checks:
+    name: Check ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tapekeep, postgres, specs, deploy, ttfv-soak]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: check-${{ matrix.check }}-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            check-${{ matrix.check }}-${{ runner.os }}-
+      - name: Install SHA-256 verified everystate 0.4.4
+        if: matrix.check == 'specs'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/everystate.tar.gz" https://github.com/mattzcarey/everystate/releases/download/v0.4.4/everystate-linux-x64.tar.gz
+          echo "ab35d68842a6a3886d3885227080ecd54101d225e561c01891c6e4b2d6ba5fa0  $RUNNER_TEMP/everystate.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/everystate.tar.gz" -C "$RUNNER_TEMP" everystate
+          install -D -m 0755 "$RUNNER_TEMP/everystate" "$RUNNER_TEMP/bin/everystate"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Download the Rust packages
+        run: cargo fetch --locked
+      - name: Run the check
+        env:
+          REQUIRE_GATE_DEPS: "1"
+        run: bash tests/gates.sh ${{ matrix.check }}
+
   ci:
     name: ci
     # Without always(), a failure above would skip this job, and GitHub counts a skipped required check as passed.
     if: always()
-    needs: [rust-ci]
+    needs: [rust-ci, checks]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every Rust CI job to have passed
+      - name: Require every job to have passed
         env:
-          RESULT: ${{ needs.rust-ci.result }}
+          RUST: ${{ needs.rust-ci.result }}
+          CHECKS: ${{ needs.checks.result }}
         run: |
-          echo "rust-ci: ${RESULT}"
-          [ "$RESULT" = "success" ]
+          echo "rust-ci: ${RUST}, checks: ${CHECKS}"
+          [ "$RUST" = "success" ] && [ "$CHECKS" = "success" ]

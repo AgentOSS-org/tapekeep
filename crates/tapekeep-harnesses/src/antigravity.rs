@@ -22,7 +22,7 @@ use crate::proto::proto_fields;
 use crate::safe_fs::is_left_out;
 use crate::{
     AdapterTier, AntigravityAdapter, DiscoveredSource, DiscoveryConfig, HarnessAdapter,
-    HarnessError, PollOutput, canonical_or_clone, decode_file_uri_to_path, dedup_paths,
+    HarnessError, PollOutput, canonical_or_clone, closed, decode_file_uri_to_path, dedup_paths,
     resolve_subpath_or_self,
 };
 
@@ -47,15 +47,16 @@ impl HarnessAdapter for AntigravityAdapter {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for brain in dedup_paths(roots).iter().flat_map(|r| brain_folders(r)) {
-            let Ok(entries) = std::fs::read_dir(&brain) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let logs = entry.path().join(".system_generated/logs");
+            for chat in closed::list(&brain) {
+                let logs = chat.join(".system_generated/logs");
                 let full = logs.join("transcript_full.jsonl");
                 let compact = logs.join("transcript.jsonl");
-                let path = if full.is_file() { full } else { compact };
-                if let Ok(meta) = std::fs::symlink_metadata(&path)
+                let path = if closed::is_file(&full) {
+                    full
+                } else {
+                    compact
+                };
+                if let Ok(meta) = closed::look_at(&path)
                     && meta.file_type().is_file()
                     && seen.insert(canonical_or_clone(&path))
                 {
@@ -111,7 +112,7 @@ pub(crate) fn brain_folders(root: &Path) -> Vec<PathBuf> {
         root.join("antigravity/brain"),
         resolve_subpath_or_self(root, "brain"),
     ];
-    found.retain(|p| p.is_dir());
+    found.retain(|p| closed::is_dir(p));
     if found.is_empty() {
         found.push(cli);
     }

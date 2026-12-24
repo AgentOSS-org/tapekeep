@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::time::Duration;
 
-use tapekeep_schema::own_server::{Life, ServerFile, life, random_hex};
+use tapekeep_schema::own_server::{Life, ServerFile, StartedBy, life, random_hex};
 
 use crate::{Client, HttpResponse, UP_CMD, Url};
 
@@ -14,7 +14,7 @@ const MAX_HEALTH_BYTES: usize = 8 * 1024;
 pub(crate) struct OwnServer {
     pub pid: u32,
     pub address: SocketAddr,
-    pub is_service: bool,
+    pub started_by: StartedBy,
 }
 
 impl OwnServer {
@@ -25,6 +25,10 @@ impl OwnServer {
 
 // why: any program can answer like Tapekeep, but only the archive's own server knows the key beside it
 pub(crate) async fn own_server(http: &Client, db: &Path) -> Option<OwnServer> {
+    running_program(http, db).await.map(|(own, _)| own)
+}
+
+pub(crate) async fn running_program(http: &Client, db: &Path) -> Option<(OwnServer, String)> {
     // why: Windows needs two seconds to find that nothing listens on a port, and the lock says so at once
     if life(db) == Life::Stopped {
         return None;
@@ -35,12 +39,16 @@ pub(crate) async fn own_server(http: &Client, db: &Path) -> Option<OwnServer> {
     let asked = http.get(format!("http://{address}/healthz?nonce={nonce}"));
     let answer = asked.timeout(PROOF_WAIT).send().await.ok()?;
     let health = read_health(answer).await?;
-    file.is_proven_by(health.get("proof")?.as_str()?, &nonce)
-        .then_some(OwnServer {
-            pid: file.pid,
-            address,
-            is_service: file.is_service,
-        })
+    if !file.is_proven_by(health.get("proof")?.as_str()?, &nonce) {
+        return None;
+    }
+    let own = OwnServer {
+        pid: file.pid,
+        address,
+        started_by: file.started_by,
+    };
+    let program = health["binary_sha256"].as_str().unwrap_or_default();
+    Some((own, program.to_string()))
 }
 
 // why: a stranger on our port can answer without end

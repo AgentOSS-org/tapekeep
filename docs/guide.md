@@ -4,8 +4,6 @@
 
 ## Excluding sessions
 
-**Use 1.0.0 locally.** Connecting or signing in to a team server can share older sessions and sessions from other repositories. [See known issues](../CHANGELOG.md#known-issues).
-
 Run `tapekeep audit` to check local logs for possible secrets and expiring chats. This leaves the files in place and sends nothing to a server. On a fresh setup, `tapekeep up` starts importing existing sessions from all repositories.
 
 ### Skip folders
@@ -83,7 +81,7 @@ The reader counts repeated streaming usage once per `message.id`. Automatic cont
 
 `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
 
-Tapekeep calculates usage from differences between cumulative token totals. Version 1.0.0 skips logs from Codex CLI 0.31 and earlier.
+Tapekeep calculates usage from differences between cumulative token totals. Versions up to 1.0.2 skip logs from Codex CLI 0.31 and earlier. Later versions read them from Codex 0.22 on; older logs name no folder, so [folder exclusions](#skip-folders) can't be checked and the chats are left out. `tapekeep status` counts them.
 
 ### Cursor and Grok Build desktop
 

@@ -2,6 +2,7 @@ mod amp;
 mod audit;
 mod background;
 mod before_sending;
+mod closed_logs;
 mod collect;
 mod first_run;
 mod joining;
@@ -19,15 +20,17 @@ mod own_server;
 mod prices;
 mod quoting;
 mod save_changes;
+mod self_update;
+mod service_manager;
 mod tables;
 mod uninstall;
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -37,17 +40,18 @@ use anyhow::{Context, Result, bail};
 use before_sending::{ReposToSend, Sending};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
+use closed_logs::ClosedLogs;
 use collect::{
     ClosedFolder, Collected, Collecting, LeftOut, Progress, address_waiting, describe_stops,
     load_allowlist_stops, load_amp_status, load_closed_folders, load_last_poll_errors,
-    load_left_out, logs_to_read, missing_from_archive, open_collector, printable, server_id,
-    still_being_written, upload_waiting,
+    load_left_out, load_without_folder, logs_to_read, missing_from_archive, open_collector,
+    printable, server_id, still_being_written, upload_waiting,
 };
 use http_body_util::BodyExt;
 use joining::{OldArchive, command_to_leave, may_leave_team, usual_archive, what_goes_to};
 use local_server::{
-    DEFAULT_PORT, INSTALL, Patience, Places, ServiceStart, UP, give_up_on, moved,
-    needs_enable_to_move, service_starts, stop_server_of,
+    DEFAULT_PORT, INSTALL, Places, ServiceStart, Start, UP, moved, needs_enable_to_move,
+    service_starts, stop_server_of,
 };
 use mcp_config::{McpClient, McpEntry, TokenSource, Written, same_server};
 use older_chats::OlderChats;
@@ -69,12 +73,12 @@ use tapekeep_harnesses::{
 use tapekeep_redact::{
     REDACTOR_VERSION, RedactionPolicy, Redactor, TraceIgnore, load_or_create_placeholder_key,
 };
-use tapekeep_schema::own_server::{Life, SERVICE_VARIABLE, life};
+use tapekeep_schema::own_server::STARTED_BY;
 use tapekeep_schema::{
     ApiErrorEnvelope, DAMAGED_ENTRIES_HEADER, E_AUTH_REQUIRED, E_DAMAGED_ENTRIES,
     E_FEEDBACK_DISABLED, E_FORBIDDEN, E_INTERNAL, E_INVALID_INPUT, E_NOT_FOUND,
     E_PROTOCOL_MISMATCH, E_SERVER_UNREACHABLE, E_USAGE, FeedbackCategory, HarnessKind,
-    PROTOCOL_HEADER, PROTOCOL_VERSION, UPGRADE_NOTICE, new_ulid,
+    PROTOCOL_HEADER, PROTOCOL_VERSION, new_ulid,
 };
 use tapekeep_spool::{Limits, OverflowPolicy, Queue, QueueStatus};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -520,6 +524,22 @@ enum Command {
         shell: String,
     },
     #[command(
+        about = "Install the newest signed release and restart the local archive (looks only when you run it, or once a day after --auto on)"
+    )]
+    Update {
+        #[arg(long, help = "Only say whether there is a newer version")]
+        check: bool,
+        #[arg(
+            long,
+            value_name = "on|off",
+            conflicts_with = "check",
+            help = "Let the background service look once a day and update by itself (default: off)"
+        )]
+        auto: Option<self_update::Auto>,
+        #[arg(long, hide = true)]
+        in_service: bool,
+    },
+    #[command(
         about = "Remove installed binaries, completions, and service units (preserves archive data unless --purge-data)"
     )]
     Uninstall {
@@ -688,6 +708,8 @@ struct ClientConfig {
     #[serde(default)]
     feedback_url: Option<String>,
     #[serde(default)]
+    auto_update: bool,
+    #[serde(default)]
     amp_chats: Option<bool>,
     #[serde(default)]
     amp_program: Option<PathBuf>,
@@ -715,6 +737,7 @@ impl Default for ClientConfig {
             harness_dirs: BTreeMap::new(),
             feedback_enabled: false,
             feedback_url: None,
+            auto_update: false,
             amp_chats: None,
             amp_program: None,
         }
@@ -1067,7 +1090,9 @@ fn print_harness_inventory(items: &[HarnessInventoryItem]) {
             println!("      [default]  {}", item.standard_location_hint);
         } else {
             for loc in &item.locations {
-                let state = if loc.exists {
+                let state = if loc.is_closed {
+                    "Tapekeep may not open it".to_string()
+                } else if loc.exists {
                     format!(
                         "{} file(s), {}",
                         loc.source_count,
@@ -1566,6 +1591,14 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             );
             let report = discover_all(&folders);
             let not_read = folders.claude_folders_not_read();
+            for place in report.closed.iter().filter(|_| !json_mode) {
+                let _ = writeln!(
+                    io::stdout(),
+                    "Tapekeep may not open {} ({}), so chats in there are missing here",
+                    place.path.display(),
+                    place.harness.as_str()
+                );
+            }
             if json_mode {
                 let mut report = serde_json::to_value(&report).map_err(map_anyhow_error)?;
                 report["claude_folders_not_read"] = serde_json::json!(not_read);
@@ -2148,6 +2181,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                             "  Service  : enabled & running ({})",
                             svc.unit_names.join(", ")
                         );
+                    } else if svc.written_paths.is_empty() {
+                        println!("  Service  : none, {}", svc.enable_note.unwrap_or_default());
                     } else {
                         println!(
                             "  Service  : unit written to {} (auto-enable note: {})",
@@ -2448,15 +2483,23 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             let cfg = load_config(&config_dir).unwrap_or_default();
             let redactor_res = load_redactor_with_mode(&config_dir, &state_dir, true);
             let redactor_ok = redactor_res.is_ok();
-            let disc = discover_all(&build_discovery_config(
+            let places = build_discovery_config(
                 &cfg.workspace_roots,
                 &[],
                 &cfg.harness_dirs,
                 &cli_harness_dirs,
-            ));
+            );
+            let disc = discover_all(&places);
             let mut queue = QueueStatus::read(&state_dir, &server_id(&cfg));
             let mut poll_errors = load_last_poll_errors(&state_dir);
             let mut closed = load_closed_folders(&state_dir);
+            let ignore = load_global_traceignore(&config_dir).map_err(map_anyhow_error)?;
+            let mut closed_now = ClosedLogs::default();
+            closed_now.look_for_places(&disc, &ignore);
+            closed_now.look_for_files(&disc, &ignore);
+            closed_logs::without_places(&mut poll_errors, &mut closed);
+            poll_errors.extend(closed_now.errors());
+            closed.splice(0..0, closed_now.by_command(&state_dir, &places.home_dir));
             if bundle && let Ok(ref red) = redactor_res {
                 for err in &mut poll_errors {
                     err.path = onboarding::scrub_feedback_text(red, &err.path);
@@ -2573,7 +2616,13 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
 
         Command::Down => {
             let stopped_services = stop_user_services(&config_dir);
+            let unreached = unreached_services(&config_dir);
             let stopped_pid = stop_local_server(&config_dir, &state_dir).await?;
+            self_update::forget_stopped_server(&state_dir);
+            if !unreached.is_empty() {
+                eprintln!("{}", service_manager::GOES_ON);
+                eprintln!("{}", when_they_start_again(&unreached));
+            }
             if json_mode {
                 println!(
                     "{}",
@@ -2584,6 +2633,9 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     .unwrap_or_default()
                 );
             } else if stopped_services.is_empty() && stopped_pid.is_none() {
+                if !unreached.is_empty() {
+                    return Ok(());
+                }
                 println!("No running Tapekeep background daemon or user services found.");
             } else {
                 if !stopped_services.is_empty() {
@@ -2595,6 +2647,23 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 }
             }
             Ok(())
+        }
+
+        Command::Update {
+            check,
+            auto,
+            in_service,
+        } => {
+            let update = self_update::Update {
+                config_dir: &config_dir,
+                state_dir: &state_dir,
+                json: json_mode,
+                in_service,
+            };
+            match auto {
+                Some(auto) => update.set_auto(auto),
+                None => update.run(check).await,
+            }
         }
 
         Command::Uninstall {
@@ -2994,6 +3063,7 @@ async fn run_legacy_commands(
         | Command::Doctor { .. }
         | Command::Completions { .. }
         | Command::Uninstall { .. }
+        | Command::Update { .. }
         | Command::Search { .. }
         | Command::Show { .. }
         | Command::Failures { .. }
@@ -3283,6 +3353,7 @@ async fn run_legacy_commands(
                 if cfg.amp_chats.is_none() && amp::ready().is_some() {
                     eprintln!("tapekeep watch: Amp: {}", amp::NOT_ANSWERED);
                 }
+                let mut updates = self_update::Watcher::new(&config_dir, &state_dir);
                 collecting
                     .keep_watching(
                         &mut cfg,
@@ -3300,9 +3371,11 @@ async fn run_legacy_commands(
                             if let Some(serving) = &otlp_task {
                                 serving.take_over(capture_settings(cfg));
                             }
+                            updates.go_on(cfg)
                         },
                     )
                     .await?;
+                updates.restart_service_if_updated();
                 eprintln!("tapekeep watch: shutting down cleanly");
             }
             if let Some(serving) = otlp_task {
@@ -3326,6 +3399,9 @@ async fn run_legacy_commands(
             let port = port.unwrap_or(DEFAULT_PORT);
             if background && cfg!(windows) {
                 bail!(NO_WINDOWS_SERVICE);
+            }
+            if background && service_manager::is_silent() {
+                return Err(service_manager::no_background(UP, "tapekeep up --background").into());
             }
             let listening = otlp_rx::listen(otlp_listen).await?;
             let has_person = !json_mode && io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -3357,6 +3433,7 @@ async fn run_legacy_commands(
                 let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
             }
             let only_up = lock_the_start(&state_dir)?;
+            self_update::forget_stopped_server(&state_dir);
             let daemon_bin = resolve_tapekeepd_bin(tapekeepd);
             let user_name = system_user_name();
             // why: after a question that got no answer, nobody sits there to answer another one
@@ -3482,82 +3559,14 @@ async fn run_legacy_commands(
 
             let log_path = state_dir.join("tapekeepd.log");
             let mut spawned_pid: Option<u32> = None;
-
             if !is_up {
-                let log_file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                    .with_context(|| format!("open {}", log_path.display()))?;
-                let mut log_start = log_file.metadata()?.len();
-                let spawn = || {
-                    let mut daemon = ProcessCommand::new(&daemon_bin);
-                    outlive_ctrl_c(&mut daemon);
-                    daemon
-                        .arg("--db")
-                        .arg(&db_path)
-                        .args(["serve", "--listen", &format!("127.0.0.1:{port}")])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::from(log_file.try_clone()?))
-                        .stderr(Stdio::from(log_file.try_clone()?))
-                        .spawn()
-                        .with_context(|| format!("spawn {}", daemon_bin.display()))
+                let start = Start {
+                    places: &places,
+                    daemon_bin: &daemon_bin,
+                    log_path: &log_path,
+                    port,
                 };
-                let mut child = spawn()?;
-
-                let mut patience = Patience::new();
-                let mut upgrading = false;
-                loop {
-                    let has_ended = child.try_wait()?.is_some();
-                    if let Some(own) = places.running(&http).await
-                        && own.is_on(port)
-                    {
-                        spawned_pid = Some(own.pid);
-                        break;
-                    }
-                    // why: an interrupted `up` can leave a server that was still starting until now
-                    if has_ended && life(&db_path) == Life::Running {
-                        if let Some(old) = places.move_to(&http, port).await? {
-                            first_run::tell(&moved(old, port));
-                            log_start = log_file.metadata()?.len();
-                            child = spawn()?;
-                            patience = Patience::new();
-                        }
-                        continue;
-                    }
-                    let said = log_since(&log_path, log_start);
-                    if !upgrading
-                        && let Some(notice) = said.lines().find(|l| l.starts_with(UPGRADE_NOTICE))
-                    {
-                        first_run::say(notice);
-                        upgrading = true;
-                    }
-                    // why: a big archive is copied before its upgrade, which takes minutes
-                    let given_up =
-                        has_ended || (!upgrading && patience.is_over(&http, &db_path, port).await);
-                    if given_up && upgrading {
-                        bail!("the archive was not upgraded:\n{}", said.trim());
-                    }
-                    if given_up {
-                        if !has_ended {
-                            give_up_on(&mut child);
-                        }
-                        let said = match said.trim() {
-                            "" => format!("It wrote nothing to {}.", log_path.display()),
-                            said => said.into(),
-                        };
-                        let what = if has_ended {
-                            "did not start correctly"
-                        } else {
-                            "was stopped, because it did not answer"
-                        };
-                        bail!("the local server {what} on {local_url}\n{said}");
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                if upgrading {
-                    first_run::say("The archive is upgraded.");
-                }
+                spawned_pid = Some(start.run(&http).await?);
             }
             drop(only_up);
             let page = format!("{local_url}/login");
@@ -3735,6 +3744,7 @@ async fn run_legacy_commands(
                         interval_secs.max(1)
                     );
                 }
+                let mut updates = self_update::Watcher::new(&config_dir, &state_dir);
                 collecting
                     .keep_watching(
                         &mut cfg,
@@ -3752,6 +3762,7 @@ async fn run_legacy_commands(
                             if let Some((_, serving)) = &otlp_task {
                                 serving.take_over(capture_settings(cfg));
                             }
+                            updates.go_on(cfg)
                         },
                     )
                     .await?;
@@ -3778,6 +3789,9 @@ async fn run_legacy_commands(
             } => {
                 if cfg!(windows) {
                     bail!(NO_WINDOWS_SERVICE);
+                }
+                if enable && !dry_run && service_manager::is_silent() {
+                    return Err(service_manager::no_service(with_local_daemon).into());
                 }
                 let default_db = state_dir.join("local-archive.db");
                 let db_path = std::path::absolute(db.as_ref().unwrap_or(&default_db))?;
@@ -3888,6 +3902,9 @@ async fn run_legacy_commands(
                 }
             }
             ServiceAction::Uninstall => {
+                if !unreached_services(&config_dir).is_empty() {
+                    eprintln!("{}", service_manager::GOES_ON);
+                }
                 let removed = uninstall_user_services(&config_dir)?;
                 if json_mode {
                     println!(
@@ -3979,6 +3996,7 @@ async fn run_legacy_commands(
             let poll_errors = load_last_poll_errors(&state_dir);
             let stops = load_allowlist_stops(&state_dir, &cfg);
             let left_out = load_left_out(&state_dir);
+            let without_folder = load_without_folder(&state_dir);
             let closed = load_closed_folders(&state_dir);
             let archive = cfg.local_archive.as_deref().filter(|_| cli.url.is_none());
             let url = cli.url.or(cfg.server_url.clone());
@@ -4018,6 +4036,7 @@ async fn run_legacy_commands(
                         "queue": queue,
                         "stopped_by_allowlist": stops,
                         "left_out_by_traceignore": left_out,
+                        "left_out_without_folder": without_folder,
                         "closed_folders": closed,
                         "amp": {"amp_chats": cfg.amp_chats, "last": load_amp_status(&state_dir)},
                         "last_poll_errors": poll_errors,
@@ -4071,6 +4090,9 @@ async fn run_legacy_commands(
                         "                   and more by {} other files: `tapekeep status --json` lists all",
                         left_out.len() - 5
                     );
+                }
+                for line in without_folder.describe() {
+                    println!("Left Out         : {line}");
                 }
                 print_amp("Amp              : ", &cfg, &state_dir);
                 println!("Logs Read        : {}", queue.logs_read);
@@ -4298,6 +4320,9 @@ fn print_import(collected: Option<&Collected>, queue: &QueueStatus, cfg: &Client
         println!("  Archive  : new messages{from} go to your team");
     } else {
         print_missing("  Archive  : ", queue, unread_files, closed);
+    }
+    for line in collected.map_or_else(Vec::new, |c| c.without_folder.describe()) {
+        println!("  Left out : {line}");
     }
     if let Some(line) = collected.and_then(|c| still_being_written(c.waiting)) {
         println!("  Waiting  : {line}");
@@ -4887,7 +4912,7 @@ struct ServiceInstallOutcome {
 
 fn render_systemd_watch_unit(tapekeep_exe: &Path, config_dir: &Path, state_dir: &Path) -> String {
     format!(
-        "[Unit]\nDescription=Tapekeep Passive AI Coding Harness Trace Collector\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={} --config-dir {} --state-dir {} watch\nRestart=on-failure\nRestartSec=5\nIOSchedulingClass=idle\nMemoryMax=128M\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Tapekeep Passive AI Coding Harness Trace Collector\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment={STARTED_BY}=service\nExecStart={} --config-dir {} --state-dir {} watch\nRestart=on-failure\nRestartSec=5\nIOSchedulingClass=idle\nMemoryMax=128M\n\n[Install]\nWantedBy=default.target\n",
         systemd_program(tapekeep_exe),
         systemd_word(config_dir),
         systemd_word(state_dir)
@@ -4896,7 +4921,7 @@ fn render_systemd_watch_unit(tapekeep_exe: &Path, config_dir: &Path, state_dir: 
 
 fn render_systemd_daemon_unit(tapekeepd_exe: &Path, db_path: &Path, port: u16) -> String {
     format!(
-        "[Unit]\nDescription=Tapekeep Local Loopback Archive Server\nAfter=network.target\n\n[Service]\nType=simple\nEnvironment={SERVICE_VARIABLE}=1\nExecStart={} --db {} serve --listen 127.0.0.1:{}\nRestart=on-failure\nRestartSec=3\nMemoryMax=512M\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Tapekeep Local Loopback Archive Server\nAfter=network.target\n\n[Service]\nType=simple\nEnvironment={STARTED_BY}=service\nExecStart={} --db {} serve --listen 127.0.0.1:{}\nRestart=on-failure\nRestartSec=3\nMemoryMax=512M\n\n[Install]\nWantedBy=default.target\n",
         systemd_program(tapekeepd_exe),
         systemd_word(db_path),
         port
@@ -4910,6 +4935,7 @@ fn render_launchd_watch_plist(tapekeep_exe: &Path, config_dir: &Path, state_dir:
 <plist version="1.0"><dict>
   <key>Label</key><string>org.agentoss.tapekeep.watch</string>
   <key>ProgramArguments</key><array>{}<string>--config-dir</string>{}<string>--state-dir</string>{}<string>watch</string></array>
+  <key>EnvironmentVariables</key><dict><key>{STARTED_BY}</key><string>service</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Background</string>
@@ -4928,7 +4954,7 @@ fn render_launchd_daemon_plist(tapekeepd_exe: &Path, db_path: &Path, port: u16) 
 <plist version="1.0"><dict>
   <key>Label</key><string>org.agentoss.tapekeep.daemon</string>
   <key>ProgramArguments</key><array>{}<string>--db</string>{}<string>serve</string><string>--listen</string><string>127.0.0.1:{}</string></array>
-  <key>EnvironmentVariables</key><dict><key>{SERVICE_VARIABLE}</key><string>1</string></dict>
+  <key>EnvironmentVariables</key><dict><key>{STARTED_BY}</key><string>service</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Background</string>
@@ -5040,8 +5066,13 @@ fn install_user_services(
     let dir = user_service_dir(config_dir);
     fs::create_dir_all(&dir)?;
     let mut written_paths = Vec::new();
+    let is_silent = opts.enable && service_manager::is_silent();
     for (name, body) in &rendered_units {
         let dest = dir.join(name);
+        // why: a new file would start a service at a login that nobody expects, an old one needs the new port
+        if is_silent && !dest.exists() {
+            continue;
+        }
         fs::write(&dest, body)?;
         written_paths.push(dest);
     }
@@ -5049,7 +5080,10 @@ fn install_user_services(
     let mut enabled = false;
     let mut enable_note = None;
 
-    if let Some(program) = programs.iter().find(|p| systemd_refuses(p)) {
+    if is_silent {
+        let why = service_manager::no_service(opts.with_local_daemon);
+        enable_note = Some(format!("{}. {}", why.message, why.hint));
+    } else if let Some(program) = programs.iter().find(|p| systemd_refuses(p)) {
         enable_note = Some(format!(
             "the background service can't run from a folder with an apostrophe, a quotation mark or a backslash in its name ({}). Keep `tapekeep up` open instead.",
             program.display()
@@ -5058,13 +5092,7 @@ fn install_user_services(
         if cfg!(target_os = "macos") {
             let mut all_ok = true;
             for p in &written_paths {
-                let st = ProcessCommand::new("launchctl")
-                    .args(["load", "-w"])
-                    .arg(p)
-                    .output();
-                if !st.is_ok_and(|o| o.status.success()) {
-                    all_ok = false;
-                }
+                all_ok &= service_manager::does(&["load", "-w", &p.to_string_lossy()]);
             }
             if all_ok {
                 enabled = true;
@@ -5081,16 +5109,10 @@ fn install_user_services(
                 ));
             }
         } else {
-            let reload = ProcessCommand::new("systemctl")
-                .args(["--user", "daemon-reload"])
-                .output();
-            if reload.is_ok_and(|o| o.status.success()) {
-                let mut cmd = ProcessCommand::new("systemctl");
-                cmd.args(["--user", "enable", "--now"]);
-                for u in &unit_names {
-                    cmd.arg(u);
-                }
-                match cmd.output() {
+            if service_manager::does(&["daemon-reload"]) {
+                let mut enable = vec!["enable", "--now"];
+                enable.extend(unit_names.iter().map(String::as_str));
+                match service_manager::ask(&enable) {
                     Ok(out) if out.status.success() => {
                         enabled = true;
                     }
@@ -5156,6 +5178,15 @@ fn stop_user_services(config_dir: &Path) -> Vec<String> {
     stop_services(installed_user_service_paths(config_dir))
 }
 
+fn unreached_services(config_dir: &Path) -> Vec<String> {
+    let installed = installed_user_service_paths(config_dir);
+    if installed.is_empty() || !service_manager::is_silent() {
+        return Vec::new();
+    }
+    let names = installed.iter().filter_map(|p| p.file_name());
+    names.map(|n| n.to_string_lossy().into_owned()).collect()
+}
+
 fn stop_services(units: Vec<PathBuf>) -> Vec<String> {
     let mut stopped = Vec::new();
     for p in units {
@@ -5166,24 +5197,13 @@ fn stop_services(units: Vec<PathBuf>) -> Vec<String> {
             continue;
         };
         if cfg!(target_os = "macos") {
-            let ok = ProcessCommand::new("launchctl")
-                .args(["unload", "-w"])
-                .arg(&p)
-                .output()
-                .is_ok_and(|o| o.status.success());
+            let ok = service_manager::does(&["unload", "-w", &p.to_string_lossy()]);
             if ok {
                 stopped.push(name.to_string());
             }
         } else {
-            let active = ProcessCommand::new("systemctl")
-                .args(["--user", "is-active", "--quiet", name])
-                .status()
-                .is_ok_and(|s| s.success());
-            if active
-                && ProcessCommand::new("systemctl")
-                    .args(["--user", "stop", name])
-                    .output()
-                    .is_ok_and(|o| o.status.success())
+            if service_manager::does(&["is-active", "--quiet", name])
+                && service_manager::does(&["stop", name])
             {
                 stopped.push(name.to_string());
             }
@@ -5209,14 +5229,9 @@ fn uninstall_user_services(config_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     for p in paths {
         if cfg!(target_os = "macos") {
-            let _ = ProcessCommand::new("launchctl")
-                .args(["unload", "-w"])
-                .arg(&p)
-                .output();
+            service_manager::does(&["unload", "-w", &p.to_string_lossy()]);
         } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-            let _ = ProcessCommand::new("systemctl")
-                .args(["--user", "disable", "--now", name])
-                .output();
+            service_manager::does(&["disable", "--now", name]);
         }
         if p.exists() {
             fs::remove_file(&p)?;
@@ -5224,9 +5239,7 @@ fn uninstall_user_services(config_dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     if !cfg!(target_os = "macos") && !removed.is_empty() {
-        let _ = ProcessCommand::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .output();
+        service_manager::does(&["daemon-reload"]);
     }
     Ok(removed)
 }

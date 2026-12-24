@@ -2,11 +2,6 @@
 
 Use this guide when helping someone try Tapekeep, collect local sessions or troubleshoot an archive.
 
-> [!WARNING]
-> Keep version 1.0.0 local. Do not run `tapekeep connect` or `tapekeep login`.
-> They can send earlier chats and sessions from other repositories to a team server.
-> Some credentials may remain readable. See [known issues](CHANGELOG.md#known-issues).
-
 ## 1. Start locally
 
 1. For a walkthrough with sample data, run `tapekeep demo`. Stop with **Ctrl+C**.
@@ -59,7 +54,7 @@ to `stderr` and never corrupt `stdout`.
 | `0` | Success | Command completed cleanly. |
 | `1` | Runtime or server error | `E_INTERNAL`, `E_SERVER_UNREACHABLE`: run `tapekeep doctor` and verify `tapekeepd` `/readyz`. `E_DAMAGED_ENTRIES`: `tapekeep export` wrote the file, but some entries are damaged in the archive; the file names them. |
 | `2` | Usage or validation error | `E_USAGE`, `E_INVALID_INPUT`, `E_PROTOCOL_MISMATCH`: upgrade matching `tapekeep` / `tapekeepd` major protocol version (`X-Tapekeep-Protocol: 1`). |
-| `3` | Auth or permission denied | Check local permissions. Keep team login disabled in 1.0.0. |
+| `3` | Auth or permission denied | Check local permissions. |
 | `4` | Resource not found | `E_NOT_FOUND`: run `tapekeep search --json` to list valid session UIDs. |
 | `5` | Conflict or rate-limited | `E_CONFLICT`, `E_RATE_LIMITED`: respect `Retry-After` backoff; spool retries idempotently. |
 
@@ -88,6 +83,11 @@ to `stderr` and never corrupt `stdout`.
   ```sh
   tapekeepd --db ./tapekeepd.db backup ./tapekeepd-backup.db
   tapekeepd --db ./tapekeepd.db restore ./tapekeepd-backup.db
+  ```
+- Update to the newest signed release and restart what was running (`--check`
+  only looks; `--auto on|off` for the background service, off by default):
+  ```sh
+  tapekeep update
   ```
 - Clean uninstall (preserves user archive data unless `--purge-data` is passed):
   ```sh

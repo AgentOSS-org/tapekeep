@@ -795,6 +795,70 @@ esac
         }
     }
 
+    const NO_ANSWER: &str = "service manager doesn't answer";
+
+    impl Home {
+        fn silence_the_service_manager(&self) {
+            let text = "#!/bin/sh\necho \"$*\" >> \"$HOME/asked\"\nexec sleep 60\n";
+            fs::write(self.path("systemctl"), text).unwrap();
+        }
+
+        fn asked_once(&self) {
+            let asked = fs::read_to_string(self.path("asked")).unwrap();
+            assert_eq!(asked.lines().count(), 1, "{asked}");
+            fs::remove_file(self.path("asked")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_silent_service_manager_leaves_nothing_half_done() {
+        let home = Home::new(1);
+        let port = home.ports[0].to_string();
+        home.silence_the_service_manager();
+        for args in [
+            &["up", "--background", "--port", &port][..],
+            &["service", "install", "--enable", "--with-local-daemon"],
+        ] {
+            let out = home.run(args);
+            assert!(!out.status.success(), "{}", text(&out));
+            assert!(text(&out).contains(NO_ANSWER), "{}", text(&out));
+            assert!(
+                text(&out).contains("Keep `tapekeep up` open instead."),
+                "{}",
+                text(&out)
+            );
+            home.asked_once();
+            assert!(!home.path(".config").exists() && !home.path(".local").exists());
+        }
+        assert_eq!(home.starts(), 0);
+        home.up_on(home.ports[0], &[]);
+        assert!(!home.path("asked").exists());
+    }
+
+    #[test]
+    fn a_silent_service_manager_does_not_stop_down_or_a_new_port() {
+        let home = Home::new(2);
+        let (old, new) = (home.ports[0], home.ports[1]);
+        home.up_on(old, &["--background"]);
+        home.silence_the_service_manager();
+        home.up_on(new, &[]);
+        home.asked_once();
+        assert_eq!(home.serving(), [new]);
+        assert!(home.unit().contains(&format!("127.0.0.1:{new}")));
+
+        let shown = text_of_success(&home.run(&["down"]));
+        assert!(
+            shown.contains(NO_ANSWER) && shown.contains("next login"),
+            "{shown}"
+        );
+        home.asked_once();
+        assert!(home.serving().is_empty());
+
+        let shown = text_of_success(&home.run(&["service", "uninstall"]));
+        assert!(shown.contains(NO_ANSWER), "{shown}");
+        assert_eq!(home.unit(), "");
+    }
+
     fn with_stub(home: &Home, name: &str, text: &str) {
         let path = home.path(name);
         fs::write(&path, text).unwrap();

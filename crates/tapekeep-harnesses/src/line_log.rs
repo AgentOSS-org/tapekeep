@@ -529,6 +529,9 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
 
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use proptest::sample::{Index, select, subsequence};
     use serde_json::{Value, json};
     use tapekeep_schema::{HarnessKind, ToolStatus};
     use tempfile::{TempDir, tempdir};
@@ -786,6 +789,54 @@ mod tests {
                 }
             }
         });
+    }
+
+    fn config(cases: u32) -> ProptestConfig {
+        let mut config = ProptestConfig::default();
+        if std::env::var_os("PROPTEST_CASES").is_none() {
+            config.cases = cases;
+        }
+        config
+    }
+
+    // why: the lines up to the first message name the folder and time, and no real log lacks them
+    fn some_lines() -> impl Strategy<Value = (HarnessKind, Vec<usize>)> {
+        select(&LINE_LOGS[..]).prop_flat_map(|harness| {
+            let lines = sample(harness, Path::new("/api"), Path::new("/other"));
+            let says_hi = |line: &Value| line.to_string().contains("\"hi\"");
+            let first = lines.iter().position(says_hi).unwrap();
+            let later: Vec<usize> = (first + 1..lines.len()).collect();
+            let kept = subsequence(later.clone(), 0..=later.len())
+                .prop_map(move |later| (0..=first).chain(later).collect());
+            (Just(harness), kept)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(config(96))]
+
+        #[test]
+        fn any_lines_read_in_any_pieces_save_what_one_read_saves(
+            (harness, kept) in some_lines(),
+            cuts in vec(any::<Index>(), 0..9),
+            forget in any::<bool>(),
+            piece_lines in 3u64..9,
+            piece_bytes in 900u64..4000,
+        ) {
+            let home = tempdir().unwrap();
+            let (api, other) = (repo(home.path(), "api"), repo(home.path(), "other"));
+            let all = sample(harness, &api, &other);
+            let lines: Vec<Value> = kept.iter().map(|n| all[*n].clone()).collect();
+            let log = bytes_of(&lines);
+            LIMITS_HERE.set(LIMITS);
+            let whole = read_in_pieces(harness, &log, &[], false);
+
+            let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(log.len())).collect();
+            cuts.sort_unstable();
+            LIMITS_HERE.set(Limits { piece_bytes, piece_lines, ..LIMITS });
+            let pieces = read_in_pieces(harness, &log, &cuts, forget);
+            prop_assert_eq!(pieces, whole, "cuts {:?}", cuts);
+        }
     }
 
     #[test]

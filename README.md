@@ -19,6 +19,21 @@ irm https://get.tapekeep.dev/install.ps1 | iex
 ```
 
 <details>
+<summary>npm, uv, Homebrew or Scoop</summary>
+
+| With | Run |
+|---|---|
+| npm | `npm install -g @agentoss/tapekeep` |
+| uv | `uv tool install tapekeep` |
+| pipx | `pipx install tapekeep` |
+| Homebrew | `brew install AgentOSS-org/tap/tapekeep` |
+| Scoop | `scoop bucket add agentoss https://github.com/AgentOSS-org/scoop-bucket`, then `scoop install tapekeep` |
+
+Update Tapekeep the same way you installed it. `tapekeep update` is for the install scripts above.
+
+</details>
+
+<details>
 <summary>Requirements</summary>
 
 The installer needs OpenSSH and, on Linux, glibc. You can also [build from source](docs/guide.md#build-from-source).
@@ -62,6 +77,8 @@ Use the URL and sign-in details printed in your terminal. Search for `SQLITE_BUS
 
 **Ctrl+C** stops recording. `tapekeep down` stops the server. Your archive stays on disk.
 
+`tapekeep update` installs the newest signed version and starts the server again.
+
 ### Top gotchas
 
 - Redaction can miss secrets. Review sessions before sharing.
@@ -72,13 +89,10 @@ Use the URL and sign-in details printed in your terminal. Search for `SQLITE_BUS
 
 Tapekeep is free. Use it locally or [host your own team server](https://tapekeep.dev/docs#vpc). [Ask us about managed hosting](https://tapekeep.dev/managed).
 
-> [!WARNING]
-> **[Upgrade from 1.0.0](CHANGELOG.md#updating-from-100) before connecting.** On 1.0.0, `tapekeep connect` and `tapekeep login` can share earlier chats and sessions from other repositories. Some API keys and sign-in codes may remain readable. Upgrading to 1.0.1 cannot recall shared sessions or clean existing archives.
-
 Use `--allow-repo` to [choose which repositories to share](docs/guide.md#choose-repositories).
 
 ---
 
-[Search and export](docs/guide.md#search-and-export) · [Agent setup](AGENT_GUIDE.md) · [Feedback](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Search and export](docs/guide.md#search-and-export) · [Agent setup](AGENT_GUIDE.md) · [Changelog](CHANGELOG.md) · [Feedback](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 [Apache 2.0](LICENSE) · Built by [agentoss.org](https://agentoss.org)

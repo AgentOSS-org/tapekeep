@@ -1,27 +1,32 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::quoting::{plist_string, systemd_program};
+use crate::service_manager;
 
-const RECEIPT: &str = ".tapekeep-receipt";
+pub(crate) const RECEIPT: &str = ".tapekeep-receipt";
 const PATH_MARK: &str = ":$PATH\" # added by the Tapekeep installer";
 const CONFIG_FILES: &[&str] = &["redact.toml", "traceignore"];
 const CONFIG_PREFIXES: &[&str] = &["config.toml.new-"];
 const STATE_FILES: &[&str] = &[
     "allowlist-stops.json",
+    "chats-without-folder.json",
     "closed-folders.json",
     "collector.lock",
     "import.lock",
     "last-poll-errors.json",
+    "last-update",
+    "last-update-check",
     "older-chats.json",
     "tapekeepd.log",
     "tapekeepd.pid",
     "traceignore-left-out.json",
     "up.lock",
+    "update.lock",
 ];
 const STATE_PREFIXES: &[&str] = &["amp-chats", "client.db", "local-archive.db"];
 
@@ -44,7 +49,7 @@ pub struct Uninstaller<'a> {
     pub report: Report,
 }
 
-fn exe_name(name: &str) -> String {
+pub(crate) fn exe_name(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
@@ -56,13 +61,13 @@ fn is_plain(path: &Path, dir: bool) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() })
 }
 
-fn read_plain(path: &Path) -> Option<String> {
+pub(crate) fn read_plain(path: &Path) -> Option<String> {
     is_plain(path, false)
         .then(|| fs::read_to_string(path).ok())
         .flatten()
 }
 
-fn sha256_of(path: &Path) -> Option<String> {
+pub(crate) fn sha256_of(path: &Path) -> Option<String> {
     let digest = Sha256::digest(fs::read(path).ok()?);
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -92,9 +97,46 @@ fn drop_from_user_path(dir: &Path) {
         "$kept = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object {{ $_ -and $_ -ne '{dir}' }}; \
          [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')"
     );
-    let _ = Command::new("powershell")
+    let _ = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
         .output();
+}
+
+// why: a matching name proves nothing, so a binary is ours only when the receipt lists its exact digest
+pub(crate) fn receipt_lists(bin: &Path) -> bool {
+    let Some(name) = bin.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(receipt) = bin.parent().and_then(|dir| read_plain(&dir.join(RECEIPT))) else {
+        return false;
+    };
+    is_plain(bin, false)
+        && sha256_of(bin).is_some_and(|sha| {
+            receipt
+                .lines()
+                .any(|l| l.split_whitespace().eq([sha.as_str(), name]))
+        })
+}
+
+// why: a running Windows program can only be renamed, so an update leaves the old one under such a name
+fn left_by_an_update(dir: &Path) -> Vec<PathBuf> {
+    let is_ours = |name: &str| {
+        ["tapekeep", "tapekeepd"].iter().any(|bin| {
+            [".exe.old-", ".exe.new", ".install."]
+                .iter()
+                .any(|kind| name.starts_with(&format!(".{bin}{kind}")))
+        }) || name.starts_with(&format!("{RECEIPT}."))
+    };
+    fs::read_dir(dir).map_or_else(
+        |_| Vec::new(),
+        |entries| {
+            entries
+                .flatten()
+                .filter(|e| is_ours(&e.file_name().to_string_lossy()))
+                .map(|e| e.path())
+                .collect()
+        },
+    )
 }
 
 pub fn config_is_ours(dir: &Path) -> bool {
@@ -148,22 +190,6 @@ impl Uninstaller<'_> {
         self.report.removed.push(path.display().to_string());
     }
 
-    // why: a matching name proves nothing, so a binary is ours only when the receipt lists its exact digest
-    fn receipt_lists(&self, bin: &Path) -> bool {
-        let Some(name) = bin.file_name().and_then(|n| n.to_str()) else {
-            return false;
-        };
-        let Some(receipt) = bin.parent().and_then(|dir| read_plain(&dir.join(RECEIPT))) else {
-            return false;
-        };
-        is_plain(bin, false)
-            && sha256_of(bin).is_some_and(|sha| {
-                receipt
-                    .lines()
-                    .any(|l| l.split_whitespace().eq([sha.as_str(), name]))
-            })
-    }
-
     fn service_is_ours(&self, unit: &Path, bin: &str) -> bool {
         let Some(text) = read_plain(unit) else {
             return false;
@@ -173,8 +199,7 @@ impl Uninstaller<'_> {
             let path = dir.join(&bin);
             let named = text.contains(&format!("ExecStart={} ", systemd_program(&path)))
                 || text.contains(&plist_string(&path));
-            named
-                && (!present(&path) || self.receipt_lists(&path) || self.exe.parent() == Some(dir))
+            named && (!present(&path) || receipt_lists(&path) || self.exe.parent() == Some(dir))
         };
         let ours = text.contains("Description=Tapekeep ")
             || text.contains("<string>org.agentoss.tapekeep.");
@@ -182,6 +207,7 @@ impl Uninstaller<'_> {
     }
 
     pub fn services(&mut self, units: &[PathBuf]) {
+        let mut goes_on = false;
         for unit in units.iter().filter(|u| present(u)) {
             let name = unit.file_name().unwrap_or_default();
             let is_watch = name.to_string_lossy().contains("watch");
@@ -190,23 +216,21 @@ impl Uninstaller<'_> {
                 continue;
             }
             if !self.dry_run {
-                let mut stop = if cfg!(target_os = "macos") {
-                    let mut c = Command::new("launchctl");
-                    c.args(["unload", "-w"]).arg(unit);
-                    c
+                let stop = if cfg!(target_os = "macos") {
+                    ["unload".as_ref(), "-w".as_ref(), unit.as_os_str()]
                 } else {
-                    let mut c = Command::new("systemctl");
-                    c.args(["--user", "disable", "--now"]).arg(name);
-                    c
+                    ["disable".as_ref(), "--now".as_ref(), name]
                 };
-                let _ = stop.output();
+                goes_on |=
+                    service_manager::ask(&stop).is_err_and(|e| e.kind() == ErrorKind::TimedOut);
             }
             self.remove(unit);
             if !self.dry_run && !cfg!(target_os = "macos") {
-                let _ = Command::new("systemctl")
-                    .args(["--user", "daemon-reload"])
-                    .output();
+                service_manager::does(&["daemon-reload"]);
             }
+        }
+        if goes_on {
+            eprintln!("{}", service_manager::GOES_ON);
         }
     }
 
@@ -245,7 +269,7 @@ impl Uninstaller<'_> {
             if !present(&bin) {
                 continue;
             }
-            let ours = self.receipt_lists(&bin);
+            let ours = receipt_lists(&bin);
             if ours {
                 self.remove(&bin);
             } else {
@@ -255,6 +279,13 @@ impl Uninstaller<'_> {
                 );
             }
             left |= present(&bin) && !(ours && self.dry_run);
+        }
+        for file in left_by_an_update(&dir) {
+            if !self.dry_run
+                && let Err(e) = self.delete(&file)
+            {
+                self.keep(&file, format!("could not be removed: {e}"));
+            }
         }
         let receipt = dir.join(RECEIPT);
         if !left && !self.dry_run && is_plain(&receipt, false) {

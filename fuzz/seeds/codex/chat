@@ -1,0 +1,10 @@
+{"timestamp":"2025-12-21T07:00:01Z","type":"session_meta","payload":{"id":"th1","cwd":"/work/alpha","forked_from_id":"th0","timestamp":"2025-12-21T07:00:00Z","agent_path":"/root/fixer","source":{"subagent":{"thread_spawn":{"parent_thread_id":"th0"}}}}}
+{"timestamp":"2025-12-21T07:00:01Z","type":"turn_context","payload":{"cwd":"/work/alpha","model":"model-c"}}
+{"timestamp":"2025-12-21T07:00:02Z","type":"event_msg","payload":{"type":"task_started","started_at":1766300402}}
+{"timestamp":"2025-12-21T07:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"Fix it"}}
+{"timestamp":"2025-12-21T07:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix it"}]}}
+{"timestamp":"2025-12-21T07:00:03Z","type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c1","arguments":"{\"command\":\"ls\",\"workdir\":\"/work/alpha\"}"}}
+{"timestamp":"2025-12-21T07:00:04Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Process exited with code 1\nOutput:\nno"}}
+{"timestamp":"2025-12-21T07:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c2","input":"*** Begin Patch\n*** Add File: a.rs\n+x\n*** End Patch"}}
+{"timestamp":"2025-12-21T07:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":9,"reasoning_output_tokens":2},"last_token_usage":{"input_tokens":50,"cached_input_tokens":20,"output_tokens":4}}}}
+{"timestamp":"2025-12-21T07:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":80,"output_tokens":19}}}}

@@ -12,10 +12,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.request
+import zipfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 WINDOWS = os.name == "nt"
@@ -78,37 +80,45 @@ class Machine:
                             APPDATA=str(self.home / "AppData" / "Roaming"))
             self.bin = local / "tapekeep" / "bin"
             self.names = ("tapekeep.exe", "tapekeepd.exe")
+            self.online = self.env
         else:
-            stub = tmp / "stub"
+            stub, no_systemd = tmp / "stub", tmp / "no-systemd"
             stub.mkdir()
+            no_systemd.mkdir()
             self.write_stub(stub / "curl", CURL_STUB.replace("@SERVED@", str(self.served)))
             if not MACOS:
-                self.write_stub(stub / "systemctl", "#!/bin/sh\nexit 1\n")
+                self.write_stub(no_systemd / "systemctl", "#!/bin/sh\nexit 1\n")
             self.bin = self.home / ".local" / "bin"
             self.names = ("tapekeep", "tapekeepd")
-            self.env.update(HOME=str(self.home), SHELL="/bin/sh", PATH=f"{self.bin}:{stub}:/usr/bin:/bin:/usr/sbin:/sbin",
-                            GH_CONFIG_DIR=str(tmp / "gh"))
+            path = f"{self.bin}:{no_systemd}:/usr/bin:/bin:/usr/sbin:/sbin"
+            self.env.update(HOME=str(self.home), SHELL="/bin/sh", GH_CONFIG_DIR=str(tmp / "gh"))
+            # why: a released program asks only the real download server, so its own update needs the real curl
+            self.online = self.env | {"PATH": path}
+            self.env["PATH"] = f"{stub}:{path}"
 
     @staticmethod
     def write_stub(path, text):
         path.write_text(text)
         path.chmod(0o755)
 
-    def serve(self, archive):
-        release = self.served / "v0.0.1"
+    def offer(self, version, archive):
+        release = self.served / version
         release.mkdir(parents=True)
         target = TARGETS[(platform.system(), platform.machine())]
         name = f"tapekeep-{target}" + (".zip" if WINDOWS else ".tar.gz")
         shutil.copy(archive, release / name)
         digest = hashlib.sha256((release / name).read_bytes()).hexdigest()
         (release / "SHA256SUMS").write_text(f"{digest}  {name}\n", newline="\n")
-        (self.served / "releases.json").write_text('{"latest": "v0.0.1"}\n', newline="\n")
-
-        key = self.tmp / "key"
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", str(key)], check=True)
+        listed = [{"version": version, "artifacts": [{"name": name, "path": f"{version}/{name}", "sha256": digest}]}]
+        (self.served / "releases.json").write_text(json.dumps({"latest": version, "releases": listed}) + "\n", newline="\n")
         for path in (release / "SHA256SUMS", self.served / "releases.json"):
-            subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key), "-n", "agentoss-release", str(path)],
+            path.with_name(path.name + ".sig").unlink(missing_ok=True)
+            subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(self.tmp / "key"), "-n", "agentoss-release", str(path)],
                            check=True)
+
+    def serve(self, archive):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", str(self.tmp / "key")], check=True)
+        self.offer("v0.0.1", archive)
 
         handler = functools.partial(Quiet, directory=str(self.served))
         handler.extensions_map = {"": "text/plain"}
@@ -133,10 +143,10 @@ class Machine:
             return [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", fresh_path + command + "; exit $LASTEXITCODE"]
         return ["/bin/sh", "-c", command]
 
-    def run(self, command, want=0, timeout=60, **shell):
+    def run(self, command, want=0, timeout=240, online=False, **shell):
         # why: on Windows the server inherits a pipe and holds it open for as long as it runs
         with tempfile.TemporaryFile() as sink:
-            done = subprocess.run(self.shell(command, **shell), env=self.env, cwd=self.home, stdin=subprocess.DEVNULL,
+            done = subprocess.run(self.shell(command, **shell), env=self.online if online else self.env, cwd=self.home, stdin=subprocess.DEVNULL,
                                   stdout=sink, stderr=subprocess.STDOUT, timeout=timeout)
             sink.seek(0)
             out = sink.read().decode("utf-8", "replace")
@@ -164,6 +174,15 @@ class Machine:
         return self.run(f"cat '{self.served}/install.sh' | sh", want=None)
 
 
+    def uninstall(self):
+        if WINDOWS:
+            return self.run(f"& ([scriptblock]::Create((irm {self.site}/install.ps1))) -Uninstall -PurgeData")
+        return self.run(f"sh '{self.served}/install.sh' --uninstall --purge-data")
+
+    def installed(self):
+        return (self.bin / ".tapekeep-receipt").read_text(encoding="utf-8-sig").split("\n")[0].split()[-1]
+
+
 CURL_STUB = """#!/bin/sh
 url= out=
 while [ "$#" -gt 0 ]; do
@@ -177,15 +196,19 @@ cp "@SERVED@/${url#https://get.tapekeep.dev/}" "$out"
 """
 
 
-def serving():
+def health():
     try:
         with urllib.request.urlopen(f"{BASE}/healthz", timeout=2) as reply:
-            return reply.status == 200
+            return json.load(reply)
     except OSError:
-        return False
+        return {}
 
 
-def wait_for(what, ready, seconds=40):
+def serving():
+    return bool(health())
+
+
+def wait_for(what, ready, seconds=120):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if ready():
@@ -255,10 +278,7 @@ def journey(pc):
     step("uninstall with the installer, while the archive runs")
     pc.run("tapekeep up --once")
     check(serving(), "the archive runs again")
-    if WINDOWS:
-        pc.run(f"& ([scriptblock]::Create((irm {pc.site}/install.ps1))) -Uninstall -PurgeData")
-    else:
-        pc.run(f"sh '{pc.served}/install.sh' --uninstall --purge-data")
+    pc.uninstall()
     check(not serving(), "the archive was stopped")
     nothing_left(pc)
 
@@ -266,6 +286,69 @@ def journey(pc):
     newer = {"powershell": "pwsh"} if WINDOWS else {}
     check("Verified OpenSSH signature" in pc.install(**newer), "installed again")
     pc.run("tapekeep up --once")
+    pc.run("tapekeep uninstall --purge-data")
+    check(not serving(), "the archive was stopped")
+    nothing_left(pc)
+
+
+def with_another_daemon(pc, archive):
+    # why: the server is started again only if its program changed
+    folder = pc.tmp / "another"
+    folder.mkdir()
+    shutil.unpack_archive(archive, folder)
+    daemon = folder / pc.names[1]
+    if MACOS:
+        # why: a Mac refuses a program whose signature doesn't match its bytes
+        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "tapekeepd.another", str(daemon)], check=True)
+    else:
+        with open(daemon, "ab") as program:
+            program.write(b"\n")
+    changed = pc.tmp / archive.name
+    if WINDOWS:
+        with zipfile.ZipFile(changed, "w", zipfile.ZIP_DEFLATED) as out:
+            for file in folder.iterdir():
+                out.write(file, file.name)
+    else:
+        with tarfile.open(changed, "w:gz") as out:
+            out.add(folder, ".")
+    return changed
+
+
+def updates(pc, archive):
+    # why: PowerShell 7 hands its module folders on, and the update then starts the older Windows PowerShell
+    newer = {"powershell": "pwsh"} if WINDOWS else {}
+
+    def update():
+        out = pc.run("tapekeep update", want=None, online=True, **newer)
+        step("tapekeep update says:\n" + out.strip())
+        return out
+
+    step("update to the newest public version, from the real download server")
+    pc.install()
+    check(pc.installed() == "v0.0.1", "the version to update from is installed")
+    update()
+    now = pc.installed()
+    check(re.fullmatch(r"v\d+\.\d+\.\d+", now) and now != "v0.0.1", f"the receipt names {now}")
+    check(now.removeprefix("v") in pc.run("tapekeep --version"), f"the program is {now}")
+    # why: the older program that is there now doesn't know the files of a newer update
+    pc.uninstall()
+    nothing_left(pc)
+
+    step("an update starts the server again")
+    pc.install()
+    pc.run("tapekeep up --background" if MACOS else "tapekeep up --once")
+    wait_for("the server of the old version runs", serving)
+    before = health()
+    pc.offer("v99.0.0", with_another_daemon(pc, archive))
+    if WINDOWS:
+        pc.run(f"& ([scriptblock]::Create((irm {pc.site}/install.ps1))) -UpdateTo v99.0.0")
+    else:
+        pc.run(f"sh '{pc.served}/install.sh' --update-to v99.0.0")
+    check(pc.installed() == "v99.0.0", "a newer version was put beside the running server")
+    out = update()
+    check("Nothing was changed" in out and pc.installed() == "v99.0.0", "an older public version doesn't replace it")
+    wait_for("the server runs the new program", lambda: health().get("binary_sha256") not in (None, before["binary_sha256"]))
+    check(health()["pid"] != before["pid"], "it is a new process")
     pc.run("tapekeep uninstall --purge-data")
     check(not serving(), "the archive was stopped")
     nothing_left(pc)
@@ -281,16 +364,22 @@ def nothing_left(pc):
 
 
 def main():
-    if len(sys.argv) != 2:
-        fail("usage: installer-real.py <release archive>")
+    args = [a for a in sys.argv[1:] if a != "--offline"]
+    if len(args) != 1:
+        fail("usage: installer-real.py [--offline] <release archive>")
+    archive = pathlib.Path(args[0]).resolve()
     if (WINDOWS or MACOS) and os.environ.get("GITHUB_ACTIONS") != "true":
         fail("this changes the user PATH or launchd services, so on Windows and macOS it only runs on a CI machine")
     if serving():
         fail(f"something already answers on {BASE}")
     with tempfile.TemporaryDirectory(prefix="tk-real-", ignore_cleanup_errors=True) as tmp:
-        pc = Machine(pathlib.Path(tmp).resolve(), pathlib.Path(sys.argv[1]).resolve())
+        pc = Machine(pathlib.Path(tmp).resolve(), archive)
         try:
             journey(pc)
+            if "--offline" in sys.argv:
+                step("NOT CHECKED: tapekeep update, because it needs the real download server")
+            else:
+                updates(pc, archive)
         finally:
             # why: cleanup can print the same credentials when the server fails
             if (pc.bin / pc.names[0]).is_file():

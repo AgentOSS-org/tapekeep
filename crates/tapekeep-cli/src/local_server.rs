@@ -1,18 +1,20 @@
 use std::fs::{self, File, TryLockError};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tapekeep_schema::UPGRADE_LOCK;
-use tapekeep_schema::own_server::{Life, ServerFile, life};
+use anyhow::{Context, bail};
+use tapekeep_schema::own_server::{Life, STARTED_BY, ServerFile, StartedBy, life};
+use tapekeep_schema::{UPGRADE_LOCK, UPGRADE_NOTICE};
 
 use crate::first_run;
 use crate::onboarding::CliError;
 use crate::own_server::{OwnServer, is_address_taken, is_taken, own_server, read_health};
 use crate::quoting::{plist_string, systemd_word};
 use crate::{
-    Client, E_INVALID_INPUT, Url, installed_user_service_paths, other_server_error, stop_services,
+    Client, E_INVALID_INPUT, Url, installed_user_service_paths, log_since, other_server_error,
+    outlive_ctrl_c, service_manager, stop_services,
 };
 
 pub(crate) const DEFAULT_PORT: u16 = 7620;
@@ -183,7 +185,7 @@ impl Places<'_> {
     // why: the service cannot take a port that a server started by hand still holds
     pub async fn hand_over_to_service(&self, http: &Client) {
         if let Some(own) = self.running(http).await
-            && !own.is_service
+            && own.started_by != StartedBy::Service
         {
             stop(own, self.db_path).await;
         }
@@ -196,7 +198,7 @@ fn is_lasting_server(health: &serde_json::Value) -> bool {
 }
 
 // why: a server that the login service just stopped is gone already, and its number may be reused
-async fn stop(own: OwnServer, db: &Path) -> bool {
+pub(crate) async fn stop(own: OwnServer, db: &Path) -> bool {
     let is_there = || match life(db) {
         Life::Running => true,
         Life::Stopped => false,
@@ -216,8 +218,96 @@ async fn stop(own: OwnServer, db: &Path) -> bool {
     !is_there()
 }
 
+pub(crate) struct Start<'a> {
+    pub places: &'a Places<'a>,
+    pub daemon_bin: &'a Path,
+    pub log_path: &'a Path,
+    pub port: u16,
+}
+
+impl Start<'_> {
+    fn spawn(&self, log: &fs::File) -> anyhow::Result<Child> {
+        let mut daemon = Command::new(self.daemon_bin);
+        outlive_ctrl_c(&mut daemon);
+        daemon
+            .arg("--db")
+            .arg(self.places.db_path)
+            .args(["serve", "--listen", &format!("127.0.0.1:{}", self.port)])
+            .env(STARTED_BY, StartedBy::UP)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log.try_clone()?))
+            .spawn()
+            .with_context(|| format!("spawn {}", self.daemon_bin.display()))
+    }
+
+    pub async fn run(&self, http: &Client) -> anyhow::Result<u32> {
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_path)
+            .with_context(|| format!("open {}", self.log_path.display()))?;
+        let mut log_start = log.metadata()?.len();
+        let mut child = self.spawn(&log)?;
+        let mut patience = Patience::new();
+        let mut upgrading = false;
+        loop {
+            let has_ended = child.try_wait()?.is_some();
+            if let Some(own) = self.places.running(http).await
+                && own.is_on(self.port)
+            {
+                if upgrading {
+                    first_run::say("The archive is upgraded.");
+                }
+                return Ok(own.pid);
+            }
+            // why: an interrupted `up` can leave a server that was still starting until now
+            if has_ended && life(self.places.db_path) == Life::Running {
+                if let Some(old) = self.places.move_to(http, self.port).await? {
+                    first_run::tell(&moved(old, self.port));
+                    log_start = log.metadata()?.len();
+                    child = self.spawn(&log)?;
+                    patience = Patience::new();
+                }
+                continue;
+            }
+            let said = log_since(self.log_path, log_start);
+            if !upgrading && let Some(notice) = said.lines().find(|l| l.starts_with(UPGRADE_NOTICE))
+            {
+                first_run::say(notice);
+                upgrading = true;
+            }
+            // why: a big archive is copied before its upgrade, which takes minutes
+            let given_up = has_ended
+                || (!upgrading && patience.is_over(http, self.places.db_path, self.port).await);
+            if given_up && upgrading {
+                bail!("the archive was not upgraded:\n{}", said.trim());
+            }
+            if given_up {
+                if !has_ended {
+                    give_up_on(&mut child);
+                }
+                let said = match said.trim() {
+                    "" => format!("It wrote nothing to {}.", self.log_path.display()),
+                    said => said.into(),
+                };
+                let what = if has_ended {
+                    "did not start correctly"
+                } else {
+                    "was stopped, because it did not answer"
+                };
+                bail!(
+                    "the local server {what} on http://127.0.0.1:{}\n{said}",
+                    self.port
+                );
+            }
+            tokio::time::sleep(STOP_WAIT).await;
+        }
+    }
+}
+
 // why: a server that `up` started but could not recognize must not stay behind
-pub(crate) fn give_up_on(child: &mut Child) {
+fn give_up_on(child: &mut Child) {
     end_process(child.id());
     let end = Instant::now() + STOP_LIMIT;
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < end {
@@ -347,16 +437,12 @@ fn is_upgrading(db: &Path) -> bool {
 fn service_has_ended(unit: &str) -> bool {
     if cfg!(target_os = "macos") {
         let label = unit.trim_end_matches(".plist");
-        let asked = Command::new("launchctl").args(["list", label]).output();
-        return asked.is_ok_and(|out| {
+        return service_manager::ask(&["list", label]).is_ok_and(|out| {
             let said = String::from_utf8_lossy(&out.stdout);
             !out.status.success() || launchctl_shows_an_end(&said)
         });
     }
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", unit])
-        .status()
-        .is_ok_and(|s| !s.success())
+    service_manager::ask(&["is-active", "--quiet", unit]).is_ok_and(|out| !out.status.success())
 }
 
 fn launchctl_shows_an_end(said: &str) -> bool {

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -45,7 +45,10 @@ pub enum AuthError {
     #[error("password hashing failed: {0}")]
     HashFailed(String),
     #[error("rate limited; retry after {retry_after_secs}s")]
-    RateLimited { retry_after_secs: u64 },
+    RateLimited {
+        retry_after_secs: u64,
+        is_first_refusal: bool,
+    },
     #[error("invalid or forged MCP session binding")]
     InvalidMcpSession,
 }
@@ -428,14 +431,106 @@ pub struct AuthRateLimiter {
 
 #[derive(Default, Debug)]
 struct RateLimiterState {
-    ip_hits: HashMap<String, VecDeque<Instant>>,
+    ip_hits: HashMap<String, IpTracker>,
     handle_failures: HashMap<String, FailureTracker>,
+    cleaned_at: Option<Instant>,
+}
+
+#[derive(Default, Debug)]
+struct IpTracker {
+    hits: VecDeque<Instant>,
+    refusals: Refusals,
 }
 
 #[derive(Debug)]
 struct FailureTracker {
     consecutive_failures: u32,
     locked_until: Option<Instant>,
+    last_try: Instant,
+    refusals: Refusals,
+}
+
+// why: the audit log gets one line for each lock, or a flood of refused tries could fill the disk
+#[derive(Default, Debug)]
+struct Refusals {
+    is_reported: bool,
+}
+
+impl Refusals {
+    fn refuse(&mut self, wait: Duration) -> AuthError {
+        AuthError::RateLimited {
+            retry_after_secs: wait.as_secs().max(1),
+            is_first_refusal: !std::mem::replace(&mut self.is_reported, true),
+        }
+    }
+}
+
+const CLEAN_EVERY: Duration = Duration::from_secs(60);
+const MAX_TRACKED_HANDLES: usize = 100_000;
+
+impl RateLimiterState {
+    fn forget_old(&mut self, now: Instant, window: Duration) {
+        let is_due = self
+            .cleaned_at
+            .is_none_or(|at| now.duration_since(at) > CLEAN_EVERY);
+        if !is_due {
+            return;
+        }
+        self.cleaned_at = Some(now);
+        self.ip_hits.retain(|_, from_ip| {
+            from_ip
+                .hits
+                .back()
+                .is_some_and(|&last| now.duration_since(last) <= window)
+        });
+        // why: forgetting sooner than the longest lock would give more tries than waiting it out
+        self.handle_failures
+            .retain(|_, t| now.duration_since(t.last_try) <= LONGEST_LOCKOUT);
+    }
+
+    fn count_failure(&mut self, handle: &str, now: Instant, base_lockout: Duration) {
+        if self.handle_failures.len() >= MAX_TRACKED_HANDLES
+            && !self.handle_failures.contains_key(handle)
+        {
+            self.drop_oldest_handles();
+        }
+        let entry = self
+            .handle_failures
+            .entry(handle.to_string())
+            .or_insert(FailureTracker {
+                consecutive_failures: 0,
+                locked_until: None,
+                last_try: now,
+                refusals: Refusals::default(),
+            });
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_try = now;
+        entry.refusals = Refusals::default();
+        if let Some(lock_dur) = lock_time(base_lockout, entry.consecutive_failures) {
+            entry.locked_until = Some(now + lock_dur);
+        }
+    }
+
+    // why: names with several failures stay longest, or a flood of made-up names would free a locked account
+    fn drop_oldest_handles(&mut self) {
+        let mut ages: Vec<_> = self
+            .handle_failures
+            .values()
+            .map(|t| (t.consecutive_failures.min(5), t.last_try))
+            .collect();
+        let (_, limit, _) = ages.select_nth_unstable(MAX_TRACKED_HANDLES / 10);
+        let limit = *limit;
+        self.handle_failures
+            .retain(|_, t| (t.consecutive_failures.min(5), t.last_try) > limit);
+    }
+}
+
+// why: a clock cannot count on without end, and adding too long a time to it panics
+const LONGEST_LOCKOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn lock_time(base: Duration, failures: u32) -> Option<Duration> {
+    let doublings = failures.checked_sub(5)?.min(5);
+    Some(base.saturating_mul(1 << doublings).min(LONGEST_LOCKOUT))
 }
 
 impl AuthRateLimiter {
@@ -452,54 +547,39 @@ impl AuthRateLimiter {
         Self::new(Duration::from_secs(60), 10, Duration::from_secs(30))
     }
 
-    pub fn check_allowed(&self, ip: &str, handle: &str) -> Result<(), AuthError> {
+    // why: a try counts before the slow password check, or many at the same moment all pass before the first one fails
+    pub fn start_attempt(&self, ip: &str, handle: Option<&str>) -> Result<(), AuthError> {
         let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.forget_old(now, self.window);
 
-        if let Some(tracker) = guard.handle_failures.get(handle)
+        if let Some(tracker) = handle.and_then(|h| guard.handle_failures.get_mut(h))
             && let Some(until) = tracker.locked_until
             && until > now
         {
-            return Err(AuthError::RateLimited {
-                retry_after_secs: (until - now).as_secs().max(1),
-            });
+            return Err(tracker.refusals.refuse(until - now));
         }
 
-        let hits = guard.ip_hits.entry(ip.to_string()).or_default();
-        while let Some(&front) = hits.front() {
+        let from_ip = guard.ip_hits.entry(ip.to_string()).or_default();
+        while let Some(&front) = from_ip.hits.front() {
             if now.duration_since(front) > self.window {
-                hits.pop_front();
+                from_ip.hits.pop_front();
             } else {
                 break;
             }
         }
-        if hits.len() >= self.max_attempts {
-            let oldest = hits.front().copied().unwrap_or(now);
+        if from_ip.hits.len() >= self.max_attempts {
+            let oldest = from_ip.hits.front().copied().unwrap_or(now);
             let wait = self.window.saturating_sub(now.duration_since(oldest));
-            return Err(AuthError::RateLimited {
-                retry_after_secs: wait.as_secs().max(1),
-            });
+            return Err(from_ip.refusals.refuse(wait));
         }
-        hits.push_back(now);
-        Ok(())
-    }
+        from_ip.hits.push_back(now);
+        from_ip.refusals = Refusals::default();
 
-    pub fn record_failure(&self, handle: &str) {
-        let now = Instant::now();
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .handle_failures
-            .entry(handle.to_string())
-            .or_insert(FailureTracker {
-                consecutive_failures: 0,
-                locked_until: None,
-            });
-        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        if entry.consecutive_failures >= 5 {
-            let shift = (entry.consecutive_failures - 5).min(5);
-            let lock_dur = self.base_lockout.saturating_mul(1u32 << shift);
-            entry.locked_until = Some(now + lock_dur);
+        if let Some(handle) = handle {
+            guard.count_failure(handle, now, self.base_lockout);
         }
+        Ok(())
     }
 
     pub fn record_success(&self, handle: &str) {
@@ -549,16 +629,198 @@ mod tests {
         assert!(signer.verify_for_token(&sid, "tok_bravo").is_err());
     }
 
+    fn is_refused(answer: &Result<(), AuthError>) -> bool {
+        matches!(answer, Err(AuthError::RateLimited { .. }))
+    }
+
     #[test]
     fn rate_limiter_locks_handle_after_repeated_failures() {
         let rl = AuthRateLimiter::new(Duration::from_secs(60), 20, Duration::from_secs(10));
         for _ in 0..5 {
-            rl.check_allowed("192.0.2.5", "dev").unwrap();
-            rl.record_failure("dev");
+            rl.start_attempt("192.0.2.5", Some("dev")).unwrap();
         }
-        let err = rl.check_allowed("192.0.2.6", "dev").unwrap_err();
-        assert!(matches!(err, AuthError::RateLimited { .. }));
+        assert!(is_refused(&rl.start_attempt("192.0.2.6", Some("dev"))));
         rl.record_success("dev");
-        assert!(rl.check_allowed("192.0.2.6", "dev").is_ok());
+        assert!(rl.start_attempt("192.0.2.6", Some("dev")).is_ok());
+    }
+
+    #[test]
+    fn tries_at_the_same_moment_cannot_pass_the_lock() {
+        let rl = AuthRateLimiter::new(Duration::from_secs(60), 20, Duration::from_secs(10));
+        let start = std::sync::Barrier::new(50);
+        let let_through = std::thread::scope(|scope| {
+            let tries: Vec<_> = (0..50)
+                .map(|n| {
+                    let (rl, start) = (&rl, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        rl.start_attempt(&format!("192.0.2.{n}"), Some("dev"))
+                            .is_ok()
+                    })
+                })
+                .collect();
+            tries
+                .into_iter()
+                .map(|t| usize::from(t.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(let_through, 5);
+    }
+
+    #[test]
+    fn an_address_is_limited_without_a_name() {
+        let rl = AuthRateLimiter::new(Duration::from_secs(60), 3, Duration::from_secs(10));
+        for _ in 0..3 {
+            rl.start_attempt("192.0.2.5", None).unwrap();
+        }
+        assert!(is_refused(&rl.start_attempt("192.0.2.5", None)));
+        assert!(rl.start_attempt("192.0.2.6", None).is_ok());
+    }
+
+    #[test]
+    fn only_the_first_refusal_of_a_lock_is_reported() {
+        let reported = |answer| match answer {
+            Err(AuthError::RateLimited {
+                is_first_refusal, ..
+            }) => is_first_refusal,
+            other => panic!("not refused: {other:?}"),
+        };
+        let rl = AuthRateLimiter::new(Duration::from_secs(60), 5, Duration::from_secs(10));
+        for _ in 0..5 {
+            rl.start_attempt("192.0.2.5", Some("dev")).unwrap();
+        }
+        let by_name = || rl.start_attempt("192.0.2.6", Some("dev"));
+        let by_address = || rl.start_attempt("192.0.2.5", Some("ops"));
+        assert_eq!([(); 3].map(|()| reported(by_name())), [true, false, false]);
+        assert_eq!(
+            [(); 3].map(|()| reported(by_address())),
+            [true, false, false]
+        );
+    }
+
+    #[test]
+    fn old_tries_are_forgotten() {
+        let (window, lock) = (Duration::from_secs(60), Duration::from_secs(30));
+        let rl = AuthRateLimiter::new(window, 5, lock);
+        rl.start_attempt("192.0.2.5", Some("dev")).unwrap();
+        let mut state = rl.inner.lock().unwrap();
+        let now = Instant::now();
+        state.forget_old(now + CLEAN_EVERY * 2, window);
+        assert_eq!((state.ip_hits.len(), state.handle_failures.len()), (0, 1));
+        state.forget_old(now + LONGEST_LOCKOUT * 2, window);
+        assert_eq!(state.handle_failures.len(), 0);
+    }
+
+    #[test]
+    fn a_flood_of_made_up_names_is_bounded_and_frees_no_locked_name() {
+        let mut state = RateLimiterState::default();
+        let (now, lock) = (Instant::now(), Duration::from_secs(30));
+        for _ in 0..5 {
+            state.count_failure("dev", now, lock);
+        }
+        for n in 0..MAX_TRACKED_HANDLES * 2 {
+            let later = now + Duration::from_millis(1 + n as u64);
+            state.count_failure(&format!("made-up-{n}"), later, lock);
+        }
+        assert!(state.handle_failures.len() <= MAX_TRACKED_HANDLES);
+        assert!(state.handle_failures["dev"].locked_until.is_some());
+    }
+
+    #[test]
+    fn lock_time_doubles_from_the_fifth_failure_and_then_stays() {
+        let base = Duration::from_secs(30);
+        let seconds = |failures| lock_time(base, failures).map(|t| t.as_secs());
+        let first_eleven: Vec<_> = (1..=11).map(seconds).collect();
+        let [none, five, six, seven, eight, nine, ten] = [
+            None,
+            Some(30),
+            Some(60),
+            Some(120),
+            Some(240),
+            Some(480),
+            Some(960),
+        ];
+        assert_eq!(
+            first_eleven,
+            [
+                none, none, none, none, five, six, seven, eight, nine, ten, ten
+            ]
+        );
+        assert_eq!(seconds(0), None);
+        assert_eq!(seconds(u32::MAX), Some(960));
+    }
+
+    #[test]
+    fn a_huge_lock_time_is_cut_to_a_day_instead_of_a_panic() {
+        for failures in [5, 10, u32::MAX] {
+            assert_eq!(lock_time(Duration::MAX, failures), Some(LONGEST_LOCKOUT));
+        }
+        let rl = AuthRateLimiter::new(Duration::from_secs(60), 20, Duration::MAX);
+        for _ in 0..5 {
+            rl.start_attempt("192.0.2.5", Some("dev")).unwrap();
+        }
+        assert!(is_refused(&rl.start_attempt("192.0.2.5", Some("dev"))));
+    }
+
+    #[test]
+    fn malformed_session_headers_are_refused() {
+        let signer = McpSessionSigner::from_key([7; 32]);
+        let valid = signer.mint_for_token("tok_alpha");
+        assert!(signer.verify_for_token(&valid, "tok_alpha").is_ok());
+        let (sid, sig) = valid.split_once('.').unwrap();
+        let table = [
+            ("nothing", String::new()),
+            ("only a dot", ".".into()),
+            ("no dot", format!("{sid}{sig}")),
+            ("no session", format!(".{sig}")),
+            ("no signature", format!("{sid}.")),
+            ("session too short", format!("{}.{sig}", &sid[1..])),
+            ("session too long", format!("{sid}0.{sig}")),
+            ("signature too short", format!("{sid}.{}", &sig[1..])),
+            ("signature too long", format!("{sid}.{sig}0")),
+            ("signature one byte too long", format!("{sid}.{sig}00")),
+            ("two dots in a row", format!("{sid}..{}", &sig[1..])),
+            (
+                "dot in the session",
+                format!("{}.{}.{sig}", &sid[..13], &sid[14..]),
+            ),
+            (
+                "dot in the signature",
+                format!("{sid}.{}.{}", &sig[..16], &sig[17..]),
+            ),
+            ("signature not hex", format!("{sid}.{}", "g".repeat(32))),
+            (
+                "32 bytes in 16 letters",
+                format!("{sid}.{}", "é".repeat(16)),
+            ),
+            (
+                "26 bytes in 13 letters",
+                format!("{}.{sig}", "é".repeat(13)),
+            ),
+            (
+                "zero bytes",
+                format!("{}.{}", "\0".repeat(26), "\0".repeat(32)),
+            ),
+            ("space before", format!(" {valid}")),
+            ("line end after", format!("{valid}\n")),
+            ("another signature", format!("{sid}.{}", "0".repeat(32))),
+            (
+                "very long",
+                format!("{}.{}", "0".repeat(1 << 20), "0".repeat(1 << 20)),
+            ),
+        ];
+        for (what, header) in &table {
+            let answer = signer.verify_for_token(header, "tok_alpha");
+            assert!(
+                matches!(answer, Err(AuthError::InvalidMcpSession)),
+                "{what}"
+            );
+        }
+        for cut in 0..valid.len() {
+            let start = signer.verify_for_token(&valid[..cut], "tok_alpha");
+            assert!(start.is_err(), "only the first {cut} bytes");
+            let end = signer.verify_for_token(&valid[cut + 1..], "tok_alpha");
+            assert!(end.is_err(), "without the first {} bytes", cut + 1);
+        }
     }
 }

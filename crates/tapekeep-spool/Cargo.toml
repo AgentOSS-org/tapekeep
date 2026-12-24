@@ -12,13 +12,14 @@ description.workspace = true
 
 [dependencies]
 chrono = { version = "0.4.46", features = ["serde"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tapekeep-schema = { version = "1.0.2", path = "../tapekeep-schema" }
+tapekeep-schema = { version = "1.0.3", path = "../tapekeep-schema" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+proptest = "1.12.0"
 tempfile = "3.27.0"
 
 [lints]

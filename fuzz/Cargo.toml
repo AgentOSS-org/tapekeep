@@ -1,0 +1,86 @@
+[package]
+name = "tapekeep-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# why: a workspace of its own, so nothing here gets into the lock file or the programs people download
+[workspace]
+
+[dependencies]
+chrono = "0.4.46"
+libfuzzer-sys = "0.4.13"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde_json = "1.0.157"
+tapekeep-harnesses = { path = "../crates/tapekeep-harnesses" }
+tapekeep-schema = { path = "../crates/tapekeep-schema" }
+tempfile = "3.27.0"
+
+# why: a sum that is too large must stop the run, also where the shipped programs would go on with a wrong number
+[profile.release]
+debug = 1
+overflow-checks = true
+
+# why: cargo-fuzz builds each crate in one piece, and at the full level this one takes minutes after every change
+[profile.release.package.tapekeep-harnesses]
+opt-level = 1
+
+[[bin]]
+name = "claude_code"
+path = "fuzz_targets/claude_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codex"
+path = "fuzz_targets/codex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pi"
+path = "fuzz_targets/pi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_lines"
+path = "fuzz_targets/json_lines.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cursor"
+path = "fuzz_targets/cursor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gemini"
+path = "fuzz_targets/gemini.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "goose"
+path = "fuzz_targets/goose.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "goose_jsonl"
+path = "fuzz_targets/goose_jsonl.rs"
+test = false
+doc = false
+bench = false

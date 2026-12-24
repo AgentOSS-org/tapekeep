@@ -1,8 +1,11 @@
+#[cfg(test)]
+#[cfg(unix)]
+mod ports;
+
 #[cfg(unix)]
 #[cfg(test)]
 mod up_user_names {
     use std::fs;
-    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
@@ -31,9 +34,8 @@ fi
         let daemon = home.join("tapekeepd");
         fs::write(&daemon, DAEMON).unwrap();
         fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
-        let free = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port().to_string();
-        drop(free);
+        let (port, _held) = super::ports::reserve();
+        let port = port.to_string();
         let out = Command::new(env!("CARGO_BIN_EXE_tapekeep"))
             .args(command)
             .args(["--port", &port, "--tapekeepd"])

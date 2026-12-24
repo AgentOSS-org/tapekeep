@@ -33,28 +33,6 @@ out of this release, including patches received privately or through forks.
 <details>
 <summary>Set up a checkout and run the maintainer checks</summary>
 
-### Commit sign-off
-
-Sign off every commit to certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/).
-Each sign-off confirms you have the right to submit that change under the project license.
-A sign-off cannot replace the CLA.
-
-```sh
-git commit -s
-```
-
-That adds a line using the name and email in your git config:
-
-```text
-Signed-off-by: Your Name <you@example.com>
-```
-
-The email must match the commit's author email, and the sign-off is public and permanent. A GitHub `noreply` address is fine. To fix commits you already made, run `git rebase --signoff origin/<base branch>` and push again.
-
-If you write software for a living, check that your employer allows you to contribute.
-
-You may use AI tools, but only a person can sign off. Do not list an AI tool as an author, co-author or signer.
-
 ### Local development
 
 1. Install the pinned Rust toolchain (`rust-toolchain.toml`) and the Node.js version in [`.node-version`](.node-version).
@@ -63,9 +41,8 @@ You may use AI tools, but only a person can sign off. Do not list an AI tool as 
    ```sh
    git config core.hooksPath .githooks
    ```
-   Only people may appear in commit `Author`
-   or `Co-authored-by:` trailers (never list AI models as commit authors or
-   co-authors).
+   You may use AI tools, but never list one as an author or co-author. The
+   public repository refuses such a commit.
 3. Run the local checks before pushing:
    ```sh
    cargo fetch --locked
@@ -74,6 +51,49 @@ You may use AI tools, but only a person can sign off. Do not list an AI tool as 
    cargo test --workspace --locked --offline
    ./tests/gates.sh
    ```
+
+### Tests with random input
+
+Some tests make up new input on every run ([proptest](https://docs.rs/proptest)). They try few cases by default.
+Before a release, or after a change to the upload queue, the log readers, the stores or quoting, try more:
+
+```sh
+PROPTEST_CASES=500 cargo test --locked --offline -p tapekeep-spool -p tapekeep-store -p tapekeep-harnesses -p tapekeep-cli
+```
+
+A failure prints the shortest input it found and saves it in a `proptest-regressions` file near the test.
+Commit that file with the fix: later runs try the saved cases first. The input is made up, never from a real session.
+
+### Fuzz the log readers
+
+This feeds one reader changed inputs for five minutes and stops at the first panic, hang (5 seconds for one input) or use of more than 1 GB of memory:
+
+```sh
+bash fuzz/run.sh claude_code
+```
+
+- **Other targets:** codex, pi, json_lines, cursor, gemini, goose, goose_jsonl. A number after the target sets the seconds.
+- **Needed once:** `rustup toolchain install nightly` and `cargo +nightly install cargo-fuzz --locked`. The first build takes some minutes.
+- **After a find:** the input is in `fuzz/artifacts/<target>/`. Shorten it, add it to `inputs_that_stopped_a_reader_are_read` in `crates/tapekeep-harnesses/src/parsers.rs`, and fix the reader.
+- **Starting inputs:** `fuzz/seeds/`. Use made-up sessions only, never a real one.
+
+### Would the tests notice a mistake?
+
+[cargo-mutants](https://mutants.rs) makes one small mistake at a time in the code and runs the tests on it. A mistake that no test notices is reported as `MISSED`. So far this covers `tapekeep-redact` only, because a weak test there could let a secret into the archive. It is a report and blocks nothing.
+
+```sh
+cargo install cargo-mutants --version 27.1.0 --locked
+
+# only what your branch changed
+PROPTEST_CASES=4 cargo mutants --config crates/tapekeep-redact/mutants.toml --in-diff <(git diff --merge-base origin/develop)
+
+# everything, about 600 mistakes. --shard 0/4 to 3/4 runs it in four parts
+PROPTEST_CASES=4 cargo mutants --config crates/tapekeep-redact/mutants.toml -j4
+```
+
+With few random cases, a mistake counts as noticed only if a fixed test notices it, not by luck. For each `MISSED` line, add a test that fails with that mistake, or add the mistake to [`crates/tapekeep-redact/mutants.toml`](crates/tapekeep-redact/mutants.toml) with one line that says why it makes no difference. If one shows a way for a secret to get through, keep it out of commits and issues and follow [SECURITY.md](SECURITY.md).
+
+The property tests save a case that failed in a `.regressions` file next to the test. Commit it, so that later runs try it again. For a longer search: `PROPTEST_CASES=20000 cargo test -p tapekeep-redact --test proptest_redact`.
 
 ### Commit and pull request format
 
@@ -86,28 +106,26 @@ Why: the command stopped with "not found" and did not say which file it meant.
 What: the message now shows the full path.
 Checked: a new test with a missing file. It failed before this change.
 Not checked: nothing
-
-Signed-off-by: Your Name <you@example.com>
 ```
 
 - **Title:** `type(area): what changes`, at most 72 characters, a small letter after the colon, no full stop at the end.
 - **Types:** feat, fix, perf, docs, test, build, ci, refactor, chore.
 - **Areas, exactly one:** access, audit, auth, ci, cli, deploy, deps, docs, export, harnesses, import, install, mcp, redact, release, schema, server, site, specs, spool, store, tests, web.
 - **Four parts, in this order, none empty:** `Why:`, `What:`, `Checked:`, `Not checked:`. Each begins a line. Lists inside a part are fine. If nothing is left to check, write `Not checked: nothing`.
-- **At the end of a commit:** an empty line, then `Signed-off-by:` (`git commit -s` adds it). A pull request does not need it.
+- **Lines such as `Co-authored-by:` or `Fixes #12`:** at the very end of a commit, after an empty line.
 - **Merges:** keep the title git gives them (`git merge --no-edit`). They need nothing else.
 - **Reverts:** keep the title `Revert "..."`, and add the four parts. Put git's line `This reverts commit ...` under `What:`. A revert made by CI needs neither if it is exactly the reverse of the merge it names.
 
 To check before you push:
 
 ```sh
-python3 tests/change-form.py range origin/main..HEAD
+python3 tests/change-form.py range origin/develop..HEAD
 python3 tests/change-form.py pr --title "fix(cli): ..." --body description.md
 ```
 
 ### Maintainer pull requests
 
-- Open pull requests against `main` (never push directly to it).
+- Open pull requests against `develop` (never push directly to `main`).
 - Keep changes focused and add regression tests for every bug fix.
 - Follow the project comment policy: write zero narrative or trailing comments;
   use standalone `// why:` / `# why:` lines only for counter-intuitive

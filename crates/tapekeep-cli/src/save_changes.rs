@@ -153,6 +153,7 @@ fn merged(
         feedback_url: changed!(feedback_url),
         amp_chats: changed!(amp_chats),
         amp_program: changed!(amp_program),
+        auto_update: changed!(auto_update),
     };
     // why: a token and the choice of repos belong to one server and must never reach another
     if [after, now]

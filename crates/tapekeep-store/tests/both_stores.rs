@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
+use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
 use tapekeep_auth::{HashParams, OperatorRole, TokenScope, hash_password_sync, mint_scoped_token};
 use tapekeep_schema::{
     BatchEnvelope, EventKind, EventRecord, FileOp, FileTouchRecord, HarnessKind, IngestAck,
@@ -210,6 +212,69 @@ fn random_below(limit: usize, seed: &mut u64) -> usize {
     *seed ^= *seed >> 7;
     *seed ^= *seed << 17;
     usize::try_from((*seed >> 8) % limit as u64).unwrap()
+}
+
+// why: one plan is an order of the events and the sizes of the uploads they go out in
+#[derive(Debug)]
+struct Plan {
+    order: Vec<usize>,
+    sizes: Vec<usize>,
+}
+
+impl Plan {
+    fn from_seed(events: usize, repeats: usize, largest: usize, seed: &mut u64) -> Self {
+        let mut order: Vec<usize> = (0..events).collect();
+        shuffle(&mut order, seed);
+        let mut left = events + repeats;
+        let mut sizes = Vec::new();
+        while left > 0 {
+            sizes.push(1 + random_below(left.min(largest), seed));
+            left -= sizes[sizes.len() - 1];
+        }
+        Self { order, sizes }
+    }
+
+    fn any(events: usize, repeats: usize, largest: usize) -> impl Strategy<Value = Self> {
+        let order = Just((0..events).collect::<Vec<_>>()).prop_shuffle();
+        let sizes = prop::collection::vec(1..=largest, events + repeats);
+        (order, sizes).prop_map(|(order, sizes)| Self { order, sizes })
+    }
+
+    fn uploads(&self, events: &[EventRecord], repeats: usize) -> Vec<Vec<EventRecord>> {
+        let mut left: Vec<_> = self.order.iter().map(|n| events[*n].clone()).collect();
+        left.extend_from_within(..repeats);
+        let mut uploads = Vec::new();
+        for size in &self.sizes {
+            uploads.push(left.drain(..left.len().min(*size)).collect());
+        }
+        assert!(left.is_empty());
+        uploads.retain(|part: &Vec<_>| !part.is_empty());
+        uploads
+    }
+}
+
+fn check_any_plan(
+    cases: u32,
+    plans: impl Strategy<Value = Plan>,
+    check: &impl AsyncFn(&Bench, &str, &Plan),
+) {
+    let mut config = ProptestConfig::default();
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = cases;
+    }
+    config.failure_persistence = Some(Box::new(FileFailurePersistence::WithSource(
+        "proptest-regressions",
+    )));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let benches = runtime.block_on(stores());
+    proptest!(config, |(plan in plans)| {
+        for b in &benches {
+            runtime.block_on(check(b, &new_ulid().to_ascii_lowercase(), &plan));
+        }
+    });
 }
 
 fn at(second: i64) -> DateTime<Utc> {
@@ -1254,64 +1319,73 @@ async fn a_caller_limited_to_some_repos_lists_only_those() {
     }
 }
 
+fn calls_and_replies(b: &Bench, s: &str) -> Vec<EventRecord> {
+    use EventKind::{Error, ToolCall, ToolResult};
+    let key = b.uid(&format!("{s}-usage"));
+    let ev = |n: i64| b.event(s, n, "x");
+    vec![
+        tool(ev(1), ToolCall, Some("a"), "Bash", ToolStatus::Ok),
+        tool(
+            ev(2),
+            ToolResult,
+            Some("a"),
+            "tool_result",
+            ToolStatus::Error,
+        ),
+        tool(ev(3), ToolCall, Some("b"), "Bash", ToolStatus::Unknown),
+        tool(ev(4), Error, Some("b"), "goose_tool", ToolStatus::Error),
+        tool(ev(5), ToolCall, Some("c"), "Read", ToolStatus::Ok),
+        tool(ev(6), ToolResult, Some("c"), "Read", ToolStatus::Ok),
+        tool(ev(7), ToolResult, Some("lost"), "Edit", ToolStatus::Denied),
+        tool(ev(8), ToolCall, None, "Glob", ToolStatus::Ok),
+        tool(ev(9), ToolResult, None, "tool_result", ToolStatus::Error),
+        reply(ev(10), &key, 3),
+        reply(ev(11), &key, 250),
+        reply(ev(12), &key, 40),
+    ]
+}
+
+async fn check_counts(b: &Bench, s: &str, plan: &Plan) {
+    for part in plan.uploads(&calls_and_replies(b, s), 0) {
+        b.ingest(vec![b.session(s, "", 1)], part.clone()).await;
+        b.ingest(vec![b.session(s, "", 1)], part).await;
+    }
+    let detail = b
+        .store
+        .get_session_detail(&b.caller, &b.uid(s), false, 100, 0)
+        .await
+        .unwrap();
+    let got = &detail.session;
+    let at = format!("{} {s}", b.name);
+    assert_eq!(got.tool_call_count, 5, "{at}");
+    assert_eq!(got.error_count, 4, "{at}");
+    assert_eq!(
+        (got.input_tokens, got.output_tokens, got.cache_read_tokens),
+        (100, 250, 7),
+        "{at}"
+    );
+    let names: BTreeMap<i64, String> = detail
+        .events
+        .into_iter()
+        .filter_map(|e| Some((e.seq_num, e.tool_name?)))
+        .collect();
+    assert_eq!(names[&2], "Bash", "{at}");
+    assert_eq!(names[&4], "Bash", "{at}");
+    assert_eq!(names[&7], "Edit", "{at}");
+}
+
+#[test]
+fn counts_are_the_same_for_any_order_and_size_of_the_uploads() {
+    check_any_plan(24, Plan::any(12, 0, 12), &check_counts);
+}
+
 #[tokio::test]
 async fn counts_do_not_depend_on_the_order_or_size_of_the_uploads() {
-    use EventKind::{Error, ToolCall, ToolResult};
     let mut seed = 0x5eed_u64;
     for b in stores().await {
         for round in 0..40 {
-            let s = format!("counts{round}");
-            let key = b.uid(&format!("{s}-usage"));
-            let ev = |n: i64| b.event(&s, n, "x");
-            let mut events = vec![
-                tool(ev(1), ToolCall, Some("a"), "Bash", ToolStatus::Ok),
-                tool(
-                    ev(2),
-                    ToolResult,
-                    Some("a"),
-                    "tool_result",
-                    ToolStatus::Error,
-                ),
-                tool(ev(3), ToolCall, Some("b"), "Bash", ToolStatus::Unknown),
-                tool(ev(4), Error, Some("b"), "goose_tool", ToolStatus::Error),
-                tool(ev(5), ToolCall, Some("c"), "Read", ToolStatus::Ok),
-                tool(ev(6), ToolResult, Some("c"), "Read", ToolStatus::Ok),
-                tool(ev(7), ToolResult, Some("lost"), "Edit", ToolStatus::Denied),
-                tool(ev(8), ToolCall, None, "Glob", ToolStatus::Ok),
-                tool(ev(9), ToolResult, None, "tool_result", ToolStatus::Error),
-                reply(ev(10), &key, 3),
-                reply(ev(11), &key, 250),
-                reply(ev(12), &key, 40),
-            ];
-            shuffle(&mut events, &mut seed);
-            while !events.is_empty() {
-                let size = 1 + random_below(events.len(), &mut seed);
-                let part: Vec<_> = events.drain(..size).collect();
-                b.ingest(vec![b.session(&s, "", 1)], part.clone()).await;
-                b.ingest(vec![b.session(&s, "", 1)], part).await;
-            }
-            let detail = b
-                .store
-                .get_session_detail(&b.caller, &b.uid(&s), false, 100, 0)
-                .await
-                .unwrap();
-            let got = &detail.session;
-            assert_eq!(got.tool_call_count, 5, "{} round {round}", b.name);
-            assert_eq!(got.error_count, 4, "{} round {round}", b.name);
-            assert_eq!(
-                (got.input_tokens, got.output_tokens, got.cache_read_tokens),
-                (100, 250, 7),
-                "{} round {round}",
-                b.name
-            );
-            let names: BTreeMap<i64, String> = detail
-                .events
-                .into_iter()
-                .filter_map(|e| Some((e.seq_num, e.tool_name?)))
-                .collect();
-            assert_eq!(names[&2], "Bash", "{} round {round}", b.name);
-            assert_eq!(names[&4], "Bash", "{} round {round}", b.name);
-            assert_eq!(names[&7], "Edit", "{} round {round}", b.name);
+            let plan = Plan::from_seed(12, 0, 12, &mut seed);
+            check_counts(&b, &format!("counts{round}"), &plan).await;
         }
         let failures = b
             .store
@@ -1433,50 +1507,68 @@ fn growing_copies(b: &Bench, s: &str) -> Vec<EventRecord> {
     copies
 }
 
+const COPIES: usize = 17;
+const REPEATS: usize = 5;
+
+async fn state_after(b: &Bench, s: &str, plan: &Plan) -> String {
+    let copies = growing_copies(b, s);
+    assert_eq!(copies.len(), COPIES);
+    for part in plan.uploads(&copies, REPEATS) {
+        b.ingest(vec![b.session(s, "", 1)], part).await;
+    }
+    let detail = b
+        .store
+        .get_session_detail(&b.caller, &b.uid(s), true, 100, 0)
+        .await
+        .unwrap();
+    let got = &detail.session;
+    let at = format!("{} {s}", b.name);
+    assert_eq!(got.event_count, 5, "{at}");
+    assert_eq!(got.tool_call_count, 1, "{at}");
+    assert_eq!(got.error_count, 1, "{at}");
+    assert_eq!(
+        (got.input_tokens, got.output_tokens, got.cache_read_tokens),
+        (200, 49, 14),
+        "{at}"
+    );
+    assert!(detail.events[0].text_body.ends_with("betamax.rs works"));
+    assert_eq!(detail.files_touched.len(), 5, "{at}");
+    let mut files = detail.files_touched.clone();
+    files.sort();
+    let state = serde_json::to_string(&(&detail.events, files))
+        .unwrap()
+        .replace(s, "S");
+    let sums = (got.ended_at.clone(), got.primary_model.clone());
+    format!("{state} {sums:?}")
+}
+
+#[test]
+fn copies_of_a_growing_message_end_as_if_they_came_in_order() {
+    let in_order = Plan {
+        order: (0..COPIES).collect(),
+        sizes: vec![1; COPIES + REPEATS],
+    };
+    let plans = Plan::any(COPIES, REPEATS, 6);
+    check_any_plan(24, plans, &async |b, s, plan| {
+        let expected = state_after(b, &format!("{s}-in-order"), &in_order).await;
+        let got = state_after(b, &format!("{s}-any-order"), plan).await;
+        assert_eq!(got, expected, "{}", b.name);
+    });
+}
+
 #[tokio::test]
 async fn copies_of_a_growing_message_end_the_same_in_any_order() {
     let mut seed = 0xc0b1_u64;
     for b in stores().await {
         let mut first: Option<String> = None;
         for round in 0..40 {
-            let s = format!("grow{round}");
-            let mut copies = growing_copies(&b, &s);
-            shuffle(&mut copies, &mut seed);
-            let repeats: Vec<_> = copies.iter().take(5).cloned().collect();
-            copies.extend(repeats);
-            while !copies.is_empty() {
-                let size = 1 + random_below(copies.len().min(6), &mut seed);
-                let part = copies.drain(..size).collect();
-                b.ingest(vec![b.session(&s, "", 1)], part).await;
-            }
-            let detail = b
-                .store
-                .get_session_detail(&b.caller, &b.uid(&s), true, 100, 0)
-                .await
-                .unwrap();
-            let got = &detail.session;
-            let at_round = format!("{} round {round}", b.name);
-            assert_eq!(got.event_count, 5, "{at_round}");
-            assert_eq!(got.tool_call_count, 1, "{at_round}");
-            assert_eq!(got.error_count, 1, "{at_round}");
-            assert_eq!(
-                (got.input_tokens, got.output_tokens, got.cache_read_tokens),
-                (200, 49, 14),
-                "{at_round}"
-            );
-            assert!(detail.events[0].text_body.ends_with("betamax.rs works"));
-            assert_eq!(detail.files_touched.len(), 5, "{at_round}");
-            let mut files = detail.files_touched.clone();
-            files.sort();
-            let state = serde_json::to_string(&(&detail.events, files))
-                .unwrap()
-                .replace(&s, "S");
-            let sums = (got.ended_at.clone(), got.primary_model.clone());
-            let state = format!("{state} {sums:?}");
+            let plan = Plan::from_seed(COPIES, REPEATS, 6, &mut seed);
+            let state = state_after(&b, &format!("grow{round}"), &plan).await;
             assert_eq!(
                 first.get_or_insert_with(|| state.clone()),
                 &state,
-                "{at_round}"
+                "{} round {round}",
+                b.name
             );
         }
         assert_eq!(b.search("betamax.rs works").await.len(), 40, "{}", b.name);

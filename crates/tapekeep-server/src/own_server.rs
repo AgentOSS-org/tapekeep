@@ -13,7 +13,7 @@ use axum::http::request::Parts;
 use axum::middleware::{Next, from_fn};
 use axum::serve::IncomingStream;
 use serde::Deserialize;
-use tapekeep_schema::own_server::{MAX_NONCE_CHARS, SERVICE_VARIABLE, ServerFile, lock};
+use tapekeep_schema::own_server::{MAX_NONCE_CHARS, ServerFile, StartedBy, lock};
 use tokio::net::TcpListener;
 
 const LOCK_TRIES: u32 = 40;
@@ -67,8 +67,7 @@ impl OnlyServer {
     }
 
     pub fn listens_on(&mut self, address: SocketAddr) {
-        let is_service = std::env::var_os(SERVICE_VARIABLE).is_some();
-        match ServerFile::write(&self.db, address, is_service) {
+        match ServerFile::write(&self.db, address, StartedBy::of_this_process()) {
             Ok(file) => self.file = Some(Arc::new(file)),
             Err(e) => eprintln!(
                 "tapekeepd: could not write {}, so `tapekeep` on this computer cannot recognize this server: {e}. Is somebody else's file or a folder in the way?",

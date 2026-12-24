@@ -29,6 +29,7 @@ use tapekeep_auth::{
 };
 use tapekeep_export::{ExportFormat, export_sessions};
 use tapekeep_mcp::{JsonRpcRequest, handle_mcp_request};
+use tapekeep_schema::account::is_valid_handle;
 use tapekeep_schema::{
     ApiErrorEnvelope, BatchEnvelope, DAMAGED_ENTRIES_HEADER, DEFAULT_WORKSPACE_ID, E_AUTH_REQUIRED,
     E_CONFLICT, E_FORBIDDEN, E_INTERNAL, E_INVALID_INPUT, E_NOT_FOUND, E_PROTOCOL_MISMATCH,
@@ -521,22 +522,30 @@ async fn login_submit(
     let ip = extract_client_ip(&headers, peer_ip, &state.trusted_proxies);
     let json_client = wants_json(&headers);
 
-    if let Err(tapekeep_auth::AuthError::RateLimited { retry_after_secs }) =
-        state.rate_limiter.check_allowed(&ip, &handle_norm)
+    // why: nobody can have a name that breaks the rules, so it is not looked up, kept or written down
+    let handle = is_valid_handle(&handle_norm).then_some(handle_norm.as_str());
+    let shown_handle = handle.unwrap_or("(not a valid username)");
+
+    if let Err(tapekeep_auth::AuthError::RateLimited {
+        retry_after_secs,
+        is_first_refusal,
+    }) = state.rate_limiter.start_attempt(&ip, handle)
     {
-        let _ = state
-            .store
-            .append_audit(NewAuditEntry {
-                actor_type: "operator".into(),
-                actor_id: "unknown".into(),
-                actor_handle: handle_norm,
-                action: "auth.login".into(),
-                target_type: None,
-                target_id: None,
-                outcome: "deny_rate_limit".into(),
-                detail_json: format!(r#"{{"retry_after":{retry_after_secs}}}"#),
-            })
-            .await;
+        if is_first_refusal {
+            let _ = state
+                .store
+                .append_audit(NewAuditEntry {
+                    actor_type: "operator".into(),
+                    actor_id: "unknown".into(),
+                    actor_handle: shown_handle.into(),
+                    action: "auth.login".into(),
+                    target_type: None,
+                    target_id: None,
+                    outcome: "deny_rate_limit".into(),
+                    detail_json: format!(r#"{{"retry_after":{retry_after_secs}}}"#),
+                })
+                .await;
+        }
         let mut resp = if json_client {
             api_error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -553,17 +562,20 @@ async fn login_submit(
         return resp;
     }
 
-    let op = match state.store.find_operator_by_handle(&handle_norm).await {
+    let found = match handle {
+        Some(handle) => state.store.find_operator_by_handle(handle).await,
+        None => Ok(None),
+    };
+    let op = match found {
         Ok(Some(o)) => o,
         _ => {
             state.hasher.verify_for_nobody(form.password).await;
-            state.rate_limiter.record_failure(&handle_norm);
             let _ = state
                 .store
                 .append_audit(NewAuditEntry {
                     actor_type: "operator".into(),
                     actor_id: "unknown".into(),
-                    actor_handle: handle_norm,
+                    actor_handle: shown_handle.into(),
                     action: "auth.login".into(),
                     target_type: None,
                     target_id: None,
@@ -616,7 +628,6 @@ async fn login_submit(
                 "Verify credentials or reset over SSH with `tapekeepd reset-password`.",
             )
         };
-        state.rate_limiter.record_failure(&handle_norm);
         let _ = state
             .store
             .append_audit(NewAuditEntry {
@@ -637,6 +648,8 @@ async fn login_submit(
         };
     }
 
+    // why: the password was right, so a full disk must not count as a wrong try
+    state.rate_limiter.record_success(&handle_norm);
     if let Err(e) = signed_in {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -645,7 +658,6 @@ async fn login_submit(
             "Run `tapekeepd doctor` to inspect database health.",
         );
     }
-    state.rate_limiter.record_success(&handle_norm);
     let _ = state
         .store
         .append_audit(NewAuditEntry {

@@ -40,9 +40,7 @@ Checked: a new test with a missing file. It failed before this change.
 Not checked: nothing
 """
 PULL_REQUEST_EXAMPLE = EXAMPLE_TEXT
-EXAMPLE_SIGN_OFF = "\nSigned-off-by: Your Name <you@example.com>\n"
 
-SIGN_OFF = re.compile(r"signed-off-by: \S.* <[^<>\s]+@[^<>\s]+>\s*$", re.I)
 TRAILER = re.compile(
     r"(?:[a-z]+(?:-[a-z]+)*-by|fix(?:es|ed)?|close[sd]?|resolve[sd]?|refs?|link|change-id|session): \S"
     r"|(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|refs?):? (?:[\w.-]+/[\w.-]+)?#\d+\b|\(cherry picked from commit [0-9a-f]+\)$",
@@ -228,11 +226,7 @@ def split_trailers(lines):
 
 
 def trailer_faults(rest, trailers):
-    if not any(SIGN_OFF.match(t) for t in trailers):
-        if any(SIGN_OFF.match(x) for x in rest):
-            return ["`Signed-off-by:` must stand at the very end, only with other trailers"]
-        return ["`Signed-off-by: Name <mail>` is missing at the end: commit with `git commit -s`"]
-    if rest and rest[-1].strip():
+    if trailers and rest and rest[-1].strip():
         return [f"an empty line is missing between `{rest[-1].strip()[:60]}` and `{trailers[0][:60]}`"]
     return []
 
@@ -269,7 +263,7 @@ def refuse(what, faults, is_pull_request=False):
 def print_example(is_pull_request=False):
     print("An example to copy" + (" (the first line is the title):" if is_pull_request else ":"))
     print()
-    print(PULL_REQUEST_EXAMPLE if is_pull_request else EXAMPLE_TEXT + EXAMPLE_SIGN_OFF)
+    print(PULL_REQUEST_EXAMPLE if is_pull_request else EXAMPLE_TEXT)
 
 
 def is_merge_in_progress(title):
@@ -432,23 +426,24 @@ def revert_faults():
 
 
 def self_test():
-    good = EXAMPLE_TEXT + EXAMPLE_SIGN_OFF
+    good, signed = EXAMPLE_TEXT, EXAMPLE_TEXT + "\nSigned-off-by: Your Name <you@example.com>\n"
     title, rest = good.split("\n", 1)
     parts = "Why: a reason\nWhat: a change\nChecked: a test\nNot checked: nothing\n"
     right = {
         "the example": good,
+        "a sign-off, which is still allowed": signed,
         "a title of 72 characters": "fix(cli): " + "a" * 62 + "\n" + rest,
         "a list inside a part": good.replace("What: the", "What:\n- one\n- two: the"),
         "empty lines between the parts": good.replace("\nWhat:", "\n\nWhat:").replace("\nNot checked:", "\n\nNot checked:"),
-        "None with a reason": f"{title}\n\n{parts}{EXAMPLE_SIGN_OFF}".replace("a test", "None, because it changes only a comment"),
+        "None with a reason": f"{title}\n\n{parts}".replace("a test", "None, because it changes only a comment"),
         "a part name inside a code block": good.replace("Not checked:", "```\nWhy: from the log\n```\nNot checked:"),
         "a revert": f'Revert "{"x" * 90}."\n{rest}',
-        "a person as co-author": good + "Co-authored-by: Ada Example <ada@example.com>\n",
+        "a person as co-author": signed + "Co-authored-by: Ada Example <ada@example.com>\n",
         **{
-            f"no AI tool: {who}": good.replace("Your Name <you@example.com>", f"{who}\nCo-authored-by: {who}")
+            f"no AI tool: {who}": signed.replace("Your Name <you@example.com>", f"{who}\nCo-authored-by: {who}")
             for who in ("Claude Martin <claude.martin@example.com>", "Devin Smith <d@example.com>", "Cody Ray Fox <c@example.com>", "Ada Example <ada@" "mistral.ai>", "dependabot[bot] <a@example.com>")
         },
-        "Fixes without a colon": good.replace("Signed-off", "Fixes #12\nCloses owner/repo#7\nLink: https://example.com\nSigned-off"),
+        "Fixes without a colon": signed.replace("Signed-off", "Fixes #12\nCloses owner/repo#7\nLink: https://example.com\nSigned-off"),
         "an AI line as an example in a code block": good.replace("Not checked:", "```\nCo-authored-by: Claude <noreply@anthropic.com>\n```\nNot checked:"),
         "Windows line ends": good.replace("\n", "\r\n"),
     }
@@ -464,24 +459,22 @@ def self_test():
         "two spaces": (good.replace("): name", "):  name"), "one space"),
         "no empty line after the title": (good.replace("\n\nWhy", "\nWhy"), "after the title"),
         "a missing part": (good.replace("Checked: a new", "a new"), "`Checked:` is missing"),
-        "an empty part": (f"{title}\n\n{parts}{EXAMPLE_SIGN_OFF}".replace("a change", ""), "`What:` is empty"),
+        "an empty part": (f"{title}\n\n{parts}".replace("a change", ""), "`What:` is empty"),
         "an empty last part": (good.replace("Not checked: nothing", "Not checked:"), "`Not checked:` is empty"),
-        "only a dash": (f"{title}\n\n{parts}{EXAMPLE_SIGN_OFF}".replace("a test", "-"), "`Checked:` is empty"),
-        "only code": (f"{title}\n\n{parts}{EXAMPLE_SIGN_OFF}".replace("a test", "\n```\nrun it\n```"), "`Checked:` has only code"),
+        "only a dash": (f"{title}\n\n{parts}".replace("a test", "-"), "`Checked:` is empty"),
+        "only code": (f"{title}\n\n{parts}".replace("a test", "\n```\nrun it\n```"), "`Checked:` has only code"),
         "a part inside a code block": (good.replace("Checked: a", "```\nChecked: b\n```\na"), "outside of code"),
-        "None in a list": (f"{title}\n\n{parts}{EXAMPLE_SIGN_OFF}".replace("a test", "\n- **N/A**\n- [ ] TODO"), "says only"),
-        "a reason that is not there": (f"{title}\n\n{parts}{EXAMPLE_SIGN_OFF}".replace("a test", "None, because ..."), "says only"),
-        "a stand-in": (f"{title}\n\n{parts}{EXAMPLE_SIGN_OFF}".replace("a reason", "TODO"), "says only"),
-        "the wrong order": (f"{title}\n\nWhat: a\nWhy: b\nChecked: c\nNot checked: d\n{EXAMPLE_SIGN_OFF}", "wrong order"),
+        "None in a list": (f"{title}\n\n{parts}".replace("a test", "\n- **N/A**\n- [ ] TODO"), "says only"),
+        "a reason that is not there": (f"{title}\n\n{parts}".replace("a test", "None, because ..."), "says only"),
+        "a stand-in": (f"{title}\n\n{parts}".replace("a reason", "TODO"), "says only"),
+        "the wrong order": (f"{title}\n\nWhat: a\nWhy: b\nChecked: c\nNot checked: d\n", "wrong order"),
         "a part twice": (good.replace("Checked: a", "Why: again\nChecked: a"), "2 times"),
         "text before the parts": (good.replace("\nWhy:", "\nHello\n\nWhy:"), "before the first part"),
         "bold part names": (good.replace("Why:", "**Why:**"), "must be written `Why:`"),
-        "no sign-off": (EXAMPLE_TEXT, "git commit -s"),
-        "a sign-off without a mail address": (good.replace(" <you@example.com>", ""), "Signed-off-by"),
-        "no empty line before the trailers": (good.replace("nothing\n\n", "nothing\n"), "between `Not checked: nothing` and `Signed-off-by"),
-        "an unknown line above the trailers": (good.replace("Signed-off", "macOS: open\nSigned-off"), "between `macOS: open` and"),
+        "no empty line before the trailers": (signed.replace("nothing\n\n", "nothing\n"), "between `Not checked: nothing` and `Signed-off-by"),
+        "an unknown line above the trailers": (signed.replace("Signed-off", "macOS: open\nSigned-off"), "between `macOS: open` and"),
         **{
-            f"the AI tool {who}": (f"{good}Co-authored-by: {who}\n", "AI tool")
+            f"the AI tool {who}": (f"{signed}Co-authored-by: {who}\n", "AI tool")
             for who in (
                 "Claude <noreply@anthropic.com>", "Someone <noreply@anthropic.com>", "Claude Opus 5.6 (1M context) <a@example.com>",
                 "GitHub Copilot <a@example.com>", "gpt-5 <a@example.com>", "Cursor Agent <a@example.com>", "Google AI <a@example.com>",
@@ -490,7 +483,7 @@ def self_test():
                 "chatgpt-codex-connector[bot] <a@example.com>", "Gemini Code Assist <a@example.com>",
             )
         },
-        "a revert without parts": ('Revert "x"\n\nThis reverts commit 1234567.\n' + EXAMPLE_SIGN_OFF, "`Why:` is missing"),
+        "a revert without parts": ('Revert "x"\n\nThis reverts commit 1234567.\n', "`Why:` is missing"),
         "a merge title on an ordinary commit": ("Merge branch 'x'\n", "only a merge commit"),
     }
     failed = []
@@ -522,7 +515,7 @@ def self_test():
     last = f"{PULL_REQUEST_PARTS[-1]} an answer"
     for name, body, reason in (
         ("the example", PULL_REQUEST_EXAMPLE.partition("\n")[2], None),
-        ("without a sign-off, with a footer", text + "\n\n\U0001f916 Generated with a tool\n", None),
+        ("with a footer", text + "\n\n\U0001f916 Generated with a tool\n", None),
         ("a comment sign inside inline code", text + " about `<!--` in a page", None),
         ("an answer only in a hidden comment", text.replace(last, last.replace("an answer", "<!-- an\nanswer -->")), "is empty"),
         ("a part only in a hidden comment", text.replace(last, f"<!--\n{last}\n-->"), "is missing"),

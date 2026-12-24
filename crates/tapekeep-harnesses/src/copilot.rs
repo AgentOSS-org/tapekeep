@@ -18,7 +18,7 @@ use crate::parsers::{
 use crate::safe_fs::{open_regular_path, resolve_repo_context};
 use crate::{
     AdapterTier, CopilotAdapter, DiscoveredSource, DiscoveryConfig, HarnessAdapter, HarnessError,
-    PollOutput, canonical_or_clone, collect_files_with_ext, copilot_events, dedup_paths,
+    PollOutput, canonical_or_clone, closed, collect_files_with_ext, copilot_events, dedup_paths,
     vscode_workspace_folder,
 };
 
@@ -80,13 +80,9 @@ impl HarnessAdapter for CopilotAdapter {
 }
 
 fn subfolders(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect()
+    let mut entries = closed::list(dir);
+    entries.retain(|e| closed::look_at(e).is_ok_and(|m| m.is_dir()));
+    entries
 }
 
 #[derive(Default)]
@@ -302,9 +298,10 @@ fn is_from_another_chat(request: &Value, id: &str) -> bool {
 fn replay_log(raw: &str) -> Option<Value> {
     let mut chat = None;
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(mut entry) = serde_json::from_str::<Value>(line) else {
+        let Ok(Value::Object(entry)) = serde_json::from_str(line) else {
             break;
         };
+        let mut entry = Value::Object(entry);
         let value = entry["v"].take();
         if entry["kind"] == 0 {
             chat = Some(value);
@@ -1315,6 +1312,14 @@ mod tests {
             checkpoint = out.next_checkpoint.or(checkpoint);
         }
         events
+    }
+
+    #[test]
+    fn a_line_that_is_no_object_ends_the_log_like_a_damaged_one() {
+        for line in ["\"x\"", "[1]", "7", "true"] {
+            let log = format!("{{\"kind\":0,\"v\":{{\"a\":1}}}}\n{line}\n");
+            assert_eq!(replay_log(&log), Some(json!({"a": 1})));
+        }
     }
 
     #[test]

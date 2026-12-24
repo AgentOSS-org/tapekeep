@@ -3,7 +3,9 @@ mod amp;
 mod antigravity;
 mod cline;
 mod cline_tasks;
+mod closed;
 mod codex_exit;
+mod codex_old;
 mod copilot;
 mod copilot_events;
 mod cursor;
@@ -19,13 +21,16 @@ mod otlp_border;
 mod otlp_bursts;
 mod otlp_places;
 pub mod parsers;
+#[cfg(test)]
+mod preview_tests;
 mod proto;
 pub mod safe_fs;
 mod shorten;
 mod undated;
 
+pub use closed::ClosedPlace;
 pub use copilot::without_terminal_codes;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +40,7 @@ use tapekeep_schema::{EventRecord, HarnessKind, SessionLink, SessionUpsert, blak
 use tapekeep_spool::SourceCheckpoint;
 use thiserror::Error;
 
+use crate::codex_old::{OldLog, was_passed_over};
 use crate::line_log::tail_jsonl_file;
 use crate::parsers::{CodexRolloutState, parse_claude_code_line, parse_codex_line, parse_pi_line};
 use crate::safe_fs::{
@@ -76,6 +82,8 @@ pub struct DiscoveredSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryReport {
     pub sources: Vec<DiscoveredSource>,
+    #[serde(default)]
+    pub closed: Vec<ClosedPlace>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +91,8 @@ pub struct HarnessLocationEntry {
     pub origin: String,
     pub path: PathBuf,
     pub exists: bool,
+    #[serde(default)]
+    pub is_closed: bool,
     pub source_count: usize,
     pub total_bytes: u64,
 }
@@ -172,6 +182,12 @@ impl PollOutput {
         let is_allowed = |r: &Option<String>| r.as_ref().is_some_and(|r| allowed.contains(r));
         let entered = self.repos.iter().find(|r| !is_allowed(r))?;
         (!is_left_out(entered.as_deref()) && self.repos.iter().any(is_allowed)).then_some(entered)
+    }
+
+    pub fn left_out_because(&self, reason: &str) -> BTreeSet<String> {
+        let is_ignored = |s: &&SessionUpsert| s.repo_slug.as_deref() == Some(reason);
+        let left_out = self.sessions.iter().filter(is_ignored);
+        left_out.map(|s| s.session_uid.clone()).collect()
     }
 
     // why: afterwards `more` alone says whether to save the position and read on, also when nothing is left
@@ -500,14 +516,24 @@ pub fn default_v01_adapters() -> Vec<Box<dyn HarnessAdapter>> {
 }
 
 pub fn discover_all(cfg: &DiscoveryConfig) -> DiscoveryReport {
-    let mut sources = Vec::new();
-    for adapter in default_v01_adapters() {
-        sources.extend(adapter.discover(cfg));
-    }
+    let mut adapters = default_v01_adapters();
     if !cfg.workspace_roots.is_empty() || !cfg.extra_dirs_for(HarnessKind::Aider).is_empty() {
-        sources.extend(AiderAdapter.discover(cfg));
+        adapters.push(Box::new(AiderAdapter));
     }
-    DiscoveryReport { sources }
+    let (mut sources, mut closed) = (Vec::new(), Vec::new());
+    for adapter in adapters {
+        let (found, not_let_in) = closed::note_closed(|| adapter.discover(cfg));
+        sources.extend(found);
+        if adapter.tier() != AdapterTier::Tier3UnsupportedPassive {
+            let harness = adapter.kind();
+            closed.extend(
+                not_let_in
+                    .into_iter()
+                    .map(|path| ClosedPlace { harness, path }),
+            );
+        }
+    }
+    DiscoveryReport { sources, closed }
 }
 
 pub fn has_session_log(cfg: &DiscoveryConfig, harness: HarnessKind, session_id: &str) -> bool {
@@ -712,10 +738,13 @@ pub fn inspect_harness_inventory(cfg: &DiscoveryConfig) -> Vec<HarnessInventoryI
                 continue;
             }
             let exists = path.exists();
+            let is_closed = path.try_exists().is_err_and(|e| safe_fs::is_denied(&e))
+                || path.read_dir().is_err_and(|e| safe_fs::is_denied(&e));
             locations.push(HarnessLocationEntry {
                 origin,
                 path,
                 exists,
+                is_closed,
                 source_count: 0,
                 total_bytes: 0,
             });
@@ -985,8 +1014,11 @@ impl HarnessAdapter for CodexAdapter {
             &source.path,
             &source.source_id,
             "codex",
-            prev,
+            prev.filter(|prev| !was_passed_over(&source.path, prev)),
             |state: &mut CodexRolloutState, line, repos| {
+                if state.is_new() {
+                    state.old_form = OldLog::opened_by(line.text, &source.path);
+                }
                 parse_codex_line(
                     namespace,
                     &fallback_ses,
@@ -1018,14 +1050,14 @@ impl HarnessAdapter for CursorAdapter {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for root in dedup_paths(roots) {
-            let db = if root.is_file() {
+            let db = if closed::is_file(&root) {
                 root
-            } else if root.join("globalStorage/state.vscdb").is_file() {
+            } else if closed::is_file(&root.join("globalStorage/state.vscdb")) {
                 root.join("globalStorage/state.vscdb")
             } else {
                 root.join("state.vscdb")
             };
-            if let Ok(meta) = std::fs::symlink_metadata(&db)
+            if let Ok(meta) = closed::look_at(&db)
                 && !meta.file_type().is_symlink()
                 && meta.file_type().is_file()
                 && seen.insert(canonical_or_clone(&db))
@@ -1072,12 +1104,12 @@ impl HarnessAdapter for OpenCodeAdapter {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for root in dedup_paths(roots) {
-            let db = if root.is_file() {
+            let db = if closed::is_file(&root) {
                 root
             } else {
                 root.join("opencode.db")
             };
-            if let Ok(meta) = std::fs::symlink_metadata(&db)
+            if let Ok(meta) = closed::look_at(&db)
                 && !meta.file_type().is_symlink()
                 && meta.file_type().is_file()
                 && seen.insert(canonical_or_clone(&db))
@@ -1195,11 +1227,12 @@ impl HarnessAdapter for ClineAdapter {
             kilo_dbs.push(kd.join("kilo.db"));
         }
         for custom in cfg.extra_dirs_for(HarnessKind::Cline) {
-            if custom.is_file() && custom.extension().and_then(|s| s.to_str()) == Some("db") {
+            if closed::is_file(custom) && custom.extension().and_then(|s| s.to_str()) == Some("db")
+            {
                 kilo_dbs.push(custom.clone());
                 continue;
             }
-            if custom.join("kilo.db").is_file() {
+            if closed::is_file(&custom.join("kilo.db")) {
                 kilo_dbs.push(custom.join("kilo.db"));
             }
             if let Some(sessions) = cline::sessions_dir_inside(custom) {
@@ -1209,7 +1242,7 @@ impl HarnessAdapter for ClineAdapter {
             let mut matched_ext = false;
             for ext_id in CLINE_FAMILY_EXT_IDS {
                 let candidate = custom.join("globalStorage").join(ext_id).join("tasks");
-                if candidate.is_dir() {
+                if closed::is_dir(&candidate) {
                     task_roots.push(candidate);
                     matched_ext = true;
                 }
@@ -1249,7 +1282,7 @@ impl HarnessAdapter for ClineAdapter {
         }
 
         for db in dedup_paths(kilo_dbs) {
-            if let Ok(meta) = std::fs::symlink_metadata(&db)
+            if let Ok(meta) = closed::look_at(&db)
                 && !meta.file_type().is_symlink()
                 && meta.file_type().is_file()
                 && seen.insert(canonical_or_clone(&db))
@@ -1349,8 +1382,8 @@ impl HarnessAdapter for GooseAdapter {
         roots.extend(cfg.extra_dirs_for(HarnessKind::Goose).iter().cloned());
 
         for root in dedup_paths(roots) {
-            if root.is_file() {
-                if let Ok(meta) = std::fs::symlink_metadata(&root)
+            if closed::is_file(&root) {
+                if let Ok(meta) = closed::look_at(&root)
                     && !meta.file_type().is_symlink()
                     && seen.insert(canonical_or_clone(&root))
                 {
@@ -1376,7 +1409,7 @@ impl HarnessAdapter for GooseAdapter {
             }
             let base = resolve_subpath_or_self(&root, "sessions");
             let db = base.join("sessions.db");
-            if let Ok(meta) = std::fs::symlink_metadata(&db)
+            if let Ok(meta) = closed::look_at(&db)
                 && !meta.file_type().is_symlink()
                 && meta.file_type().is_file()
                 && seen.insert(canonical_or_clone(&db))
@@ -1505,7 +1538,7 @@ impl HarnessAdapter for PiAdapter {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for root in dedup_paths(roots) {
-            let base = if root.join("agent/sessions").is_dir() {
+            let base = if closed::is_dir(&root.join("agent/sessions")) {
                 root.join("agent/sessions")
             } else {
                 resolve_subpath_or_self(&root, "sessions")
@@ -1592,7 +1625,7 @@ impl HarnessAdapter for AiderAdapter {
         roots.extend(cfg.extra_dirs_for(HarnessKind::Aider).iter().cloned());
         for root in dedup_paths(roots) {
             let history = root.join(".aider.chat.history.md");
-            let Ok(meta) = std::fs::symlink_metadata(&history) else {
+            let Ok(meta) = closed::look_at(&history) else {
                 continue;
             };
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -1704,7 +1737,7 @@ fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 
 fn resolve_subpath_or_self(root: &Path, child: &str) -> PathBuf {
     let joined = root.join(child);
-    if joined.is_dir() {
+    if closed::is_dir(&joined) {
         return joined;
     }
     if root.file_name().and_then(|s| s.to_str()) == Some(child) {
@@ -1783,15 +1816,11 @@ fn collect_files_with_ext<F>(dir: &Path, ext: &str, max_depth: usize, cb: &mut F
 where
     F: FnMut(PathBuf, u64),
 {
-    if max_depth == 0 || !dir.is_dir() {
+    if max_depth == 0 || !closed::is_dir(dir) {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+    for p in closed::list(dir) {
+        let Ok(meta) = closed::look_at(&p) else {
             continue;
         };
         if meta.file_type().is_symlink() {

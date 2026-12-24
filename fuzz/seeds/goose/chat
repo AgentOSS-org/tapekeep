@@ -1,0 +1,7 @@
+s	s1	Parser		/work/alpha	2025-12-21T06:53:20.5+00:00	2025-12-21 07:00:00	300	60	30	10	{"model_name":"model-o"}	s0
+s	s2	CLI Session	Helper	/work/alpha	2025-12-21 06:54:00	2025-12-21 07:00:00	30	6				s1
+m	m1	s1	user	[{"type":"text","text":"Fix it"}]	1766300401	{"userVisible":true}
+m	m2	s1	assistant	[{"type":"thinking","thinking":"Look","signature":"x"},{"type":"text","text":"Let me look."},{"type":"toolRequest","id":"t1","toolCall":{"status":"success","value":{"name":"developer__view","arguments":{"path":"a.rs"}}}}]	1766300402	{"userVisible":true,"inference":{"resolvedModel":"model-o"}}
+m	m2	s1	user	[{"type":"toolResponse","id":"t1","toolResult":{"status":"error","error":"-32603: failed","value":{"content":[{"type":"text","text":"x"},{"type":"image","mimeType":"image/png"}],"isError":true,"structuredContent":{"exit_code":1},"_meta":{"subagent_session_id":"s2"}}}},{"type":"error","message":"no"},{"type":"systemNotification","msg":"hey"}]	1766300403000	{"userVisible":false}
+u	s1	1766300402	model-o	100	20	30	10	
+u	s1	1766300403		200	40	0	0	carried_forward
