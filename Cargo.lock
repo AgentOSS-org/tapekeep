@@ -2239,6 +2239,7 @@ name = "tapekeep-spool"
 version = "1.0.2"
 dependencies = [
  "chrono",
+ "proptest",
  "rusqlite",
  "serde",
  "serde_json",

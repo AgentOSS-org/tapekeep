@@ -318,7 +318,7 @@ pub(crate) fn read_pause(conn: &rusqlite::Connection) -> Result<Option<Pause>, S
     Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
 }
 
-fn divide(
+pub(crate) fn divide(
     mut batch: BatchEnvelope,
     may_go: impl Fn(&SessionUpsert) -> bool,
 ) -> (BatchEnvelope, BatchEnvelope) {
