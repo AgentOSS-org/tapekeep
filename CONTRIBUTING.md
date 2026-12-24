@@ -33,28 +33,6 @@ out of this release, including patches received privately or through forks.
 <details>
 <summary>Set up a checkout and run the maintainer checks</summary>
 
-### Commit sign-off
-
-Sign off every commit to certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/).
-Each sign-off confirms you have the right to submit that change under the project license.
-A sign-off cannot replace the CLA.
-
-```sh
-git commit -s
-```
-
-That adds a line using the name and email in your git config:
-
-```text
-Signed-off-by: Your Name <you@example.com>
-```
-
-The email must match the commit's author email, and the sign-off is public and permanent. A GitHub `noreply` address is fine. To fix commits you already made, run `git rebase --signoff origin/<base branch>` and push again.
-
-If you write software for a living, check that your employer allows you to contribute.
-
-You may use AI tools, but only a person can sign off. Do not list an AI tool as an author, co-author or signer.
-
 ### Local development
 
 1. Install the pinned Rust toolchain (`rust-toolchain.toml`) and the Node.js version in [`.node-version`](.node-version).
@@ -63,9 +41,8 @@ You may use AI tools, but only a person can sign off. Do not list an AI tool as 
    ```sh
    git config core.hooksPath .githooks
    ```
-   Only people may appear in commit `Author`
-   or `Co-authored-by:` trailers (never list AI models as commit authors or
-   co-authors).
+   You may use AI tools, but never list one as an author or co-author. The
+   public repository refuses such a commit.
 3. Run the local checks before pushing:
    ```sh
    cargo fetch --locked
@@ -86,28 +63,26 @@ Why: the command stopped with "not found" and did not say which file it meant.
 What: the message now shows the full path.
 Checked: a new test with a missing file. It failed before this change.
 Not checked: nothing
-
-Signed-off-by: Your Name <you@example.com>
 ```
 
 - **Title:** `type(area): what changes`, at most 72 characters, a small letter after the colon, no full stop at the end.
 - **Types:** feat, fix, perf, docs, test, build, ci, refactor, chore.
 - **Areas, exactly one:** access, audit, auth, ci, cli, deploy, deps, docs, export, harnesses, import, install, mcp, redact, release, schema, server, site, specs, spool, store, tests, web.
 - **Four parts, in this order, none empty:** `Why:`, `What:`, `Checked:`, `Not checked:`. Each begins a line. Lists inside a part are fine. If nothing is left to check, write `Not checked: nothing`.
-- **At the end of a commit:** an empty line, then `Signed-off-by:` (`git commit -s` adds it). A pull request does not need it.
+- **Lines such as `Co-authored-by:` or `Fixes #12`:** at the very end of a commit, after an empty line.
 - **Merges:** keep the title git gives them (`git merge --no-edit`). They need nothing else.
 - **Reverts:** keep the title `Revert "..."`, and add the four parts. Put git's line `This reverts commit ...` under `What:`. A revert made by CI needs neither if it is exactly the reverse of the merge it names.
 
 To check before you push:
 
 ```sh
-python3 tests/change-form.py range origin/main..HEAD
+python3 tests/change-form.py range origin/develop..HEAD
 python3 tests/change-form.py pr --title "fix(cli): ..." --body description.md
 ```
 
 ### Maintainer pull requests
 
-- Open pull requests against `main` (never push directly to it).
+- Open pull requests against `develop` (never push directly to `main`).
 - Keep changes focused and add regression tests for every bug fix.
 - Follow the project comment policy: write zero narrative or trailing comments;
   use standalone `// why:` / `# why:` lines only for counter-intuitive
