@@ -283,7 +283,9 @@ function Get-File([string]$Uri, [string]$OutFile, [string]$Doing) {
   if (-not $Look.On) {
     # why: Windows PowerShell 5.1 redraws its progress bar for every small piece, which makes the download take seconds longer
     $ProgressPreference = "SilentlyContinue"
-    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
+    try { Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile } catch {
+      throw "$Uri could not be downloaded; nothing was installed. $($_.Exception.Message)"
+    }
     return
   }
   Clear-Doing
@@ -320,7 +322,7 @@ function Get-File([string]$Uri, [string]$OutFile, [string]$Doing) {
   } finally {
     $worker.Dispose()
   }
-  if ($state.Error) { throw "$Uri could not be downloaded: $($state.Error)" }
+  if ($state.Error) { throw "$Uri could not be downloaded; nothing was installed. $($state.Error)" }
 }
 
 function Read-Yes([string]$Question) {
