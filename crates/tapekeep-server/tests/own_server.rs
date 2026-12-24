@@ -1,6 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
 #[cfg(all(test, unix))]
+#[path = "../../tapekeep-cli/tests/ports/mod.rs"]
+mod ports;
+
+#[cfg(all(test, unix))]
 mod own_server {
     use std::fs;
     use std::net::TcpListener;
@@ -15,11 +19,6 @@ mod own_server {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tapekeepd"));
         command.arg("--db").arg(db).stdout(Stdio::null());
         command
-    }
-
-    fn free_port() -> u16 {
-        let held = TcpListener::bind("127.0.0.1:0").unwrap();
-        held.local_addr().unwrap().port()
     }
 
     fn wait_for<T>(mut found: impl FnMut() -> Option<T>) -> T {
@@ -57,7 +56,7 @@ mod own_server {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("my archive.db");
         let path = dir.path().join("my archive.db.server");
-        let port = free_port();
+        let (port, _held) = super::ports::reserve();
         let listen = format!("127.0.0.1:{port}");
 
         let (server, file) = serve(&db, &listen);
@@ -75,8 +74,9 @@ mod own_server {
         assert_eq!(proof(&listen, "").await, None);
         assert_eq!(proof(&listen, &too_long).await, None);
 
+        let (other_port, _held_too) = super::ports::reserve();
         let second = tapekeepd(&db)
-            .args(["serve", "--listen", &format!("127.0.0.1:{}", free_port())])
+            .args(["serve", "--listen", &format!("127.0.0.1:{other_port}")])
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&second.stderr);
@@ -102,7 +102,7 @@ mod own_server {
     async fn a_server_for_every_address_proves_only_the_one_it_was_asked_on() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("archive.db");
-        let port = free_port();
+        let (port, _held) = super::ports::reserve();
         let (server, file) = serve(&db, &format!("0.0.0.0:{port}"));
         for (address, is_proof) in [("127.0.0.1", true), ("127.0.0.2", false)] {
             if cfg!(target_os = "linux") || is_proof {

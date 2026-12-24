@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[cfg(unix)]
+mod ports;
+
 #[cfg(unix)]
 #[cfg(test)]
 mod config_while_starting {
@@ -84,9 +88,8 @@ mod config_while_starting {
         let script = "#!/bin/sh\n[ -p before-the-archive ] && cat before-the-archive\nexec python3 fake_tapekeepd.py \"$@\"\n";
         fs::write(&daemon, script).unwrap();
         fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port().to_string();
-        drop(free);
+        let (port, _held) = super::ports::reserve();
+        let port = port.to_string();
         check(&[
             "up",
             "--tapekeepd",

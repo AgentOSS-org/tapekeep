@@ -1,8 +1,11 @@
+#[cfg(test)]
+#[cfg(unix)]
+mod ports;
+
 #[cfg(all(test, unix))]
 mod up_ctrl_c {
     use std::fs;
     use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -21,9 +24,8 @@ mod up_ctrl_c {
         let daemon = home.path().join("tapekeepd");
         fs::write(&daemon, include_str!("fake_tapekeepd.py")).unwrap();
         fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port().to_string();
-        drop(listener);
+        let (port, _held) = super::ports::reserve();
+        let port = port.to_string();
         let pid_file = home.path().join(format!("serving-{port}"));
 
         let mut up = Command::new(env!("CARGO_BIN_EXE_tapekeep"))

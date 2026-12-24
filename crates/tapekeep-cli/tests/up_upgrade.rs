@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
+#[cfg(test)]
+#[cfg(unix)]
+mod ports;
+
 #[cfg(all(test, unix))]
 mod up_upgrade {
     use std::fs;
-    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
@@ -19,9 +22,8 @@ mod up_upgrade {
         )
         .unwrap();
         fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port().to_string();
-        drop(listener);
+        let (port, _held) = super::ports::reserve();
+        let port = port.to_string();
         let out = Command::new(env!("CARGO_BIN_EXE_tapekeep"))
             .args(["up", "--once", "--port", &port, "--tapekeepd"])
             .arg(&daemon)
