@@ -19,7 +19,7 @@ use crate::safe_fs::{
     resolve_repo_context,
 };
 use crate::{
-    AdapterTier, DiscoveredSource, HarnessError, PollOutput, canonical_or_clone,
+    AdapterTier, DiscoveredSource, HarnessError, PollOutput, canonical_or_clone, closed,
     collect_files_with_ext,
 };
 
@@ -38,13 +38,13 @@ pub(crate) fn sessions_dir(home: &Path, dir: impl Fn(&str) -> Option<PathBuf>) -
 }
 
 pub(crate) fn sessions_dir_inside(custom: &Path) -> Option<PathBuf> {
-    if custom.file_name().is_some_and(|n| n == "sessions") && custom.is_dir() {
+    if custom.file_name().is_some_and(|n| n == "sessions") && closed::is_dir(custom) {
         return Some(custom.to_path_buf());
     }
     ["data/sessions", "sessions"]
         .iter()
         .map(|sub| custom.join(sub))
-        .find(|p| p.is_dir())
+        .find(|p| closed::is_dir(p))
 }
 
 pub(crate) fn is_messages_file(path: &Path) -> bool {

@@ -17,7 +17,10 @@ OWN_BIN_DIR=0
 UNINSTALL=0
 PURGE_DATA=0
 RUN_DEMO=1
-UNIX_BINS="tapekeep tapekeepd"
+UPDATE_TO=""
+PRINT_LATEST=0
+# why: `tapekeep` goes last, so an update that is stopped in between still counts as not done and runs again
+UNIX_BINS="tapekeepd tapekeep"
 
 usage() {
   cat <<EOF
@@ -51,6 +54,17 @@ while [ "$#" -gt 0 ]; do
     --no-run-demo)
       RUN_DEMO=0
       shift
+      ;;
+    --print-latest)
+      PRINT_LATEST=1
+      RUN_DEMO=0
+      shift
+      ;;
+    --update-to)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { printf 'error: --update-to requires a non-empty value\n' >&2; exit 2; }
+      UPDATE_TO="$2"
+      RUN_DEMO=0
+      shift 2
       ;;
     --uninstall)
       UNINSTALL=1
@@ -94,6 +108,13 @@ owned_bin() {
   [ -f "${BIN_DIR}/$1" ] && [ ! -L "${BIN_DIR}/$1" ] && [ -f "$RECEIPT" ] && [ ! -L "$RECEIPT" ] || return 1
   owned_sha="$(sha256_of "${BIN_DIR}/$1")" || return 1
   awk -v f="$1" -v h="$owned_sha" '$1 == h && $2 == f { ok = 1 } END { exit !ok }' "$RECEIPT"
+}
+
+remove_unfinished() {
+  for bin in $UNIX_BINS; do
+    rm -f "${BIN_DIR}/.${bin}.install."*
+  done
+  rm -f "${RECEIPT}."*
 }
 
 KEPT=0
@@ -256,6 +277,7 @@ uninstall() {
     remove_completion "${HOME}/.config/fish/completions/${SLUG}.fish" "complete -c ${SLUG} -f"
   fi
 
+  remove_unfinished
   bins_left=0
   for bin in $UNIX_BINS; do
     present "${BIN_DIR}/${bin}" || continue
@@ -274,7 +296,7 @@ uninstall() {
   if [ "$PURGE_DATA" -eq 1 ]; then
     purge_dir "${CFG_ROOT}/${SLUG}" config.toml '^client_id = "cli_[0-9A-Za-z]+"' redact.toml traceignore 'config.toml.new-*'
     purge_dir "${STATE_ROOT}/${SLUG}" redact-placeholder.key '^[0-9a-f]{64}$' \
-      allowlist-stops.json 'amp-chats*' 'client.db*' closed-folders.json collector.lock import.lock 'local-archive.db*' last-poll-errors.json older-chats.json tapekeepd.log tapekeepd.pid traceignore-left-out.json up.lock 'spool/*.zst' 'spool/*.zst.tmp'
+      allowlist-stops.json 'amp-chats*' chats-without-folder.json 'client.db*' closed-folders.json collector.lock import.lock 'local-archive.db*' last-update last-update-check last-poll-errors.json older-chats.json tapekeepd.log tapekeepd.pid traceignore-left-out.json up.lock update.lock 'spool/*.zst' 'spool/*.zst.tmp'
   else
     printf 'Left config and archive data in place (pass --purge-data to remove them).\n'
   fi
@@ -394,7 +416,7 @@ check_bin_dir() {
   esac
   exit 1
 }
-check_bin_dir
+[ "$PRINT_LATEST" -eq 1 ] || check_bin_dir
 
 LOOK=0
 ASKING=0
@@ -505,12 +527,17 @@ stop_reels() {
   printf '\r\033[K'
 }
 
+# why: without a limit, a server that stops in the middle would keep an update waiting for ever
+fetch() {
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 20 --speed-limit 1000 --speed-time 30 "$@"
+}
+
 get() {
   if [ "$LOOK" -eq 0 ]; then
-    curl -fsSL --proto '=https' --tlsv1.2 "$1" -o "$2"
+    fetch "$1" -o "$2"
     return
   fi
-  curl -fsSL --proto '=https' --tlsv1.2 "$1" -D "${WORK_DIR}/head" -o "$2" 2>"${WORK_DIR}/err" || failed $?
+  fetch "$1" -D "${WORK_DIR}/head" -o "$2" 2>"${WORK_DIR}/err" || failed $?
 }
 
 failed() {
@@ -584,22 +611,33 @@ trap 'exit 143' TERM
 printf '%s\n' "$ALLOWED_SIGNERS_CONTENT" > "${WORK_DIR}/allowed_signers"
 if person_is_here; then start_look; fi
 
+verify_signature() {
+  ssh-keygen -Y verify -f "${WORK_DIR}/allowed_signers" -I "$SIGNER_IDENTITY" -n "$SIGN_NAMESPACE" \
+    -s "${WORK_DIR}/$1.sig" < "${WORK_DIR}/$1" >/dev/null && return 0
+  printf 'error: the signature of %s/%s is wrong; nothing was installed\n' "$BASE_URL" "${2:-$1}" >&2
+  exit 1
+}
+
 if [ "$VERSION" = "latest" ]; then
   start_reels "looking for the newest version"
   get "${BASE_URL}/releases.json" "${WORK_DIR}/releases.json"
   get "${BASE_URL}/releases.json.sig" "${WORK_DIR}/releases.json.sig"
   stop_reels
-  ssh-keygen -Y verify \
-    -f "${WORK_DIR}/allowed_signers" \
-    -I "$SIGNER_IDENTITY" \
-    -n "$SIGN_NAMESPACE" \
-    -s "${WORK_DIR}/releases.json.sig" \
-    < "${WORK_DIR}/releases.json" >/dev/null
-  VERSION="$(sed -n 's/.*"latest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${WORK_DIR}/releases.json" | head -n 1)"
-  if [ -z "$VERSION" ]; then
+  verify_signature releases.json
+  LATEST="$(sed -n 's/.*"latest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${WORK_DIR}/releases.json" | head -n 1)"
+  if [ -z "$LATEST" ]; then
     printf 'error: signed releases.json did not specify latest version\n' >&2
     exit 1
   fi
+  if [ "$PRINT_LATEST" -eq 1 ]; then
+    printf '%s\n' "$LATEST"
+    exit 0
+  fi
+  if [ -n "$UPDATE_TO" ] && [ "$UPDATE_TO" != "$LATEST" ]; then
+    printf 'error: the newest version is now %s, not %s; run the update again\n' "$LATEST" "$UPDATE_TO" >&2
+    exit 1
+  fi
+  VERSION="$LATEST"
 fi
 case "$VERSION" in
   v*) ;;
@@ -621,12 +659,7 @@ draw_reels 0 6
 archive_bytes="$(wc -c < "${WORK_DIR}/${ARCHIVE}")"
 ticked "downloaded" "$((archive_bytes / 1000000)) MB from ${BASE_URL#https://}"
 
-ssh-keygen -Y verify \
-  -f "${WORK_DIR}/allowed_signers" \
-  -I "$SIGNER_IDENTITY" \
-  -n "$SIGN_NAMESPACE" \
-  -s "${WORK_DIR}/SHA256SUMS.sig" \
-  < "${WORK_DIR}/SHA256SUMS" >/dev/null
+verify_signature SHA256SUMS "${VERSION}/SHA256SUMS"
 ticked "signature" "signed by ${SIGNER_IDENTITY}"
 
 EXPECTED_SHA="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "${WORK_DIR}/SHA256SUMS")"
@@ -642,7 +675,18 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
 fi
 ticked "checksum" "matches the signed list"
 
+# why: only the signed list says which files belong to a version, so an old release cannot pass for the new one
+if [ -f "${WORK_DIR}/releases.json" ]; then
+  LISTED_SHA="$(tr -d ' \t\r\n' < "${WORK_DIR}/releases.json" |
+    sed -n "s|.*\"path\":\"${VERSION}/${ARCHIVE}\",\"sha256\":\"\([0-9a-f]*\)\".*|\1|p")"
+  if [ "$LISTED_SHA" != "$ACTUAL_SHA" ]; then
+    printf 'error: signed releases.json lists another %s for %s\n' "$ARCHIVE" "$VERSION" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "${WORK_DIR}/unpack" "$BIN_DIR"
+remove_unfinished
 # why: with -o root doesn't take over the owner in the archive, a user that a small container doesn't have
 tar -xzof "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}/unpack"
 
@@ -666,7 +710,9 @@ if [ -f "$RECEIPT" ]; then
 fi
 for bin in $UNIX_BINS; do
   if [ -f "${WORK_DIR}/unpack/${bin}" ]; then
-    printf '%s  %s\n' "$(sha256_of "${WORK_DIR}/unpack/${bin}")" "$bin" >> "${WORK_DIR}/new"
+    bin_sha="$(sha256_of "${WORK_DIR}/unpack/${bin}")"
+    [ -n "$bin_sha" ] || { printf 'error: could not work out the checksum of %s; nothing was installed\n' "$bin" >&2; exit 1; }
+    printf '%s  %s\n' "$bin_sha" "$bin" >> "${WORK_DIR}/new"
   fi
 done
 # why: listing old and new digests before the swap keeps every binary provably ours if the install is interrupted
@@ -682,6 +728,7 @@ write_receipt "${WORK_DIR}/new"
 if [ "$LOOK" -eq 0 ]; then
   printf 'Verified OpenSSH signature + SHA-256 and installed %s %s into %s\n' "$SLUG" "$VERSION" "$BIN_DIR"
 fi
+[ -z "$UPDATE_TO" ] || exit 0
 
 # why: $SHELL is only the login shell, and many people start fish or zsh from inside it
 user_shell() {

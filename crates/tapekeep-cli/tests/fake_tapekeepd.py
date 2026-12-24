@@ -11,7 +11,9 @@ import sys
 import threading
 import time
 
-HEALTH = {"ok": True, "service": "tapekeepd", "backend": "sqlite-wal"}
+with open(sys.argv[0], "rb") as program:
+    PROGRAM = hashlib.sha256(program.read()).hexdigest()
+HEALTH = {"ok": True, "service": "tapekeepd", "backend": "sqlite-wal", "binary_sha256": PROGRAM}
 home = os.environ["HOME"]
 db, command = sys.argv[2], sys.argv[3]
 key = secrets.token_hex(32)
@@ -43,6 +45,8 @@ def answer(conn, port):
     try:
         with conn, conn.makefile("rb") as stream:
             while question := read_message(stream):
+                if question.startswith(b"POST /v1/ingest"):
+                    open(os.path.join(home, "got-chats"), "w").close()
                 if question.startswith(b"GET /healthz") or not os.path.exists(backend):
                     conn.sendall(health(question, port))
                     continue
@@ -96,7 +100,7 @@ def serve(port):
     listener.listen(64)
     serving = os.path.join(home, f"serving-{port}")
     own = f"{os.path.realpath(db)}.server"
-    run_by = "service" if "TAPEKEEPD_SERVICE" in os.environ else "hand"
+    run_by = os.environ.get("TAPEKEEP_STARTED_BY", "service" if "TAPEKEEPD_SERVICE" in os.environ else "hand")
     if os.path.exists(os.path.join(home, "no-server-file")):
         print(f"could not write {own}", file=sys.stderr, flush=True)
     else:

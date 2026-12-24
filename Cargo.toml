@@ -48,6 +48,10 @@ needless_pass_by_value = "warn"
 inefficient_to_string = "warn"
 exit = "warn"
 
+# why: the update tests hash whole programs, which takes seconds each without this
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

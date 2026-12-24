@@ -96,7 +96,7 @@ seed_data() {
   printf 'client_id = "cli_01TEST"\nhost_label = "h"\n' > "$CFG/config.toml"
   touch "$CFG/redact.toml" "$CFG/traceignore" "$CFG/config.toml.new-01TEST"
   printf 'a%.0s' {1..64} > "$STATE/redact-placeholder.key"
-  touch "$STATE"/{allowlist-stops.json,amp-chats.json,client.db,client.db-wal,closed-folders.json,collector.lock,import.lock,local-archive.db,local-archive.db-shm,local-archive.db.pre-v2.bak,local-archive.db.server,local-archive.db.server.lock,tapekeepd.log,tapekeepd.pid,traceignore-left-out.json,up.lock,last-poll-errors.json,older-chats.json} "$STATE/spool/a.zst"
+  touch "$STATE"/{allowlist-stops.json,amp-chats.json,chats-without-folder.json,client.db,client.db-wal,closed-folders.json,collector.lock,import.lock,last-poll-errors.json,last-update,last-update-check,local-archive.db,local-archive.db-shm,local-archive.db.pre-v2.bak,local-archive.db.server,local-archive.db.server.lock,older-chats.json,tapekeepd.log,tapekeepd.pid,traceignore-left-out.json,up.lock,update.lock} "$STATE/spool/a.zst"
 }
 seed_unit() {
   printf '[Unit]\nDescription=Tapekeep Local Loopback Archive Server\n[Service]\nExecStart=%s --db x serve\n' "$1" > "$UNITS/tapekeepd.service"
@@ -182,9 +182,19 @@ new_home interrupted
 run 0 --version v0.1.0 --no-run-demo
 printf '%s  tapekeep\n%s  tapekeepd\n' "$(digest "$TMP/pkg-v0.2.0/tapekeep")" "$(digest "$TMP/pkg-v0.2.0/tapekeepd")" >> "$BIN/.tapekeep-receipt"
 cp "$TMP/pkg-v0.2.0/tapekeep" "$BIN/tapekeep"
+touch "$BIN/.tapekeep-receipt.1"
 run 0 --version v0.2.0 --no-run-demo
+[[ ! -e "$BIN/.tapekeep-receipt.1" ]] || fail "the next install left a file of the interrupted one behind"
 run 0 --uninstall
 [[ -z "$(ls -A "$BIN")" ]] || fail "recovery from an interrupted upgrade left files behind"
+new_home no-checksum
+run 0 --version v0.1.0 --no-run-demo
+cp "$BIN/.tapekeep-receipt" "$TMP/receipt"
+printf '#!/bin/sh\ncase "$*" in */unpack/*) exit 1 ;; esac\nexec /usr/bin/sha256sum "$@"\n' > "$STUB/sha256sum"
+chmod +x "$STUB/sha256sum"
+run 1 --version v0.2.0 --no-run-demo
+rm "$STUB/sha256sum"
+cmp -s "$BIN/.tapekeep-receipt" "$TMP/receipt" && cmp -s "$BIN/tapekeep" "$TMP/pkg-v0.1.0/tapekeep" || fail "a failed checksum changed the installed files"
 path_case() {
   local shell="$1" rc_file="$2"
   new_home "path-$shell O'Brien & \$x 100%"
@@ -431,9 +441,11 @@ function Invoke-WebRequest([switch]$UseBasicParsing, [string]$Uri, [string]$OutF
   Copy-Item -LiteralPath ($Uri -replace '^https://get\.tapekeep\.dev', $env:SERVED) -Destination $OutFile -ErrorAction Stop
 }
 $installer, $bin, $flags = $args
+$flags = @($flags)
 $named = @{ BinDir = $bin }
-for ($i = 0; $i -lt @($flags).Count; $i++) {
-  if ($flags[$i] -eq "-Version") { $named.Version = $flags[++$i] } else { $named[$flags[$i].TrimStart("-")] = $true }
+for ($i = 0; $i -lt $flags.Count; $i++) {
+  $name = $flags[$i].TrimStart("-")
+  if ($name -in "Version", "UpdateTo") { $i++; $named[$name] = $flags[$i] } else { $named[$name] = $true }
 }
 $global:LASTEXITCODE = 0
 & $installer @named
@@ -473,4 +485,28 @@ echo keep > "$STATE/mine.txt"
 ps 1 -Uninstall -PurgeData
 [[ ! -e "$BIN" ]] || fail "install.ps1 left its own files behind"
 [[ ! -e "$CFG" && ! -e "$STATE/local-archive.db" && -f "$STATE/mine.txt" ]] || fail "install.ps1 purge removed the wrong files"
+
+new_home ps-update
+ZIP=tapekeep-x86_64-pc-windows-msvc.zip
+list_release() {
+  printf '{"latest":"v0.2.0","releases":[{"artifacts":[{"path":"v0.2.0/%s","sha256":"%s"}]}]}' "$ZIP" "$(digest "$SERVED/$1/$ZIP")" > "$SERVED/releases.json"
+  rm -f "$SERVED/releases.json.sig"
+  ssh-keygen -q -Y sign -f "$TMP/key" -n agentoss-release "$SERVED/releases.json" 2>/dev/null
+}
+ps 0 -Version v0.1.0 -NoRunDemo
+list_release v0.1.0
+ps 0 -PrintLatest
+[[ "$(cat "$TMP/out")" == v0.2.0 ]] || fail "install.ps1 -PrintLatest did not name the latest version"
+ps 1 -UpdateTo v0.2.0
+grep -q 'lists another' "$TMP/out" && grep -q v0.1.0 "$BIN/tapekeep.exe" || fail "install.ps1 took a file that the signed list does not name"
+ps 1 -NoRunDemo
+grep -q 'lists another' "$TMP/out" && grep -q v0.1.0 "$BIN/tapekeep.exe" || fail "a plain install.ps1 took a file that the signed list does not name"
+list_release v0.2.0
+ps 1 -UpdateTo v0.3.0
+ps 0 -UpdateTo v0.2.0
+grep -q v0.2.0 "$BIN/tapekeep.exe" && grep -q v0.2.0 "$BIN/tapekeepd.exe" || fail "install.ps1 -UpdateTo did not replace both programs"
+[[ "$(ls -A "$BIN" | LC_ALL=C sort | tr '\n' ' ')" == ".tapekeep-receipt tapekeep.exe tapekeepd.exe " ]] || fail "the update left files behind: $(ls -A "$BIN")"
+touch "$BIN/.tapekeep.exe.old-1" "$BIN/.tapekeepd.exe.new" "$BIN/.tapekeep-receipt.new"
+ps 0 -Uninstall
+[[ ! -e "$BIN" ]] || fail "install.ps1 left files of an update behind"
 echo "[installer-lifecycle] install.ps1 OK"

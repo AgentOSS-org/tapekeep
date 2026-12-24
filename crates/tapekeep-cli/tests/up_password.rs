@@ -1,8 +1,11 @@
+#[cfg(test)]
+#[cfg(unix)]
+mod ports;
+
 #[cfg(unix)]
 #[cfg(test)]
 mod up_shows_the_sign_in {
     use std::fs;
-    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
@@ -19,11 +22,7 @@ mod up_shows_the_sign_in {
         )
         .unwrap();
         fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let (port, _held) = super::ports::reserve();
         let out = Command::new(env!("CARGO_BIN_EXE_tapekeep"))
             .args(["up", "--once", "--tapekeepd"])
             .arg(&daemon)

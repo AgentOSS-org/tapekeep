@@ -7,7 +7,52 @@ use std::path::{Path, PathBuf};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-pub const SERVICE_VARIABLE: &str = "TAPEKEEPD_SERVICE";
+pub const STARTED_BY: &str = "TAPEKEEP_STARTED_BY";
+// why: the service files that 1.0.0 to 1.0.2 wrote stay in place after an update
+const OLD_SERVICE_VARIABLE: &str = "TAPEKEEPD_SERVICE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartedBy {
+    Service,
+    Up,
+    Hand,
+}
+
+impl StartedBy {
+    pub const SERVICE: &str = "service";
+    pub const UP: &str = "up";
+
+    pub fn named(name: &str) -> Self {
+        match name {
+            Self::SERVICE => Self::Service,
+            Self::UP => Self::Up,
+            _ => Self::Hand,
+        }
+    }
+
+    pub fn of_this_process() -> Self {
+        Self::told(
+            std::env::var(STARTED_BY).ok().as_deref(),
+            std::env::var_os(OLD_SERVICE_VARIABLE).is_some(),
+        )
+    }
+
+    fn told(name: Option<&str>, is_old_service: bool) -> Self {
+        match name {
+            Some(name) => Self::named(name),
+            None if is_old_service => Self::Service,
+            None => Self::Hand,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Service => Self::SERVICE,
+            Self::Up => Self::UP,
+            Self::Hand => "hand",
+        }
+    }
+}
 pub const MAX_NONCE_CHARS: usize = 128;
 const MAX_FILE_BYTES: u64 = 1024;
 
@@ -15,7 +60,7 @@ const MAX_FILE_BYTES: u64 = 1024;
 pub struct ServerFile {
     pub pid: u32,
     pub address: SocketAddr,
-    pub is_service: bool,
+    pub started_by: StartedBy,
     key: String,
 }
 
@@ -33,11 +78,11 @@ impl ServerFile {
         beside(db, ".server")
     }
 
-    pub fn write(db: &Path, address: SocketAddr, is_service: bool) -> io::Result<Self> {
+    pub fn write(db: &Path, address: SocketAddr, started_by: StartedBy) -> io::Result<Self> {
         let file = Self {
             pid: std::process::id(),
             address,
-            is_service,
+            started_by,
             key: random_hex()?,
         };
         let path = Self::path(db)?;
@@ -75,7 +120,7 @@ impl ServerFile {
             pid: lines.next()?.parse().ok()?,
             address: lines.next()?.parse().ok()?,
             key: lines.next().filter(|key| key.len() == 64)?.into(),
-            is_service: lines.next() == Some("service"),
+            started_by: StartedBy::named(lines.next().unwrap_or_default()),
         })
     }
 
@@ -122,7 +167,7 @@ impl ServerFile {
     }
 
     fn text(&self) -> String {
-        let run_by = if self.is_service { "service" } else { "hand" };
+        let run_by = self.started_by.name();
         format!("{}\n{}\n{}\n{run_by}\n", self.pid, self.address, self.key)
     }
 }
@@ -234,7 +279,7 @@ mod tests {
     #[test]
     fn a_proof_holds_for_one_question_one_address_and_one_start() {
         let (_dir, db) = archive();
-        let ours = ServerFile::write(&db, at("127.0.0.1:7620"), false).unwrap();
+        let ours = ServerFile::write(&db, at("127.0.0.1:7620"), StartedBy::Hand).unwrap();
         let read = ServerFile::read(&db).unwrap();
         assert_eq!(read, ours);
         let proof = ours.prove("a", at("127.0.0.1:7620"));
@@ -247,9 +292,12 @@ mod tests {
         for wrong in ["", "00", "not hex"] {
             assert!(!read.is_proven_by(wrong, "a"));
         }
-        let next = ServerFile::write(&db, at("127.0.0.1:7620"), true).unwrap();
+        let next = ServerFile::write(&db, at("127.0.0.1:7620"), StartedBy::Service).unwrap();
         assert!(!next.is_proven_by(&proof, "a"));
-        assert!(ServerFile::read(&db).unwrap().is_service);
+        assert_eq!(
+            ServerFile::read(&db).unwrap().started_by,
+            StartedBy::Service
+        );
         ours.remove(&db);
         assert!(ServerFile::read(&db).is_some());
         next.remove(&db);
@@ -257,9 +305,17 @@ mod tests {
     }
 
     #[test]
+    fn a_service_from_before_the_update_command_still_counts_as_one() {
+        assert_eq!(StartedBy::told(None, true), StartedBy::Service);
+        assert_eq!(StartedBy::told(None, false), StartedBy::Hand);
+        assert_eq!(StartedBy::told(Some("up"), true), StartedBy::Up);
+        assert_eq!(StartedBy::told(Some("service"), false), StartedBy::Service);
+    }
+
+    #[test]
     fn a_server_for_every_address_is_asked_on_this_computer() {
         let (_dir, db) = archive();
-        let file = ServerFile::write(&db, at("0.0.0.0:7620"), false).unwrap();
+        let file = ServerFile::write(&db, at("0.0.0.0:7620"), StartedBy::Hand).unwrap();
         assert_eq!(file.reachable_at(), at("127.0.0.1:7620"));
         assert!(!file.is_proven_by(&file.prove("a", at("192.0.2.5:7620")), "a"));
     }
@@ -268,7 +324,7 @@ mod tests {
     fn unfinished_or_open_files_count_as_none() {
         let (_dir, db) = archive();
         assert!(ServerFile::read(&db).is_none());
-        ServerFile::write(&db, at("127.0.0.1:7620"), false).unwrap();
+        ServerFile::write(&db, at("127.0.0.1:7620"), StartedBy::Hand).unwrap();
         let path = ServerFile::path(&db).unwrap();
         assert!(!format!("{:?}", ServerFile::read(&db)).contains("key"));
         #[cfg(unix)]

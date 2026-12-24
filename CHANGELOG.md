@@ -6,6 +6,11 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+- If Tapekeep may not open a folder or a log, `up`, `status` and `doctor` name it and show the command that opens it. Before, those chats were missing without a word.
+- Chats from Codex CLI 0.22 to 0.31 are saved now. Before, Tapekeep read nothing in those logs and did not say so. A chat from 0.21 or older names no folder, so `.traceignore` can't be checked; it is left out, and `tapekeep status` counts it.
+- `tapekeep up --background` no longer hangs for minutes when your computer's service manager doesn't answer. It stops after ten seconds and says what to do.
+- `tapekeep update` installs the newest signed version and starts the server again. `--check` only looks. On Linux and Mac, `--auto on` lets the background service look once a day; it is off unless you turn it on.
+
 ## [1.0.2] - 2026-12-24
 
 - If you answer **n** to "Start Tapekeep now?", the installer prints commands for the archive and the demo that work in the same window.

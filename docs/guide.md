@@ -83,7 +83,7 @@ The reader counts repeated streaming usage once per `message.id`. Automatic cont
 
 `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
 
-Tapekeep calculates usage from differences between cumulative token totals. Version 1.0.0 skips logs from Codex CLI 0.31 and earlier.
+Tapekeep calculates usage from differences between cumulative token totals. Versions up to 1.0.2 skip logs from Codex CLI 0.31 and earlier. Later versions read them from Codex 0.22 on; older logs name no folder, so [folder exclusions](#skip-folders) can't be checked and the chats are left out. `tapekeep status` counts them.
 
 ### Cursor and Grok Build desktop
 

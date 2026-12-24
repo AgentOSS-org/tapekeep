@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[cfg(unix)]
+mod ports;
+
 #[cfg(unix)]
 #[cfg(test)]
 mod folders_from_the_shell {
@@ -129,9 +133,8 @@ Not read: ~/.claude-1 holds Claude Code chats too.
         fs::write(&daemon, include_str!("fake_tapekeepd.py")).unwrap();
         fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
         let daemon = daemon.to_str().unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port().to_string();
-        drop(free);
+        let (port, _held) = super::ports::reserve();
+        let port = port.to_string();
         let config = || fs::read_to_string(home.join("own/config/config.toml")).unwrap();
 
         write_chat(&home.join(".claude-1"));

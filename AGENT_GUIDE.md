@@ -89,6 +89,11 @@ to `stderr` and never corrupt `stdout`.
   tapekeepd --db ./tapekeepd.db backup ./tapekeepd-backup.db
   tapekeepd --db ./tapekeepd.db restore ./tapekeepd-backup.db
   ```
+- Update to the newest signed release and restart what was running (`--check`
+  only looks; `--auto on|off` for the background service, off by default):
+  ```sh
+  tapekeep update
+  ```
 - Clean uninstall (preserves user archive data unless `--purge-data` is passed):
   ```sh
   tapekeep uninstall
