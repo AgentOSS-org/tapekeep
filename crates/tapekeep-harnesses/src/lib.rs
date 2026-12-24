@@ -21,6 +21,8 @@ mod otlp_border;
 mod otlp_bursts;
 mod otlp_places;
 pub mod parsers;
+#[cfg(test)]
+mod preview_tests;
 mod proto;
 pub mod safe_fs;
 mod shorten;
