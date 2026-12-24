@@ -64,6 +64,19 @@ PROPTEST_CASES=500 cargo test --locked --offline -p tapekeep-spool -p tapekeep-s
 A failure prints the shortest input it found and saves it in a `proptest-regressions` file near the test.
 Commit that file with the fix: later runs try the saved cases first. The input is made up, never from a real session.
 
+### Fuzz the log readers
+
+This feeds one reader changed inputs for five minutes and stops at the first panic, hang (5 seconds for one input) or use of more than 1 GB of memory:
+
+```sh
+bash fuzz/run.sh claude_code
+```
+
+- **Other targets:** codex, pi, json_lines, cursor, gemini, goose, goose_jsonl. A number after the target sets the seconds.
+- **Needed once:** `rustup toolchain install nightly` and `cargo +nightly install cargo-fuzz --locked`. The first build takes some minutes.
+- **After a find:** the input is in `fuzz/artifacts/<target>/`. Shorten it, add it to `inputs_that_stopped_a_reader_are_read` in `crates/tapekeep-harnesses/src/parsers.rs`, and fix the reader.
+- **Starting inputs:** `fuzz/seeds/`. Use made-up sessions only, never a real one.
+
 ### Commit and pull request format
 
 Commits and pull requests have the same form. `tests/change-form.py` checks it, and a commit in any other form is not merged.

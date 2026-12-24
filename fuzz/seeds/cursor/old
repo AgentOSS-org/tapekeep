@@ -1,0 +1,6 @@
+composerData:c2	{"composerId":"c2","createdAt":1766300400000,"conversation":[{"bubbleId":"b1","type":1,"text":"Fix it","timingInfo":{"clientStartTime":1766300401000.5}},{"type":2,"text":"Yes","toolFormerData":{"name":"run_terminal_cmd","status":"error","params":"{\"command\":\"ls\"}","result":"{\"exitCodeV2\":1,\"rejected\":false}"}}]}
+ItemTable/composer.composerHeaders	{"allComposers":[{"composerId":"c3","name":"Three","workspaceIdentifier":{"uri":{"fsPath":"/work/beta"}}}]}
+composerHeaders/c3	{"name":"Three","lastUpdatedAt":1766300400000}
+composerConvHeaders:c3:0	[{"bubbleId":"b1"},{"bubbleId":"b2"}]
+bubbleId:c3:b1	{"_v":3,"type":1,"createdAt":"2025-12-21T07:00:01Z","text":"Hi"}
+bubbleId:c3:b2	{"type":2,"rawText":"Yes","toolFormerData":{"name":"grep","status":"loading"}}

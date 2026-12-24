@@ -1,0 +1,7 @@
+{"sessionId":"s1","projectHash":"p","startTime":"2025-12-21T07:00:01Z","lastUpdated":"2025-12-21T07:00:02Z","kind":"main"}
+{"id":"m0","timestamp":"2025-12-21T07:00:01Z","type":"user","content":[{"text":"<session_context>\n- **Workspace Directories:**\n  - /work/alpha\n</session_context>"},{"text":"Fix it"}]}
+{"id":"m1","timestamp":"2025-12-21T07:00:02Z","type":"gemini","model":"model-g","content":"Yes","thoughts":[{"subject":"Look","description":"first","timestamp":"2025-12-21T07:00:02Z"}],"tokens":{"input":100,"output":9,"cached":40,"thoughts":3,"tool":2,"total":114},"toolCalls":[{"id":"t1","name":"run_shell_command","args":{"command":"ls"},"status":"success","timestamp":"2025-12-21T07:00:03Z","result":[{"functionResponse":{"id":"t1","name":"run_shell_command","response":{"output":"no\nExit Code: 2\nProcess Group PGID: 7"}}}]},{"id":"t2","name":"complete_task","agentId":"s2","status":"success","args":{"result":{"answer":"Done"}},"resultDisplay":"ok"}]}
+{"$set":{"lastUpdated":"2025-12-21T07:00:05Z","summary":"Parser"}}
+{"id":"m2","timestamp":"2025-12-21T07:00:04Z","type":"gemini","content":[{"text":"Copied"}]}
+{"id":"m1","timestamp":"2025-12-21T07:00:05Z","type":"gemini","content":"","toolCalls":[{"id":"t1","name":"run_shell_command","status":"executing"}]}
+{"id":"m3","timestamp":"2025-12-21T07:00:06Z","type":"error","content":"quota"}
