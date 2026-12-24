@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 pub const STARTED_BY: &str = "TAPEKEEP_STARTED_BY";
@@ -160,7 +160,7 @@ impl ServerFile {
     // why: with the address in it, a stranger cannot pass the question on to our server elsewhere
     fn mac(&self, nonce: &str, asked_at: SocketAddr) -> Hmac<Sha256> {
         let asked_at = SocketAddr::new(asked_at.ip().to_canonical(), asked_at.port());
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.key.as_bytes())
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(self.key.as_bytes())
             .unwrap_or_else(|_| unreachable!("HMAC takes a key of any length"));
         mac.update(format!("tapekeepd\n{asked_at}\n{nonce}").as_bytes());
         mac
