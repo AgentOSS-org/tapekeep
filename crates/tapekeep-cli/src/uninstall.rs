@@ -1,11 +1,12 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::quoting::{plist_string, systemd_program};
+use crate::service_manager;
 
 const RECEIPT: &str = ".tapekeep-receipt";
 const PATH_MARK: &str = ":$PATH\" # added by the Tapekeep installer";
@@ -92,7 +93,7 @@ fn drop_from_user_path(dir: &Path) {
         "$kept = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object {{ $_ -and $_ -ne '{dir}' }}; \
          [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')"
     );
-    let _ = Command::new("powershell")
+    let _ = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
         .output();
 }
@@ -182,6 +183,7 @@ impl Uninstaller<'_> {
     }
 
     pub fn services(&mut self, units: &[PathBuf]) {
+        let mut goes_on = false;
         for unit in units.iter().filter(|u| present(u)) {
             let name = unit.file_name().unwrap_or_default();
             let is_watch = name.to_string_lossy().contains("watch");
@@ -190,23 +192,21 @@ impl Uninstaller<'_> {
                 continue;
             }
             if !self.dry_run {
-                let mut stop = if cfg!(target_os = "macos") {
-                    let mut c = Command::new("launchctl");
-                    c.args(["unload", "-w"]).arg(unit);
-                    c
+                let stop = if cfg!(target_os = "macos") {
+                    ["unload".as_ref(), "-w".as_ref(), unit.as_os_str()]
                 } else {
-                    let mut c = Command::new("systemctl");
-                    c.args(["--user", "disable", "--now"]).arg(name);
-                    c
+                    ["disable".as_ref(), "--now".as_ref(), name]
                 };
-                let _ = stop.output();
+                goes_on |=
+                    service_manager::ask(&stop).is_err_and(|e| e.kind() == ErrorKind::TimedOut);
             }
             self.remove(unit);
             if !self.dry_run && !cfg!(target_os = "macos") {
-                let _ = Command::new("systemctl")
-                    .args(["--user", "daemon-reload"])
-                    .output();
+                service_manager::does(&["daemon-reload"]);
             }
+        }
+        if goes_on {
+            eprintln!("{}", service_manager::GOES_ON);
         }
     }
 

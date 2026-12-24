@@ -1,7 +1,7 @@
 use std::fs::{self, File, TryLockError};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use tapekeep_schema::UPGRADE_LOCK;
@@ -12,7 +12,8 @@ use crate::onboarding::CliError;
 use crate::own_server::{OwnServer, is_address_taken, is_taken, own_server, read_health};
 use crate::quoting::{plist_string, systemd_word};
 use crate::{
-    Client, E_INVALID_INPUT, Url, installed_user_service_paths, other_server_error, stop_services,
+    Client, E_INVALID_INPUT, Url, installed_user_service_paths, other_server_error,
+    service_manager, stop_services,
 };
 
 pub(crate) const DEFAULT_PORT: u16 = 7620;
@@ -347,16 +348,12 @@ fn is_upgrading(db: &Path) -> bool {
 fn service_has_ended(unit: &str) -> bool {
     if cfg!(target_os = "macos") {
         let label = unit.trim_end_matches(".plist");
-        let asked = Command::new("launchctl").args(["list", label]).output();
-        return asked.is_ok_and(|out| {
+        return service_manager::ask(&["list", label]).is_ok_and(|out| {
             let said = String::from_utf8_lossy(&out.stdout);
             !out.status.success() || launchctl_shows_an_end(&said)
         });
     }
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", unit])
-        .status()
-        .is_ok_and(|s| !s.success())
+    service_manager::ask(&["is-active", "--quiet", unit]).is_ok_and(|out| !out.status.success())
 }
 
 fn launchctl_shows_an_end(said: &str) -> bool {

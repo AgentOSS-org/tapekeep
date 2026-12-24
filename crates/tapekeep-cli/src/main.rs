@@ -20,6 +20,7 @@ mod own_server;
 mod prices;
 mod quoting;
 mod save_changes;
+mod service_manager;
 mod tables;
 mod uninstall;
 
@@ -2160,6 +2161,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                             "  Service  : enabled & running ({})",
                             svc.unit_names.join(", ")
                         );
+                    } else if svc.written_paths.is_empty() {
+                        println!("  Service  : none, {}", svc.enable_note.unwrap_or_default());
                     } else {
                         println!(
                             "  Service  : unit written to {} (auto-enable note: {})",
@@ -2593,7 +2596,12 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
 
         Command::Down => {
             let stopped_services = stop_user_services(&config_dir);
+            let unreached = unreached_services(&config_dir);
             let stopped_pid = stop_local_server(&config_dir, &state_dir).await?;
+            if !unreached.is_empty() {
+                eprintln!("{}", service_manager::GOES_ON);
+                eprintln!("{}", when_they_start_again(&unreached));
+            }
             if json_mode {
                 println!(
                     "{}",
@@ -2604,6 +2612,9 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     .unwrap_or_default()
                 );
             } else if stopped_services.is_empty() && stopped_pid.is_none() {
+                if !unreached.is_empty() {
+                    return Ok(());
+                }
                 println!("No running Tapekeep background daemon or user services found.");
             } else {
                 if !stopped_services.is_empty() {
@@ -3347,6 +3358,9 @@ async fn run_legacy_commands(
             if background && cfg!(windows) {
                 bail!(NO_WINDOWS_SERVICE);
             }
+            if background && service_manager::is_silent() {
+                return Err(service_manager::no_background(UP, "tapekeep up --background").into());
+            }
             let listening = otlp_rx::listen(otlp_listen).await?;
             let has_person = !json_mode && io::stdin().is_terminal() && io::stdout().is_terminal();
             let db_path = db.unwrap_or_else(|| state_dir.join("local-archive.db"));
@@ -3799,6 +3813,9 @@ async fn run_legacy_commands(
                 if cfg!(windows) {
                     bail!(NO_WINDOWS_SERVICE);
                 }
+                if enable && !dry_run && service_manager::is_silent() {
+                    return Err(service_manager::no_service(with_local_daemon).into());
+                }
                 let default_db = state_dir.join("local-archive.db");
                 let db_path = std::path::absolute(db.as_ref().unwrap_or(&default_db))?;
                 let only_up = if with_local_daemon && enable && !dry_run {
@@ -3908,6 +3925,9 @@ async fn run_legacy_commands(
                 }
             }
             ServiceAction::Uninstall => {
+                if !unreached_services(&config_dir).is_empty() {
+                    eprintln!("{}", service_manager::GOES_ON);
+                }
                 let removed = uninstall_user_services(&config_dir)?;
                 if json_mode {
                     println!(
@@ -5068,8 +5088,13 @@ fn install_user_services(
     let dir = user_service_dir(config_dir);
     fs::create_dir_all(&dir)?;
     let mut written_paths = Vec::new();
+    let is_silent = opts.enable && service_manager::is_silent();
     for (name, body) in &rendered_units {
         let dest = dir.join(name);
+        // why: a new file would start a service at a login that nobody expects, an old one needs the new port
+        if is_silent && !dest.exists() {
+            continue;
+        }
         fs::write(&dest, body)?;
         written_paths.push(dest);
     }
@@ -5077,7 +5102,10 @@ fn install_user_services(
     let mut enabled = false;
     let mut enable_note = None;
 
-    if let Some(program) = programs.iter().find(|p| systemd_refuses(p)) {
+    if is_silent {
+        let why = service_manager::no_service(opts.with_local_daemon);
+        enable_note = Some(format!("{}. {}", why.message, why.hint));
+    } else if let Some(program) = programs.iter().find(|p| systemd_refuses(p)) {
         enable_note = Some(format!(
             "the background service can't run from a folder with an apostrophe, a quotation mark or a backslash in its name ({}). Keep `tapekeep up` open instead.",
             program.display()
@@ -5086,13 +5114,7 @@ fn install_user_services(
         if cfg!(target_os = "macos") {
             let mut all_ok = true;
             for p in &written_paths {
-                let st = ProcessCommand::new("launchctl")
-                    .args(["load", "-w"])
-                    .arg(p)
-                    .output();
-                if !st.is_ok_and(|o| o.status.success()) {
-                    all_ok = false;
-                }
+                all_ok &= service_manager::does(&["load", "-w", &p.to_string_lossy()]);
             }
             if all_ok {
                 enabled = true;
@@ -5109,16 +5131,10 @@ fn install_user_services(
                 ));
             }
         } else {
-            let reload = ProcessCommand::new("systemctl")
-                .args(["--user", "daemon-reload"])
-                .output();
-            if reload.is_ok_and(|o| o.status.success()) {
-                let mut cmd = ProcessCommand::new("systemctl");
-                cmd.args(["--user", "enable", "--now"]);
-                for u in &unit_names {
-                    cmd.arg(u);
-                }
-                match cmd.output() {
+            if service_manager::does(&["daemon-reload"]) {
+                let mut enable = vec!["enable", "--now"];
+                enable.extend(unit_names.iter().map(String::as_str));
+                match service_manager::ask(&enable) {
                     Ok(out) if out.status.success() => {
                         enabled = true;
                     }
@@ -5184,6 +5200,15 @@ fn stop_user_services(config_dir: &Path) -> Vec<String> {
     stop_services(installed_user_service_paths(config_dir))
 }
 
+fn unreached_services(config_dir: &Path) -> Vec<String> {
+    let installed = installed_user_service_paths(config_dir);
+    if installed.is_empty() || !service_manager::is_silent() {
+        return Vec::new();
+    }
+    let names = installed.iter().filter_map(|p| p.file_name());
+    names.map(|n| n.to_string_lossy().into_owned()).collect()
+}
+
 fn stop_services(units: Vec<PathBuf>) -> Vec<String> {
     let mut stopped = Vec::new();
     for p in units {
@@ -5194,24 +5219,13 @@ fn stop_services(units: Vec<PathBuf>) -> Vec<String> {
             continue;
         };
         if cfg!(target_os = "macos") {
-            let ok = ProcessCommand::new("launchctl")
-                .args(["unload", "-w"])
-                .arg(&p)
-                .output()
-                .is_ok_and(|o| o.status.success());
+            let ok = service_manager::does(&["unload", "-w", &p.to_string_lossy()]);
             if ok {
                 stopped.push(name.to_string());
             }
         } else {
-            let active = ProcessCommand::new("systemctl")
-                .args(["--user", "is-active", "--quiet", name])
-                .status()
-                .is_ok_and(|s| s.success());
-            if active
-                && ProcessCommand::new("systemctl")
-                    .args(["--user", "stop", name])
-                    .output()
-                    .is_ok_and(|o| o.status.success())
+            if service_manager::does(&["is-active", "--quiet", name])
+                && service_manager::does(&["stop", name])
             {
                 stopped.push(name.to_string());
             }
@@ -5237,14 +5251,9 @@ fn uninstall_user_services(config_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     for p in paths {
         if cfg!(target_os = "macos") {
-            let _ = ProcessCommand::new("launchctl")
-                .args(["unload", "-w"])
-                .arg(&p)
-                .output();
+            service_manager::does(&["unload", "-w", &p.to_string_lossy()]);
         } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-            let _ = ProcessCommand::new("systemctl")
-                .args(["--user", "disable", "--now", name])
-                .output();
+            service_manager::does(&["disable", "--now", name]);
         }
         if p.exists() {
             fs::remove_file(&p)?;
@@ -5252,9 +5261,7 @@ fn uninstall_user_services(config_dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     if !cfg!(target_os = "macos") && !removed.is_empty() {
-        let _ = ProcessCommand::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .output();
+        service_manager::does(&["daemon-reload"]);
     }
     Ok(removed)
 }
