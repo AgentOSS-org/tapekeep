@@ -1825,6 +1825,9 @@ fn merge_counts(dst: &mut BTreeMap<String, u64>, src: &BTreeMap<String, u64>) {
 }
 
 #[cfg(test)]
+mod edge_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::Utc;
@@ -1941,7 +1944,7 @@ mod tests {
         let input = format!(
             "ANTHROPIC_API_KEY=sk-ant-api03-1234567890abcdefghijklmnop\n\
              Authorization: Bearer {jwt}\n\
-             DATABASE_URL=postgres:
+             DATABASE_URL=postgres://admin:supersecret99@db.example:5432/app\n\
              commit={git_sha}\n\
              {pem_begin}\nMIIEvQIBADANBgkqhkiG\n{pem_end}"
         );
