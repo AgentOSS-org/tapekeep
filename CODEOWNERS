@@ -6,3 +6,6 @@
 /TRADEMARKS.md @0xDub
 /SECURITY.md @0xDub
 /deny.toml @0xDub
+/CODEOWNERS @0xDub
+/release.toml @0xDub
+/tests/gates.sh @0xDub
