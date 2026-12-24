@@ -1,0 +1,19 @@
+[package]
+name = "tapekeep-loom-models"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dev-dependencies]
+loom = "0.7.3"
+
+[lib]
+test = false
+doctest = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+# why: a workspace of its own, so that Loom never gets into the lock file of the released programs
+[workspace]
