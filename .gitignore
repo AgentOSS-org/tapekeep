@@ -1,4 +1,5 @@
 /target/
+/mutants.out*/
 *.db
 *.db-wal
 *.db-shm

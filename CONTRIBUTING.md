@@ -77,6 +77,24 @@ bash fuzz/run.sh claude_code
 - **After a find:** the input is in `fuzz/artifacts/<target>/`. Shorten it, add it to `inputs_that_stopped_a_reader_are_read` in `crates/tapekeep-harnesses/src/parsers.rs`, and fix the reader.
 - **Starting inputs:** `fuzz/seeds/`. Use made-up sessions only, never a real one.
 
+### Would the tests notice a mistake?
+
+[cargo-mutants](https://mutants.rs) makes one small mistake at a time in the code and runs the tests on it. A mistake that no test notices is reported as `MISSED`. So far this covers `tapekeep-redact` only, because a weak test there could let a secret into the archive. It is a report and blocks nothing.
+
+```sh
+cargo install cargo-mutants --version 27.1.0 --locked
+
+# only what your branch changed
+PROPTEST_CASES=4 cargo mutants --config crates/tapekeep-redact/mutants.toml --in-diff <(git diff --merge-base origin/develop)
+
+# everything, about 600 mistakes. --shard 0/4 to 3/4 runs it in four parts
+PROPTEST_CASES=4 cargo mutants --config crates/tapekeep-redact/mutants.toml -j4
+```
+
+With few random cases, a mistake counts as noticed only if a fixed test notices it, not by luck. For each `MISSED` line, add a test that fails with that mistake, or add the mistake to [`crates/tapekeep-redact/mutants.toml`](crates/tapekeep-redact/mutants.toml) with one line that says why it makes no difference. If one shows a way for a secret to get through, keep it out of commits and issues and follow [SECURITY.md](SECURITY.md).
+
+The property tests save a case that failed in a `.regressions` file next to the test. Commit it, so that later runs try it again. For a longer search: `PROPTEST_CASES=20000 cargo test -p tapekeep-redact --test proptest_redact`.
+
 ### Commit and pull request format
 
 Commits and pull requests have the same form. `tests/change-form.py` checks it, and a commit in any other form is not merged.
