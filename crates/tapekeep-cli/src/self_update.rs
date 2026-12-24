@@ -259,6 +259,10 @@ pub(crate) fn forget_stopped_server(state_dir: &Path) {
     let _ = lock.and_then(|mut lock| note_stopped_server(&mut lock, ""));
 }
 
+fn whats_new(version: &Version) -> String {
+    format!("What's new: https://github.com/AgentOSS-org/tapekeep/releases/tag/v{version}")
+}
+
 pub(crate) struct Update<'a> {
     pub config_dir: &'a Path,
     pub state_dir: &'a Path,
@@ -377,11 +381,13 @@ impl Update<'_> {
                 "v{latest} is available, you have v{}. `tapekeep update` installs it.",
                 installed.version
             ));
+            self.say(&whats_new(&latest));
             if went_back {
                 self.say(&left_out);
             }
         } else if installs {
             self.install(&installed, &latest)?;
+            self.say(&whats_new(&latest));
         } else if !last.is_said {
             self.say(&left_out);
             if let Some(version) = &last.version {

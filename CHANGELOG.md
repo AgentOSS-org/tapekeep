@@ -9,7 +9,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - If Tapekeep may not open a folder or a log, `up`, `status` and `doctor` name it and show the command that opens it. Before, those chats were missing without a word.
 - Chats from Codex CLI 0.22 to 0.31 are saved now. Before, Tapekeep read nothing in those logs and did not say so. A chat from 0.21 or older names no folder, so `.traceignore` can't be checked; it is left out, and `tapekeep status` counts it.
 - `tapekeep up --background` no longer hangs for minutes when your computer's service manager doesn't answer. It stops after ten seconds and says what to do.
-- `tapekeep update` installs the newest signed version and starts the server again. `--check` only looks. On Linux and Mac, `--auto on` lets the background service look once a day; it is off unless you turn it on.
+- `tapekeep update` installs the newest signed version and starts the server again. `--check` only looks. On Linux and Mac, `--auto on` lets the background service look once a day; it is off unless you turn it on. Both print a link to what the new version changes.
 - If a download is blocked or missing, the installer names the address and says that nothing was installed.
 - A damaged line in an old Codex log or in a Copilot chat, or a Cursor folder that begins with a letter such as `é`, no longer stops the reader.
 - Long Gemini CLI chats are read much faster. Before, a chat of a few megabytes could keep Tapekeep busy for a very long time.
