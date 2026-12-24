@@ -10,4 +10,4 @@ permissions:
 
 jobs:
   cla:
-    uses: AgentOSS-org/.github/.github/workflows/cla-reusable.yml@main
+    uses: AgentOSS-org/.github/.github/workflows/cla-reusable.yml@0aaf7c7e6d7017b608f487970e5024c152e3dfd2
