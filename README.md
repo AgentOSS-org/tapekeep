@@ -74,9 +74,6 @@ Use the URL and sign-in details printed in your terminal. Search for `SQLITE_BUS
 
 Tapekeep is free. Use it locally or [host your own team server](https://tapekeep.dev/docs#vpc). [Ask us about managed hosting](https://tapekeep.dev/managed).
 
-> [!WARNING]
-> **[Upgrade from 1.0.0](CHANGELOG.md#updating-from-100) before connecting.** On 1.0.0, `tapekeep connect` and `tapekeep login` can share earlier chats and sessions from other repositories. Some API keys and sign-in codes may remain readable. Upgrading to 1.0.1 cannot recall shared sessions or clean existing archives.
-
 Use `--allow-repo` to [choose which repositories to share](docs/guide.md#choose-repositories).
 
 ---

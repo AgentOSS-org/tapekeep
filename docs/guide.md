@@ -4,8 +4,6 @@
 
 ## Excluding sessions
 
-**Use 1.0.0 locally.** Connecting or signing in to a team server can share older sessions and sessions from other repositories. [See known issues](../CHANGELOG.md#known-issues).
-
 Run `tapekeep audit` to check local logs for possible secrets and expiring chats. This leaves the files in place and sends nothing to a server. On a fresh setup, `tapekeep up` starts importing existing sessions from all repositories.
 
 ### Skip folders
