@@ -6,6 +6,11 @@ on:
       - "v*.*.*"
   # A manual run is a rehearsal: it builds and packages everything, then stops before any release is touched.
   workflow_dispatch:
+    inputs:
+      allow_private:
+        description: "Build in a private repository, where Mac and Windows minutes cost money"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,8 +25,62 @@ env:
   COPYFILE_DISABLE: "1"
 
 jobs:
+  # A tag needs no second build: the pull request built and tested the same files. If there are none to use, the jobs below build them.
+  reuse:
+    name: Take the tested builds
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' && !github.event.repository.private }}
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.take.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for the run that built these files for the pull request
+        id: take
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if run="$(bash scripts/tested-builds.sh "$TAG" dist)"; then
+            echo "Using the files of https://github.com/${GH_REPO}/actions/runs/${run}"
+            echo "run=${run}" >> "$GITHUB_OUTPUT"
+          fi
+      # why: whoever signs the release compares the draft with the files of this run, so they must be here under the same names
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.take.outputs.run
+        with:
+          name: tapekeep-aarch64-apple-darwin.tar.gz
+          path: dist/tapekeep-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.take.outputs.run
+        with:
+          name: tapekeep-x86_64-apple-darwin.tar.gz
+          path: dist/tapekeep-x86_64-apple-darwin.tar.gz
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.take.outputs.run
+        with:
+          name: tapekeep-x86_64-pc-windows-msvc.zip
+          path: dist/tapekeep-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
+          overwrite: true
+
   build-desktop:
     name: Build ${{ matrix.artifact }}
+    needs: reuse
+    # why: Mac and Windows runners are free in public repositories only
+    if: >-
+      ${{ !cancelled() && needs.reuse.result != 'failure' && !needs.reuse.outputs.run
+      && (!github.event.repository.private || inputs.allow_private) }}
     strategy:
       fail-fast: false
       matrix:
@@ -32,7 +91,8 @@ jobs:
             bins: "tapekeep tapekeepd"
             artifact: "tapekeep-aarch64-apple-darwin.tar.gz"
             archive: tar
-          - os: macos-15-intel
+          # why: a machine with an Apple chip builds this in half the time; an Intel Mac tries it out below
+          - os: macos-15
             target: x86_64-apple-darwin
             packages: "-p tapekeep-cli -p tapekeep-server"
             bins: "tapekeep tapekeepd"
@@ -60,18 +120,6 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --no-self-update --target "${{ matrix.target }}"
       - name: Build release binaries
         run: cargo build --locked --release --target "${{ matrix.target }}" ${{ matrix.packages }}
-      - name: Run each binary once
-        env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: |
-          for b in ${{ matrix.bins }}; do
-            out="$("target/${{ matrix.target }}/release/${b}" --version)"
-            echo "${b}: ${out}"
-            if [ -n "$TAG" ] && [[ "$out" != *"${TAG#v}"* ]]; then
-              echo "${b} reports '${out}', expected ${TAG#v}" >&2
-              exit 1
-            fi
-          done
       - name: Stage licences and binaries
         run: |
           mkdir -p dist/stage
@@ -101,18 +149,91 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: Compress-Archive -Path dist/stage/* -DestinationPath "dist/${{ matrix.artifact }}"
-      - name: Install it, run what the installer suggests, remove it
-        timeout-minutes: 8
-        run: python3 tests/installer-real.py "dist/${{ matrix.artifact }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
           if-no-files-found: error
 
-  test-windows:
-    name: Tests on Windows
-    if: github.event_name == 'workflow_dispatch'
+  try-desktop:
+    name: ${{ matrix.what }} on ${{ matrix.name }}
+    needs: build-desktop
+    if: ${{ !cancelled() && needs.build-desktop.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ["Mac, Apple chip", "Mac, Intel", "Windows"]
+        what: ["Install", "First minutes"]
+        include:
+          - { name: "Mac, Apple chip", os: macos-15, way: sh, artifact: tapekeep-aarch64-apple-darwin.tar.gz }
+          - { name: "Mac, Intel", os: macos-15-intel, way: sh, artifact: tapekeep-x86_64-apple-darwin.tar.gz }
+          - { name: "Windows", os: windows-latest, way: pwsh, artifact: tapekeep-x86_64-pc-windows-msvc.zip }
+          - { name: "Windows, PowerShell 5.1", what: "First minutes", os: windows-latest, way: powershell, artifact: tapekeep-x86_64-pc-windows-msvc.zip }
+          - { name: "Windows, cmd", what: "First minutes", os: windows-latest, way: cmd, artifact: tapekeep-x86_64-pc-windows-msvc.zip }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+      - name: Both programs start and name the right version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          want="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ -n "$TAG" ] && [ "$TAG" != "v$want" ]; then echo "The tag is ${TAG}, but Cargo.toml says ${want}" >&2; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/programs"
+          case "$ARTIFACT" in
+            *.zip) python3 -m zipfile -e "dist/$ARTIFACT" "$RUNNER_TEMP/programs" ;;
+            *) tar -xzf "dist/$ARTIFACT" -C "$RUNNER_TEMP/programs" ;;
+          esac
+          for b in tapekeep tapekeepd; do
+            out="$("$RUNNER_TEMP/programs/$b" --version)"
+            echo "${b}: ${out}"
+            case " $out " in *" $want "*) ;; *) echo "${b} reports '${out}', expected ${want}" >&2; exit 1 ;; esac
+          done
+          rm -rf "$RUNNER_TEMP/programs"
+      - name: Install it, run what the installer suggests, remove it
+        if: matrix.what == 'Install'
+        timeout-minutes: 8
+        run: python3 tests/installer-real.py "dist/${{ matrix.artifact }}"
+      - name: The terminal that the test types into
+        if: matrix.what == 'First minutes'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          bin="$RUNNER_TEMP/venv/bin"; pty=
+          if [ "$RUNNER_OS" = Windows ]; then bin="$RUNNER_TEMP/venv/Scripts"; pty=pywinpty==3.1.2; fi
+          "$bin/python" -m pip install --quiet --disable-pip-version-check --only-binary=:all: pyte==0.8.2 $pty
+          echo "TYPIST=$bin/python" >> "$GITHUB_ENV"
+      - name: Everything a new user does in the first minutes, from the install line to the uninstall
+        if: matrix.what == 'First minutes'
+        timeout-minutes: 12
+        run: |
+          "$TYPIST" tests/pretend_downloads.py key "$RUNNER_TEMP/shop" .
+          "$TYPIST" tests/first_minutes.py "${{ matrix.way }}" --shop "$RUNNER_TEMP/shop" "dist/${{ matrix.artifact }}" .
+
+  test-windows-part:
+    name: Windows, ${{ matrix.part }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (!github.event.repository.private || inputs.allow_private) }}
+    # why: nearly all the time goes into running the tests one after another, so three machines are done in half the time
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: "commands", packages: "-p tapekeep-cli" }
+          - { part: "harnesses", packages: "-p tapekeep-harnesses" }
+          - { part: "server and storage", packages: "-p tapekeep-schema -p tapekeep-redact -p tapekeep-spool -p tapekeep-store -p tapekeep-server" }
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -126,13 +247,33 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --no-self-update
-      - name: Test everything that ships
-        run: cargo test --locked --no-fail-fast -p tapekeep-schema -p tapekeep-redact -p tapekeep-spool -p tapekeep-harnesses -p tapekeep-store -p tapekeep-cli -p tapekeep-server
+      - name: Test this part of what ships
+        run: cargo test --locked --no-fail-fast ${{ matrix.packages }}
+
+  # The release tools look for this name.
+  test-windows:
+    name: Tests on Windows
+    needs: test-windows-part
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (!github.event.repository.private || inputs.allow_private) }}
+    runs-on: windows-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Every part must have passed
+        env:
+          RESULT: ${{ needs.test-windows-part.result }}
+        run: |
+          echo "The parts: ${RESULT}"
+          [ "$RESULT" = success ]
 
   publish-desktop-draft:
     name: Upload Desktop Artifacts to Draft Release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build-desktop
+    needs: [reuse, build-desktop, try-desktop]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag'
+      && (needs.reuse.outputs.run || (needs.build-desktop.result == 'success' && needs.try-desktop.result == 'success')) }}
     runs-on: macos-15
     timeout-minutes: 15
     permissions:

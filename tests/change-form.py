@@ -11,9 +11,11 @@ Exit 0: in the form. Exit 1: refused, with the reasons. Exit 2: it could not be 
 It needs git for commits, no network, and nothing but Python's standard library.
 """
 import argparse
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -62,6 +64,8 @@ WITH_NAME = re.compile(r"\s*(?:co-authored-by|signed-off-by)\s*:\s*([^<]*)(.*)",
 BY_GIT = re.compile(r"Merge (?:(?:branch|branches|remote-tracking branch|remote-tracking branches|commit|commits|tag|tags) '|pull request #\d)")
 FOLDED_LATER = re.compile(r"(?:fixup|squash|amend)! ")
 REVERT = re.compile(r'(?:Revert|Reapply) ".+"$')
+REVERT_BY_CI = re.compile(r"Revert #\d+: \S")
+REVERTED_MERGE = re.compile(r"This reverts merge ([0-9a-f]{7,40})\b")
 SCISSORS = re.compile(r"^. -{24} >8 -{24}$", re.M)
 NO_ANSWER = re.compile(r"(?:(?:todo|tbd|fixme|n/?a|none|no|nothing)(?:\W+because)?)?\W*$", re.I)
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
@@ -315,7 +319,20 @@ def commits_of(span):
     return [fields[i:i + 5] for i in range(0, len(fields), 5)]
 
 
-def judge_commit(parents, authored, committed, message):
+def is_exact_revert(sha, parents, title, body):
+    # why: a commit that only undoes the merge it names brings nothing new, so everything in it was signed off once already
+    named = REVERTED_MERGE.search(body)
+    if not (REVERT_BY_CI.match(title) and named and len(parents.split()) == 1):
+        return False
+    merge = named[1]
+    if git("rev-parse", "-q", "--verify", f"{merge}^2")[0] != 0 or git("merge-base", "--is-ancestor", merge, parents)[0] != 0:
+        return False
+    # why: these lists name every changed file with its content before and after, so equal lists mean the same change
+    changes = [git("diff-tree", "-r", "--no-renames", "--no-abbrev", *pair) for pair in ((merge, f"{merge}^1"), (parents, sha))]
+    return changes[0] == changes[1] and changes[0][0] == 0 and bool(changes[0][1].strip())
+
+
+def judge_commit(parents, authored, committed, message, sha=""):
     title, body = split_message(message)
     # why: a commit counts as old only by both dates, so neither a rebase nor --date alone makes a new one old
     is_old = max(int(authored), int(committed)) < RULE_STARTS.timestamp()
@@ -324,14 +341,18 @@ def judge_commit(parents, authored, committed, message):
         return ("refused" if faults else "merge"), faults
     if is_old:
         return "old", []
+    # why: CI undoes a merge that broke develop by itself, and must not sign for a person
+    if is_exact_revert(sha, parents, title, body):
+        faults = ai_faults(body)
+        return ("refused" if faults else "revert"), faults
     faults = faults_of(title, body)
     return ("refused" if faults else "ok"), faults
 
 
 def check_range(span):
-    count = {"ok": 0, "merge": 0, "old": 0, "refused": 0}
+    count = {"ok": 0, "merge": 0, "revert": 0, "old": 0, "refused": 0}
     for sha, parents, authored, committed, message in commits_of(span):
-        verdict, faults = judge_commit(parents, authored, committed, message)
+        verdict, faults = judge_commit(parents, authored, committed, message, sha)
         count[verdict] += 1
         if faults:
             refuse(f"commit {sha[:12]}: {split_message(message)[0]}", faults)
@@ -342,7 +363,7 @@ def check_range(span):
         print()
     print(
         f"change-form: {sum(count.values())} commit(s) in {span}: {count['ok']} in the form, {count['refused']} refused, "
-        f"{count['merge']} merge(s) by git, {count['old']} from before {RULE_STARTS:%Y-%m-%d %H:%M} UTC"
+        f"{count['merge']} merge(s) by git, {count['revert']} exact revert(s) by CI, {count['old']} from before {RULE_STARTS:%Y-%m-%d %H:%M} UTC"
     )
     return 1 if count["refused"] else 0
 
@@ -367,6 +388,47 @@ def read(path):
             return f.read().decode("utf-8", "replace")
     except OSError as e:
         raise NotChecked(f"{path} could not be read: {e.strerror}") from e
+
+
+def revert_faults():
+    failed, home = [], os.getcwd()
+
+    def do(*args, stdin=None):
+        code, out, err = git("-c", "user.name=T", "-c", "user.email=t@example.com", *args, stdin=stdin)
+        if code != 0:
+            raise NotChecked(f"git {' '.join(args[:2])} failed in the self-test: {err}")
+        return out.strip()
+
+    def commit(files, message, *parents):
+        do("read-tree", "--empty")
+        for name, text in files.items():
+            blob = do("hash-object", "-w", "--stdin", stdin=text.encode())
+            do("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+        return do("commit-tree", do("write-tree"), *(x for p in parents for x in ("-p", p)), "-m", message)
+
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            os.chdir(folder)
+            do("init", "-q")
+            first = commit({"a": "one"}, "first")
+            merge = commit({"a": "two"}, "Merge pull request #7 from side", first, commit({"a": "two"}, "side", first))
+            before = commit({"a": "two", "b": "later"}, "later", merge)
+            title, names_it = "Revert #7: a gate went red", f"This reverts merge {merge[:12]} (#7)."
+            undone, now = {"a": "one", "b": "later"}, str(int(RULE_STARTS.timestamp()))
+            for name, files, message, expected in (
+                ("an exact revert", undone, f"{title}\n\n{names_it}", "revert"),
+                ("a revert with something added", undone | {"b": "more"}, f"{title}\n\n{names_it}", "refused"),
+                ("a revert of only a part", {"a": "half", "b": "later"}, f"{title}\n\n{names_it}", "refused"),
+                ("a revert that names no merge", undone, title, "refused"),
+                ("a revert that names an ordinary commit", undone, f"{title}\n\nThis reverts merge {before[:12]}.", "refused"),
+                ("a revert with a title of its own", undone, f"undo it\n\n{names_it}", "refused"),
+            ):
+                got = judge_commit(before, now, now, message, commit(files, message, before))[0]
+                if got != expected:
+                    failed.append(f"{name}: expected {expected}, got {got}")
+        finally:
+            os.chdir(home)
+    return failed
 
 
 def self_test():
@@ -455,6 +517,7 @@ def self_test():
         got = judge_commit(*commit)[0]
         if got != expected:
             failed.append(f"{name}: expected {expected}, got {got}")
+    failed += revert_faults()
     text = "\n\n".join(f"{p} an answer" for p in PULL_REQUEST_PARTS)
     last = f"{PULL_REQUEST_PARTS[-1]} an answer"
     for name, body, reason in (
@@ -476,7 +539,7 @@ def self_test():
                 failed.append(f"CONTRIBUTING.md shows other {name} than this checker accepts")
     for line in failed:
         print(f"FAIL: {line}")
-    print(f"change-form self-test: {len(failed)} fault(s) in {len(right) + len(wrong)} messages, 9 commits and 6 pull requests")
+    print(f"change-form self-test: {len(failed)} fault(s) in {len(right) + len(wrong)} messages, 9 commits, 6 reverts and 6 pull requests")
     return 1 if failed else 0
 
 

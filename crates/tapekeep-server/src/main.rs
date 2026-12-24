@@ -351,14 +351,14 @@ async fn main() -> Result<()> {
         let app = build_router(state);
         let listener = TcpListener::bind(listen).await?;
         let bound = listener.local_addr()?;
-        println!("Tapekeep ephemeral demo archive is live (data removed on exit):");
-        println!("  Console  : http://{bound}/sessions");
-        println!("  OpenAPI  : http://{bound}/v1/openapi.json");
-        println!("  Handle   : demo");
-        println!("  Password : {demo_pw}");
-        println!("  API/MCP  : {api_tok}");
-        println!("  Try CLI  : tapekeep --url http://{bound} --token {api_tok} search --json");
-        println!("Press Ctrl+C to stop and clean up.");
+        println!("The Tapekeep demo is running with sample sessions.\n");
+        println!("  Open      http://{bound}/sessions");
+        println!("  Username  demo");
+        println!("  Password  {demo_pw}\n");
+        println!("Ctrl+C stops the demo and deletes its data.\n");
+        println!("For scripts and MCP clients:");
+        println!("  Token     {api_tok}");
+        println!("  API       http://{bound}/v1/openapi.json");
         let res = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),

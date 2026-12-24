@@ -1,20 +1,10 @@
 # <picture><source media="(prefers-color-scheme: dark)" srcset="https://tapekeep.dev/brand/mark-dark.svg"><img src="https://tapekeep.dev/brand/mark.svg" alt="" width="38" height="38" align="absmiddle"></picture> Tapekeep
 
-Find a failed command and the edit that fixed it. Tapekeep saves your sessions from Claude Code, Codex, Cursor and [other coding tools](docs/guide.md#supported-coding-tools) in one searchable local archive.
+Tapekeep saves your AI coding sessions in one searchable archive on your computer. Use it to find a command that failed and the edit that followed. It works with [12 coding tools](docs/guide.md#supported-coding-tools), including Claude Code, Codex and Cursor.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/demo-timeline-dark.png">
-  <img src="docs/demo-timeline-light.png" width="840" alt="Sample session timeline with two failed commands, at steps 5 and 9. Step 5 is selected.">
-</picture>
+## Install
 
-**Sample data** · The red bars mark failures at steps 5 and 9. At step 13, all 18 tests pass.
-
-## Try the demo
-
-<details>
-<summary>Install on Linux, macOS or Windows</summary>
-
-If prompted to start Tapekeep, choose **n** to try the demo first.
+If asked to start Tapekeep, type **n** to try the demo first. **Enter** starts importing your sessions.
 
 **Linux or macOS**
 
@@ -22,47 +12,73 @@ If prompted to start Tapekeep, choose **n** to try the demo first.
 curl -fsSL https://get.tapekeep.dev/install.sh | sh
 ```
 
-**Windows x64 · PowerShell**
+**Windows x64 in PowerShell**
 
 ```powershell
 irm https://get.tapekeep.dev/install.ps1 | iex
 ```
 
-As an alternative, [build from source](docs/guide.md#build-from-source).
+<details>
+<summary>Requirements</summary>
+
+The installer needs OpenSSH and, on Linux, glibc. You can also [build from source](docs/guide.md#build-from-source).
 
 </details>
 
-Start a temporary archive with sample sessions.
+## Try the demo
+
+The demo uses only sample sessions. Run it in a new terminal, so your shell finds `tapekeep`.
 
 ```sh
 tapekeep demo
 ```
 
-Use the URL and sign-in details from your terminal. Search for `SQLITE_BUSY`, open the session and select **Next error**. Step **5** shows the database lock. Step **7** shows the edit to `cursor.rs`.
+Use the URL and sign-in details printed in your terminal. Search for `SQLITE_BUSY`, open the session and select **Next error**.
 
-Press **Ctrl+C** to discard the demo.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/demo-timeline-dark.png">
+  <img src="docs/demo-timeline-light.png" width="840" alt="Timeline of a 14-step sample session. Failed steps 5 and 9 are red, and step 5 is selected.">
+</picture>
 
-## Archive your sessions
+*Step 5 shows the database lock. Step 7 shows the edit to `cursor.rs`. All 18 tests pass at step 13.*
 
-**Keep 1.0.0 local.** `tapekeep connect` and `tapekeep login` can send earlier chats and sessions from other repositories to your team. Some [API keys and sign-in codes](CHANGELOG.md#known-issues) can remain readable.
+**Ctrl+C** discards the sample archive.
 
-On first use, `up` imports existing sessions across repositories. [Exclude sensitive folders](docs/guide.md#excluding-sessions) first. Check for secrets and expiring chats locally with `tapekeep audit`.
+## Save your own sessions
 
-```sh
-tapekeep up
-```
+1. [Exclude private folders](docs/guide.md#skip-folders). The first run imports sessions from every repository.
 
-Open the [local console](http://127.0.0.1:7620/sessions). **Ctrl+C** stops collection and keeps the archive.
+2. Check for secrets without uploading anything.
 
-## Top gotchas
+   ```sh
+   tapekeep audit
+   ```
 
-- [Folder exclusions](docs/guide.md#skip-folders) leave saved sessions in place. [JSONL imports](docs/guide.md#import-your-own-sessions) and [OpenTelemetry](docs/guide.md#collect-opentelemetry) bypass them.
-- Missing a session? Run `tapekeep status` and [check support for all 12 harnesses](docs/guide.md#supported-coding-tools).
+3. Start the archive and open the [local console](http://127.0.0.1:7620/sessions).
 
-### Cost
+   ```sh
+   tapekeep up
+   ```
 
-Local use is free. You pay for hosting, storage and backups on a team server.
+**Ctrl+C** stops recording. `tapekeep down` stops the server. Your archive stays on disk.
 
-[Search and export](docs/guide.md#search-and-export) · [MCP setup](AGENT_GUIDE.md) · [Feedback](CONTRIBUTING.md) · [Security](SECURITY.md)
+### Top gotchas
+
+- Redaction can miss secrets. Review sessions before sharing.
+- Folder exclusions leave saved sessions intact. [JSONL](docs/guide.md#import-your-own-sessions) and [OpenTelemetry](docs/guide.md#collect-opentelemetry) imports bypass them.
+- Missing a session? Run `tapekeep status` and check [the 12 harnesses](docs/guide.md#supported-coding-tools).
+
+## Team hosting and cost
+
+Tapekeep is free. Use it locally or [host your own team server](https://tapekeep.dev/docs#vpc). [Ask us about managed hosting](https://tapekeep.dev/managed).
+
+> [!WARNING]
+> **[Upgrade from 1.0.0](CHANGELOG.md#updating-from-100) before connecting.** On 1.0.0, `tapekeep connect` and `tapekeep login` can share earlier chats and sessions from other repositories. Some API keys and sign-in codes may remain readable. Upgrading to 1.0.1 cannot recall shared sessions or clean existing archives.
+
+Use `--allow-repo` to [choose which repositories to share](docs/guide.md#choose-repositories).
+
+---
+
+[Search and export](docs/guide.md#search-and-export) · [Agent setup](AGENT_GUIDE.md) · [Feedback](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 [Apache 2.0](LICENSE) · Built by [agentoss.org](https://agentoss.org)

@@ -315,6 +315,11 @@ grep -qF '~/.local/bin/tapekeep up' "$TMP/out" || fail "after a no there is no n
 : > "$CALLS"
 env -i HOME="$H" PATH=/usr/bin:/bin sh -c "$(sed -n 's/\x1b\[[0-9;]*m//g; s/^  Next step: *//p' "$TMP/out")"
 grep -q 'tapekeep v0.1.0 up$' "$CALLS" || fail "the next step does not work as it is printed"
+: > "$CALLS"
+env -i HOME="$H" PATH=/usr/bin:/bin sh -c "$(sed -n 's/\x1b\[[0-9;]*m//g; s/^  Or a demo: *//p' "$TMP/out")"
+grep -q 'tapekeep v0.1.0 demo$' "$CALLS" || fail "the demo does not start as it is printed"
+line="$(sed -n '/in this window, run this first:/{n;s/^ *//;s/\r$//;p;}' "$TMP/out")"
+[[ "$(env -i HOME="$H" PATH=/usr/bin:/bin sh -c "$line; command -v tapekeep")" == "$BIN/tapekeep" ]] || fail "the line for this window does not work: $line"
 
 new_home linked-shell
 RC="$H/$bash_rc"

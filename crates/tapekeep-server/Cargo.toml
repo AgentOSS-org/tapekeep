@@ -33,19 +33,19 @@ hex = "0.4.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10.9"
-tapekeep-auth = { version = "1.0.1", path = "../tapekeep-auth" }
-tapekeep-export = { version = "1.0.1", path = "../tapekeep-export" }
-tapekeep-mcp = { version = "1.0.1", path = "../tapekeep-mcp" }
-tapekeep-redact = { version = "1.0.1", path = "../tapekeep-redact" }
-tapekeep-schema = { version = "1.0.1", path = "../tapekeep-schema" }
-tapekeep-store = { version = "1.0.1", path = "../tapekeep-store" }
+tapekeep-auth = { version = "1.0.2", path = "../tapekeep-auth" }
+tapekeep-export = { version = "1.0.2", path = "../tapekeep-export" }
+tapekeep-mcp = { version = "1.0.2", path = "../tapekeep-mcp" }
+tapekeep-redact = { version = "1.0.2", path = "../tapekeep-redact" }
+tapekeep-schema = { version = "1.0.2", path = "../tapekeep-schema" }
+tapekeep-store = { version = "1.0.2", path = "../tapekeep-store" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tracing-subscriber = "0.3.23"
 
 [dev-dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-tapekeep-spool = { version = "1.0.1", path = "../tapekeep-spool" }
+tapekeep-spool = { version = "1.0.2", path = "../tapekeep-spool" }
 tempfile = "3.27.0"
 tokio-postgres = "0.7.19"
 zstd = { version = "0.13.6", default-features = false, features = ["arrays"] }

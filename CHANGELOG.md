@@ -6,6 +6,13 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-24
+
+- If you answer **n** to "Start Tapekeep now?", the installer prints commands for the archive and the demo that work in the same window.
+- The sign-in page asks for your username, like the terminal does.
+- `tapekeep demo` shows the address and the sign-in details first.
+- The container image starts again. In 1.0.1 it could not create its database, so `docker compose up` failed.
+
 ## [1.0.1] - 2026-12-23
 
 This patch changes how Tapekeep handles session history when you join a team. Keep 1.0.0 local. Update before connecting to a team server and review the repositories you share.

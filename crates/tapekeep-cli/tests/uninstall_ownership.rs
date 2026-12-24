@@ -47,7 +47,12 @@ mod uninstall_ownership {
         fn install(&self) -> PathBuf {
             let bin = self.path(".local/bin/tapekeep");
             fs::create_dir_all(bin.parent().unwrap()).unwrap();
-            fs::copy(env!("CARGO_BIN_EXE_tapekeep"), &bin).unwrap();
+            // why: if this test held the copy open for writing, a program started beside it would too, and "text file busy" stops the start
+            let copied = Command::new("cp")
+                .arg(env!("CARGO_BIN_EXE_tapekeep"))
+                .arg(&bin)
+                .status();
+            assert!(copied.unwrap().success());
             let daemon = self.write(".local/bin/tapekeepd", "daemon");
             let line = |p: &Path, name: &str| {
                 let sha = Sha256::digest(fs::read(p).unwrap());

@@ -1,0 +1,10 @@
+# why: packages the signed release binaries, so the image carries the same bytes as the downloads
+FROM gcr.io/distroless/cc-debian12:nonroot
+ARG TARGETPLATFORM
+COPY ${TARGETPLATFORM}/ /usr/local/bin/
+COPY LICENSE NOTICE THIRD_PARTY_LICENSES /usr/share/doc/tapekeep/
+COPY --chown=65532:65532 data /var/lib/tapekeep
+USER 65532:65532
+EXPOSE 7620
+ENTRYPOINT ["/usr/local/bin/tapekeepd"]
+CMD ["--db", "/var/lib/tapekeep/archive.db", "serve", "--listen", "0.0.0.0:7620"]
