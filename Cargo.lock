@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-auth"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "argon2",
  "base64",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-cli"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anstyle-query",
  "anyhow",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-export"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "serde",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-harnesses"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "criterion",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-mcp"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-redact"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-schema"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "blake3",
  "chrono",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-server"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-spool"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "proptest",
@@ -2382,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-store"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "async-trait",
  "chrono",

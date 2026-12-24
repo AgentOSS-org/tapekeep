@@ -286,11 +286,17 @@ esac
             assert!(home.ok(&["update"]).contains("you have it"));
             home.new_release();
             let before = home.server();
-            assert!(home.ok(&["update", "--check"]).contains(NEW));
+            let notes = format!(
+                "What's new: https://github.com/AgentOSS-org/tapekeep/releases/tag/{NEW}\n"
+            );
+            assert!(home.ok(&["update", "--check"]).contains(&notes));
             assert!(home.has(OLD) && home.runs(OLD) && home.server() == before);
 
             let said = home.ok(&["update"]);
-            assert!(said.contains("runs again"), "{said}");
+            assert!(
+                said.contains("runs again") && said.contains(&notes),
+                "{said}"
+            );
             assert!(home.has(NEW) && home.runs(NEW), "{said}");
             let after = home.server();
             assert_ne!(after, before);

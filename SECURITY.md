@@ -21,10 +21,11 @@ Target acknowledgement time is 48 hours.
 - **Fail-closed client-side redaction:** `tapekeep` scrubs secrets on the local
   machine before writing to disk spool or sending over the network. Any invalid
   custom regex halts capture immediately with zero silent passthrough.
-- **Symlink and TOCTOU defense:** local file discovery pins base directories and
-  opens harness files via `O_NOFOLLOW | O_NONBLOCK`, checking `S_ISREG`,
-  `nlink == 1`, and owner UID match. `.git/config` is parsed in pure Rust
-  without invoking `git`.
+- **Symlink and TOCTOU defense:** on Linux and macOS, a harness file is opened
+  relative to a handle on its folder, with `O_NOFOLLOW | O_NONBLOCK`. `S_ISREG`,
+  `nlink == 1`, and owner UID match are read from the handles. On Windows the
+  opened file must be the same one that was checked for links. `.git/config` is
+  parsed in pure Rust without invoking `git`.
 - **Amp is the one tool that no longer keeps its chats on disk:** they are on Amp's
   server. `tapekeep up` asks once whether it may run your own signed-in `amp`
   program to get them. Without a yes it does not.

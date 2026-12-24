@@ -16,9 +16,9 @@ hex = "0.4.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
-tapekeep-redact = { version = "1.0.2", path = "../tapekeep-redact" }
-tapekeep-schema = { version = "1.0.2", path = "../tapekeep-schema" }
-tapekeep-spool = { version = "1.0.2", path = "../tapekeep-spool" }
+tapekeep-redact = { version = "1.0.3", path = "../tapekeep-redact" }
+tapekeep-schema = { version = "1.0.3", path = "../tapekeep-schema" }
+tapekeep-spool = { version = "1.0.3", path = "../tapekeep-spool" }
 thiserror = "2.0.21"
 url = "2.5.9"
 

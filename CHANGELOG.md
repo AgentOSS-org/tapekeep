@@ -6,16 +6,36 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
-- If Tapekeep may not open a folder or a log, `up`, `status` and `doctor` name it and show the command that opens it. Before, those chats were missing without a word.
+## [1.0.3] - 2026-12-24
+
+If people outside your network can reach your team server, please update it.
+
+### New
+
+- `tapekeep update` installs the newest signed version and starts the server again. `--check` only looks. On Linux and Mac, `--auto on` lets the background service look once a day; it is off unless you turn it on. Both show a link to what the new version changes.
 - Chats from Codex CLI 0.22 to 0.31 are saved now. Before, Tapekeep read nothing in those logs and did not say so. A chat from 0.21 or older names no folder, so `.traceignore` can't be checked; it is left out, and `tapekeep status` counts it.
-- `tapekeep up --background` no longer hangs for minutes when your computer's service manager doesn't answer. It stops after ten seconds and says what to do.
-- `tapekeep update` installs the newest signed version and starts the server again. `--check` only looks. On Linux and Mac, `--auto on` lets the background service look once a day; it is off unless you turn it on.
-- If a download is blocked or missing, the installer names the address and says that nothing was installed.
-- A damaged line in an old Codex log or in a Copilot chat, or a Cursor folder that begins with a letter such as `é`, no longer stops the reader.
-- Long Gemini CLI chats are read much faster. Before, a chat of a few megabytes could keep Tapekeep busy for a very long time.
-- A damaged number in a Grok chat or in received telemetry is no longer taken for another number, such as 0.
+
+### Team servers
+
+- Many wrong passwords sent at the same moment no longer get past the sign-in limit, and very long usernames no longer fill memory and disk.
+
+### Privacy
+
 - Hiding a secret no longer breaks the saved original of an entry. Before, a `Cookie:` or `x-api-key:` line cut off everything after it in that entry, and a long number that looked like a card number left the entry unreadable for exports. A header value that stands on the next line or in the next field is hidden on purpose now, no longer by accident.
 - If a folder is swapped for a link while Tapekeep opens a log in it, Tapekeep no longer reads a file from somewhere else. On Windows, a log that has a second name (a hard link) is not read any more, as on Linux and Mac.
+
+### Fixed
+
+- If Tapekeep may not open a folder or a log, `up`, `status` and `doctor` name it and show the command that opens it. Before, those chats were missing without a word.
+- A damaged line in an old Codex log or in a Copilot chat, or a Cursor folder that begins with a letter such as `é`, no longer stops the reader.
+- Long Gemini CLI chats are read much faster. Before, a chat of a few megabytes could keep Tapekeep busy for a very long time.
+- `tapekeep up --background` no longer hangs for minutes when your computer's service manager doesn't answer. It stops after ten seconds and says what to do.
+- If a download is blocked or missing, the installer names the address and says that nothing was installed.
+- A damaged number in a Grok chat or in received telemetry is no longer taken for another number, such as 0.
+
+### Thanks
+
+@Pierre-Gronau-ndaal reported several of these problems and suggested most of the new tests: fuzzing, random input, thread timing, benchmarks, and a check that the redaction tests notice mistakes.
 
 ## [1.0.2] - 2026-12-24
 

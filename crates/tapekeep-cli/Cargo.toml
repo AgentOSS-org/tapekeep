@@ -33,10 +33,10 @@ semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
-tapekeep-harnesses = { version = "1.0.2", path = "../tapekeep-harnesses" }
-tapekeep-redact = { version = "1.0.2", path = "../tapekeep-redact" }
-tapekeep-schema = { version = "1.0.2", path = "../tapekeep-schema" }
-tapekeep-spool = { version = "1.0.2", path = "../tapekeep-spool" }
+tapekeep-harnesses = { version = "1.0.3", path = "../tapekeep-harnesses" }
+tapekeep-redact = { version = "1.0.3", path = "../tapekeep-redact" }
+tapekeep-schema = { version = "1.0.3", path = "../tapekeep-schema" }
+tapekeep-spool = { version = "1.0.3", path = "../tapekeep-spool" }
 terminal_size = "0.4.4"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util", "process"] }
 toml = "1.1.2"

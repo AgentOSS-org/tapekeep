@@ -93,6 +93,6 @@ Use `--allow-repo` to [choose which repositories to share](docs/guide.md#choose-
 
 ---
 
-[Search and export](docs/guide.md#search-and-export) · [Agent setup](AGENT_GUIDE.md) · [Feedback](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Search and export](docs/guide.md#search-and-export) · [Agent setup](AGENT_GUIDE.md) · [Changelog](CHANGELOG.md) · [Feedback](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 [Apache 2.0](LICENSE) · Built by [agentoss.org](https://agentoss.org)
