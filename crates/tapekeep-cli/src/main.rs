@@ -2,6 +2,7 @@ mod amp;
 mod audit;
 mod background;
 mod before_sending;
+mod closed_logs;
 mod collect;
 mod first_run;
 mod joining;
@@ -37,11 +38,12 @@ use anyhow::{Context, Result, bail};
 use before_sending::{ReposToSend, Sending};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
+use closed_logs::ClosedLogs;
 use collect::{
     ClosedFolder, Collected, Collecting, LeftOut, Progress, address_waiting, describe_stops,
     load_allowlist_stops, load_amp_status, load_closed_folders, load_last_poll_errors,
-    load_left_out, logs_to_read, missing_from_archive, open_collector, printable, server_id,
-    still_being_written, upload_waiting,
+    load_left_out, load_without_folder, logs_to_read, missing_from_archive, open_collector,
+    printable, server_id, still_being_written, upload_waiting,
 };
 use http_body_util::BodyExt;
 use joining::{OldArchive, command_to_leave, may_leave_team, usual_archive, what_goes_to};
@@ -1067,7 +1069,9 @@ fn print_harness_inventory(items: &[HarnessInventoryItem]) {
             println!("      [default]  {}", item.standard_location_hint);
         } else {
             for loc in &item.locations {
-                let state = if loc.exists {
+                let state = if loc.is_closed {
+                    "Tapekeep may not open it".to_string()
+                } else if loc.exists {
                     format!(
                         "{} file(s), {}",
                         loc.source_count,
@@ -1566,6 +1570,14 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             );
             let report = discover_all(&folders);
             let not_read = folders.claude_folders_not_read();
+            for place in report.closed.iter().filter(|_| !json_mode) {
+                let _ = writeln!(
+                    io::stdout(),
+                    "Tapekeep may not open {} ({}), so chats in there are missing here",
+                    place.path.display(),
+                    place.harness.as_str()
+                );
+            }
             if json_mode {
                 let mut report = serde_json::to_value(&report).map_err(map_anyhow_error)?;
                 report["claude_folders_not_read"] = serde_json::json!(not_read);
@@ -2448,15 +2460,23 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             let cfg = load_config(&config_dir).unwrap_or_default();
             let redactor_res = load_redactor_with_mode(&config_dir, &state_dir, true);
             let redactor_ok = redactor_res.is_ok();
-            let disc = discover_all(&build_discovery_config(
+            let places = build_discovery_config(
                 &cfg.workspace_roots,
                 &[],
                 &cfg.harness_dirs,
                 &cli_harness_dirs,
-            ));
+            );
+            let disc = discover_all(&places);
             let mut queue = QueueStatus::read(&state_dir, &server_id(&cfg));
             let mut poll_errors = load_last_poll_errors(&state_dir);
             let mut closed = load_closed_folders(&state_dir);
+            let ignore = load_global_traceignore(&config_dir).map_err(map_anyhow_error)?;
+            let mut closed_now = ClosedLogs::default();
+            closed_now.look_for_places(&disc, &ignore);
+            closed_now.look_for_files(&disc, &ignore);
+            closed_logs::without_places(&mut poll_errors, &mut closed);
+            poll_errors.extend(closed_now.errors());
+            closed.splice(0..0, closed_now.by_command(&state_dir, &places.home_dir));
             if bundle && let Ok(ref red) = redactor_res {
                 for err in &mut poll_errors {
                     err.path = onboarding::scrub_feedback_text(red, &err.path);
@@ -3979,6 +3999,7 @@ async fn run_legacy_commands(
             let poll_errors = load_last_poll_errors(&state_dir);
             let stops = load_allowlist_stops(&state_dir, &cfg);
             let left_out = load_left_out(&state_dir);
+            let without_folder = load_without_folder(&state_dir);
             let closed = load_closed_folders(&state_dir);
             let archive = cfg.local_archive.as_deref().filter(|_| cli.url.is_none());
             let url = cli.url.or(cfg.server_url.clone());
@@ -4018,6 +4039,7 @@ async fn run_legacy_commands(
                         "queue": queue,
                         "stopped_by_allowlist": stops,
                         "left_out_by_traceignore": left_out,
+                        "left_out_without_folder": without_folder,
                         "closed_folders": closed,
                         "amp": {"amp_chats": cfg.amp_chats, "last": load_amp_status(&state_dir)},
                         "last_poll_errors": poll_errors,
@@ -4071,6 +4093,9 @@ async fn run_legacy_commands(
                         "                   and more by {} other files: `tapekeep status --json` lists all",
                         left_out.len() - 5
                     );
+                }
+                for line in without_folder.describe() {
+                    println!("Left Out         : {line}");
                 }
                 print_amp("Amp              : ", &cfg, &state_dir);
                 println!("Logs Read        : {}", queue.logs_read);
@@ -4298,6 +4323,9 @@ fn print_import(collected: Option<&Collected>, queue: &QueueStatus, cfg: &Client
         println!("  Archive  : new messages{from} go to your team");
     } else {
         print_missing("  Archive  : ", queue, unread_files, closed);
+    }
+    for line in collected.map_or_else(Vec::new, |c| c.without_folder.describe()) {
+        println!("  Left out : {line}");
     }
     if let Some(line) = collected.and_then(|c| still_being_written(c.waiting)) {
         println!("  Waiting  : {line}");

@@ -18,7 +18,7 @@ use crate::parsers::{
 use crate::safe_fs::{open_regular_path, resolve_repo_context};
 use crate::{
     AdapterTier, CopilotAdapter, DiscoveredSource, DiscoveryConfig, HarnessAdapter, HarnessError,
-    PollOutput, canonical_or_clone, collect_files_with_ext, copilot_events, dedup_paths,
+    PollOutput, canonical_or_clone, closed, collect_files_with_ext, copilot_events, dedup_paths,
     vscode_workspace_folder,
 };
 
@@ -80,13 +80,9 @@ impl HarnessAdapter for CopilotAdapter {
 }
 
 fn subfolders(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect()
+    let mut entries = closed::list(dir);
+    entries.retain(|e| closed::look_at(e).is_ok_and(|m| m.is_dir()));
+    entries
 }
 
 #[derive(Default)]

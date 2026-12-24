@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tapekeep_harnesses::{
     AdapterTier, DiscoveredSource, DiscoveryConfig, HarnessAdapter, HeldChat, PollOutput,
     adapter_for, discover_all,
-    safe_fs::{is_left_out_from_above, unreadable_rule_files},
+    safe_fs::{NO_FOLDER, UNCLEAR_FOLDER, is_left_out_from_above, unreadable_rule_files},
 };
 use tapekeep_redact::{REDACTOR_VERSION, Redactor, TraceIgnore};
 use tapekeep_schema::{
@@ -24,6 +24,7 @@ use tapekeep_spool::{
 
 use crate::amp::{self, AmpServer, AmpStatus, Step};
 use crate::background::Installed;
+use crate::closed_logs::{ClosedLogs, describe_place};
 use crate::first_run::{self, Facts};
 use crate::joining::usual_archive;
 use crate::older_chats::OlderChats;
@@ -58,11 +59,64 @@ pub(crate) struct LeftOut {
     pub chats: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ClosedFolder {
     pub folder: String,
     pub chats: usize,
     pub to_open: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub folders: usize,
+    #[serde(default)]
+    pub files: usize,
+}
+
+impl ClosedFolder {
+    pub fn is_place_of_logs(&self) -> bool {
+        self.folders + self.files > 0
+    }
+}
+
+// why: a rule that leaves a folder out can't be checked for a chat that doesn't say where it was
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct WithoutFolder {
+    pub no_folder: usize,
+    pub new_folder_not_named: usize,
+}
+
+impl WithoutFolder {
+    fn of(out: &PollOutput) -> Self {
+        Self {
+            no_folder: out.left_out_because(NO_FOLDER).len(),
+            new_folder_not_named: out.left_out_because(UNCLEAR_FOLDER).len(),
+        }
+    }
+
+    pub fn describe(self) -> Vec<String> {
+        let chats = |n: usize| match n {
+            1 => "1 chat".to_string(),
+            n => format!("{n} chats"),
+        };
+        let are = |n: usize| if n == 1 { "is" } else { "are" };
+        let their = |n: usize| if n == 1 { "its" } else { "their" };
+        let mut lines = Vec::new();
+        let n = self.no_folder;
+        if n > 0 {
+            lines.push(format!(
+                "{} of Codex 0.21 or older {} left out: {} log names no folder, so .traceignore can't be checked",
+                chats(n), are(n), their(n)
+            ));
+        }
+        let n = self.new_folder_not_named;
+        if n > 0 {
+            lines.push(format!(
+                "{} of Codex 0.30 or 0.31 {} left out from where {} continued in another repo: {} log doesn't name the new folder, so .traceignore can't be checked",
+                chats(n), are(n), if n == 1 { "it was" } else { "they were" }, their(n)
+            ));
+        }
+        lines
+    }
 }
 
 #[derive(Debug, Default)]
@@ -73,6 +127,7 @@ pub(crate) struct Collected {
     pub waiting: usize,
     pub errors: Vec<PollSourceError>,
     pub closed: Vec<ClosedFolder>,
+    pub without_folder: WithoutFolder,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,7 +158,10 @@ struct Pass {
     errors: Vec<PollSourceError>,
     stopped: BTreeMap<String, Option<String>>,
     closed: BTreeMap<String, Vec<HeldChat>>,
+    without_folder: BTreeMap<String, WithoutFolder>,
     still_written: BTreeMap<String, usize>,
+    closed_logs: ClosedLogs,
+    home: PathBuf,
     older_chats: OlderChats,
     moved: bool,
 }
@@ -193,6 +251,7 @@ struct Piece {
     stopped_at: Option<Option<String>>,
     closed: Vec<HeldChat>,
     too_old: HashSet<String>,
+    without_folder: WithoutFolder,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -289,6 +348,7 @@ impl Collecting<'_> {
         let mut finished = BTreeSet::new();
         address_waiting(cfg, self.state_dir, collector)?;
         let mut held: Vec<HeldChat>;
+        let mut places: Vec<ClosedFolder>;
         let mut done = 0;
         loop {
             let mut pass = Pass {
@@ -318,6 +378,8 @@ impl Collecting<'_> {
             let more = waiting > 0 || pass.has_unfinished;
             total.events += pass.events;
             total.errors = pass.errors;
+            total.errors.extend(pass.closed_logs.errors());
+            places = pass.closed_logs.by_command(self.state_dir, &pass.home);
             total.waiting = pass.still_written.values().sum();
             let mut stopped = BTreeMap::<_, usize>::new();
             for repo in pass.stopped.into_values() {
@@ -327,6 +389,11 @@ impl Collecting<'_> {
             let stopped = stopped.map(|(repo, sessions)| StoppedAt { repo, sessions });
             save_for_status(self.state_dir, STOPS_FILE, &stopped.collect::<Vec<_>>());
             held = pass.closed.into_values().flatten().collect();
+            total.without_folder = WithoutFolder::default();
+            for log in pass.without_folder.values() {
+                total.without_folder.no_folder += log.no_folder;
+                total.without_folder.new_folder_not_named += log.new_folder_not_named;
+            }
             logs.extend(pass.logs);
             if !(more && pass.moved) {
                 break;
@@ -359,10 +426,12 @@ impl Collecting<'_> {
         held.extend(amp.closed.values().flatten().cloned());
         let is_ruled_out = |c: &HeldChat| c.is_ruled_out;
         let (left_out, closed): (Vec<_>, Vec<_>) = held.into_iter().partition(is_ruled_out);
-        total.closed = count_by_folder(self.state_dir, &closed);
+        places.extend(count_by_folder(self.state_dir, &closed));
+        total.closed = places;
         save_for_status(self.state_dir, CLOSED_FILE, &total.closed);
         save_for_status(self.state_dir, LEFT_OUT_FILE, &count_by_rules(&left_out));
         save_for_status(self.state_dir, ERRORS_FILE, &total.errors);
+        save_for_status(self.state_dir, WITHOUT_FOLDER_FILE, &[total.without_folder]);
         Ok(total)
     }
 
@@ -499,7 +568,21 @@ impl Collecting<'_> {
         if pass.look_again.is_some_and(|at| is_over || began < at) {
             return;
         }
-        pass.line_up(readable_logs(cfg, self.ignore));
+        let places = build_discovery_config(
+            &cfg.workspace_roots,
+            &[],
+            &cfg.harness_dirs,
+            &BTreeMap::new(),
+        );
+        let found = discover_all(&places);
+        pass.closed_logs.look_for_places(&found, self.ignore);
+        pass.home = places.home_dir;
+        let mut sources = found.sources;
+        sources.retain(|src| {
+            src.tier != AdapterTier::Tier3UnsupportedPassive
+                && !self.ignore.is_ignored(&src.path.to_string_lossy())
+        });
+        pass.line_up(sources);
         // why: looking through very many logs takes long itself, and may cost a twentieth of the time
         let pause = LOOK_AGAIN_AFTER.max(began.elapsed() * 20);
         pass.look_again = Some(Instant::now() + pause);
@@ -540,6 +623,7 @@ impl Collecting<'_> {
             let is_reported = pass.errors.len() < errors;
             pass.stopped.remove(&src.source_id);
             pass.closed.remove(&src.source_id);
+            pass.without_folder.remove(&src.source_id);
             let reading = Instant::now();
             let read = self.read_piece(cfg, collector, src, adapter.as_ref());
             pass.count_time(has_changed, reading.elapsed());
@@ -555,6 +639,10 @@ impl Collecting<'_> {
                     if !piece.closed.is_empty() {
                         pass.closed.insert(src.source_id.clone(), piece.closed);
                     }
+                    if piece.without_folder != WithoutFolder::default() {
+                        pass.without_folder
+                            .insert(src.source_id.clone(), piece.without_folder);
+                    }
                     if let Some(repo) = piece.stopped_at {
                         pass.stopped.insert(src.source_id.clone(), repo);
                     }
@@ -569,6 +657,9 @@ impl Collecting<'_> {
                     } else {
                         pass.put_back(has_changed, next);
                     }
+                }
+                Err(Stop::ThisLog(_)) if pass.closed_logs.add_files_of(src) => {
+                    pass.finished.insert(next.src.source_id);
                 }
                 Err(Stop::ThisLog(error)) => {
                     if !is_reported {
@@ -665,6 +756,7 @@ impl Collecting<'_> {
             out.fill_unknown_repos(&from_start);
         }
         let border = allowed.and_then(|a| out.left_allowed_repos_for(a).cloned());
+        let without_folder = WithoutFolder::of(&out);
         let newly_closed = out.held_chats();
         let is_at_closed_folder = !found_events && out.has_been_where_it_is_held();
         out.hold_back(src, allowed);
@@ -676,6 +768,7 @@ impl Collecting<'_> {
                 is_held_back: true,
                 stopped_at: border,
                 closed: closed.missing(),
+                without_folder,
                 ..Piece::default()
             });
         }
@@ -888,6 +981,7 @@ fn count_by_folder(state_dir: &Path, closed: &[HeldChat]) -> Vec<ClosedFolder> {
             to_open: command_to_open(&folder, state_dir),
             folder,
             chats: chats.len(),
+            ..ClosedFolder::default()
         })
         .collect();
     counted.sort_by_key(|f| Reverse(f.chats));
@@ -1032,6 +1126,9 @@ pub(crate) fn missing_from_archive(
     now_ms: i64,
 ) -> Vec<String> {
     let mut lines = describe_closed(closed);
+    // why: each of these is a poll error too, and is named above already
+    let named: usize = closed.iter().map(|c| c.folders + c.files).sum();
+    let unread_files = unread_files.saturating_sub(named);
     if unread_files > 0 {
         let files = if unread_files == 1 { "file" } else { "files" };
         lines.push(format!(
@@ -1105,13 +1202,18 @@ pub(crate) fn printable(path: &str) -> String {
 
 fn describe_closed(closed: &[ClosedFolder]) -> Vec<String> {
     let mut lines = Vec::new();
-    for ClosedFolder {
-        folder,
-        chats,
-        to_open,
-    } in closed.iter().take(5)
-    {
+    for closed in closed.iter().take(5) {
+        let ClosedFolder {
+            folder,
+            chats,
+            to_open,
+            ..
+        } = closed;
         let shown = printable(folder);
+        if closed.is_place_of_logs() {
+            lines.extend(describe_place(closed, &shown));
+            continue;
+        }
         let (are, them, stay) = if *chats == 1 {
             ("chat is", "it", "this chat stays")
         } else {
@@ -1137,7 +1239,8 @@ fn describe_closed(closed: &[ClosedFolder]) -> Vec<String> {
         ));
     }
     if !closed.is_empty() {
-        let is_one = closed.iter().map(|f| f.chats).sum::<usize>() == 1;
+        let is_one = closed.iter().map(|f| f.chats).sum::<usize>() == 1
+            && !closed.iter().any(ClosedFolder::is_place_of_logs);
         let them = if is_one { "it" } else { "them" };
         lines.push(format!(
             "  after that, the next run or the watcher saves {them} by itself"
@@ -1167,6 +1270,7 @@ fn command_to_open(_folder: &str, _own_dir: &Path) -> Option<String> {
 const CLOSED_FILE: &str = "closed-folders.json";
 const ERRORS_FILE: &str = "last-poll-errors.json";
 const STOPS_FILE: &str = "allowlist-stops.json";
+const WITHOUT_FOLDER_FILE: &str = "chats-without-folder.json";
 const LEFT_OUT_FILE: &str = "traceignore-left-out.json";
 
 pub(crate) fn save_for_status<T: Serialize>(state_dir: &Path, file: &str, items: &[T]) {
@@ -1198,6 +1302,11 @@ pub(crate) fn load_last_poll_errors(state_dir: &Path) -> Vec<PollSourceError> {
 
 pub(crate) fn load_left_out(state_dir: &Path) -> Vec<LeftOut> {
     load_for_status(state_dir, LEFT_OUT_FILE)
+}
+
+pub(crate) fn load_without_folder(state_dir: &Path) -> WithoutFolder {
+    let mut saved = load_for_status(state_dir, WITHOUT_FOLDER_FILE);
+    saved.pop().unwrap_or_default()
 }
 
 pub(crate) fn load_closed_folders(state_dir: &Path) -> Vec<ClosedFolder> {
@@ -1354,13 +1463,29 @@ mod tests {
         let one = describe_closed(&[ClosedFolder {
             folder: "/gone/a".into(),
             chats: 1,
-            to_open: None,
+            ..ClosedFolder::default()
         }]);
         assert!(one[0].ends_with("whether a .traceignore in there leaves it out"));
         assert!(one[1].ends_with("so this chat stays out until it can"));
         assert!(one[2].ends_with("the watcher saves it by itself"));
         let nothing = missing_from_archive(&QueueStatus::default(), 0, &[], 0);
         assert_eq!(nothing, ["everything read so far is in the archive"]);
+    }
+
+    #[test]
+    fn chats_without_a_folder_are_counted_with_their_own_reason() {
+        let some = WithoutFolder {
+            no_folder: 12,
+            new_folder_not_named: 1,
+        };
+        assert_eq!(
+            some.describe(),
+            [
+                "12 chats of Codex 0.21 or older are left out: their log names no folder, so .traceignore can't be checked",
+                "1 chat of Codex 0.30 or 0.31 is left out from where it was continued in another repo: its log doesn't name the new folder, so .traceignore can't be checked",
+            ]
+        );
+        assert!(WithoutFolder::default().describe().is_empty());
     }
 
     #[test]

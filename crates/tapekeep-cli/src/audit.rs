@@ -577,7 +577,17 @@ pub fn run_local_audit_at(
     let claude_dir = claude_dir.unwrap_or_else(|| dcfg.home_dir.join(".claude"));
     let retention_days = claude_retention_days.or_else(|| days_that_claude_keeps(&claude_dir));
 
-    let mut unsupported_notes = Vec::new();
+    let mut unsupported_notes: Vec<_> = report
+        .closed
+        .iter()
+        .map(|c| {
+            format!(
+                "{}: Tapekeep may not open {}",
+                c.harness.as_str(),
+                c.path.display()
+            )
+        })
+        .collect();
     let mut eligible: Vec<DiscoveredSource> = Vec::new();
     for src in report.sources {
         if src.tier == AdapterTier::Tier3UnsupportedPassive {
@@ -945,7 +955,7 @@ pub fn format_audit_report(r: &AuditReport) -> String {
     }
 
     if !r.unsupported_notes.is_empty() {
-        out.push_str("\nHonest Unsupported Passive Sources:\n");
+        out.push_str("\nNot In This Report:\n");
         for n in &r.unsupported_notes {
             out.push_str(&format!("  - {n}\n"));
         }

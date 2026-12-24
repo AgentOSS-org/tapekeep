@@ -203,6 +203,9 @@ pub struct ResolvedRepo {
 }
 
 const RULED_OUT: &str = "excluded by .traceignore: ";
+pub const NO_FOLDER: &str = "excluded because its log names no folder";
+pub const UNCLEAR_FOLDER: &str =
+    "excluded because it went on in a folder that its log does not name";
 const CLOSED: &str = "excluded because this may not be opened: ";
 
 // why: a folder we may not enter can hold a `.traceignore`, so its chats stay out until we can look
@@ -215,7 +218,11 @@ pub fn rule_file_and_folder(repo_slug: Option<&str>) -> Option<(&str, &str)> {
 }
 
 pub fn is_left_out(repo_slug: Option<&str>) -> bool {
-    repo_slug.is_some_and(|slug| slug.starts_with(RULED_OUT) || slug.starts_with(CLOSED))
+    repo_slug.is_some_and(|slug| {
+        slug.starts_with(RULED_OUT)
+            || slug.starts_with(CLOSED)
+            || [NO_FOLDER, UNCLEAR_FOLDER].contains(&slug)
+    })
 }
 
 pub fn is_left_out_by_rule(folder: &Path, file: &Path) -> bool {
@@ -230,8 +237,11 @@ pub fn is_left_out_as_closed(folder: &Path, closed: &Path) -> bool {
 
 pub fn is_still_closed(path: &Path) -> bool {
     std::fs::symlink_metadata(path.join(".traceignore")).is_err_and(|e| is_denied(&e))
-        || (path.ends_with(".traceignore")
-            && matches!(open_regular_path(path, u64::MAX), Err(SafeFsError::Io(_, e)) if is_denied(&e)))
+        || (path.ends_with(".traceignore") && is_closed_file(path))
+}
+
+pub(crate) fn is_closed_file(path: &Path) -> bool {
+    matches!(open_regular_path(path, u64::MAX), Err(SafeFsError::Io(_, e)) if is_denied(&e))
 }
 
 // why: a rule above a closed folder may leave its chats out already, and then opening it helps nobody
@@ -243,7 +253,7 @@ pub fn is_left_out_from_above(closed: &Path) -> bool {
     rule_file_and_folder(why_left_out(folder).as_deref()).is_some()
 }
 
-fn is_denied(error: &std::io::Error) -> bool {
+pub(crate) fn is_denied(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::PermissionDenied
 }
 
