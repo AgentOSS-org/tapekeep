@@ -1,0 +1,13 @@
+name: CLA
+
+# The shared check passes maintainers' pull requests and holds everyone else's. It never runs a pull request's code.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  cla:
+    uses: AgentOSS-org/.github/.github/workflows/cla-reusable.yml@main
