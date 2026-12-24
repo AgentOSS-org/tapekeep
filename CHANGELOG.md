@@ -8,7 +8,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ### Fixed
 
-- `cargo install tapekeep-cli` and `cargo install tapekeep-server` get the newest version again. 1.0.3 of these two is missing on crates.io, because the command-line program could not be built from its package there.
+- `cargo install tapekeep-cli` and `cargo install tapekeep-server` get the newest version again. 1.0.3 of these two is missing on crates.io, because the command-line program could not be built from its package there. Each version now also takes only its own parts, so a half-finished release no longer breaks `cargo install` of the version before.
 
 ## [1.0.3] - 2026-12-24
 
