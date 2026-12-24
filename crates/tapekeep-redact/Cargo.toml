@@ -8,7 +8,7 @@ categories.workspace = true
 keywords.workspace = true
 readme.workspace = true
 homepage.workspace = true
-description.workspace = true
+description = "Redaction rules used by Tapekeep. Internal part of Tapekeep: the API can change in any release. To use Tapekeep, install tapekeep-cli."
 
 [dependencies]
 aho-corasick = "1.1.5"

@@ -8,7 +8,7 @@ categories.workspace = true
 keywords.workspace = true
 readme.workspace = true
 homepage.workspace = true
-description.workspace = true
+description = "Export formats used by Tapekeep. Internal part of Tapekeep: the API can change in any release. To use Tapekeep, install tapekeep-cli."
 
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }

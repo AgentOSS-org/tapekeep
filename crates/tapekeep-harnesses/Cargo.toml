@@ -8,7 +8,7 @@ categories.workspace = true
 keywords.workspace = true
 readme.workspace = true
 homepage.workspace = true
-description.workspace = true
+description = "Readers for the session logs of AI coding tools, used by Tapekeep. Internal part of Tapekeep: the API can change in any release. To use Tapekeep, install tapekeep-cli."
 
 [dependencies]
 chrono = { version = "0.4.46", features = ["serde"] }
