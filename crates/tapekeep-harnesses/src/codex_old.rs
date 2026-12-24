@@ -71,7 +71,7 @@ impl OldLog {
 
     // why: the lines are read as if a newer version had written them
     pub fn modernise(&mut self, mut line: Value) -> Value {
-        if line.get("payload").is_some() {
+        if !line.is_object() || line.get("payload").is_some() {
             return line;
         }
         if line.get("record_type").is_some() {

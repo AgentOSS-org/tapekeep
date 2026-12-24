@@ -777,7 +777,7 @@ impl<'a> Collected<'a> {
         model: Option<String>,
         [input, output, cache_read, cache_write]: Totals,
     ) {
-        if input + output + cache_read + cache_write == 0 {
+        if [input, output, cache_read, cache_write] == [0; 4] {
             return;
         }
         let at = at.unwrap_or_else(Utc::now);
@@ -801,7 +801,10 @@ impl<'a> Collected<'a> {
             usage: Some(UsageRecord {
                 dedup_key: format!("goose:{session_uid}:{key}"),
                 // why: Goose counts cached tokens as part of the input
-                input_tokens: (input - cache_read - cache_write).max(0),
+                input_tokens: input
+                    .saturating_sub(cache_read)
+                    .saturating_sub(cache_write)
+                    .max(0),
                 output_tokens: output,
                 cache_read_tokens: cache_read,
                 cache_write_tokens: cache_write,
@@ -1303,6 +1306,19 @@ pub(crate) mod tests {
         };
         let names = tool_requests(&msg.content);
         Collected::new("fuzz").push_message(&SessionInfo::default(), &msg, &names);
+    }
+
+    #[test]
+    fn token_counts_too_large_to_add_up_are_read() {
+        let fx = Fixture::new();
+        fx.usage(1, [i64::MAX; 4], None);
+        fx.usage(2, [0, 0, i64::MAX, i64::MAX], None);
+        let outputs = fx.read_all("sessions.db", &mut None);
+        let read = outputs.iter().flat_map(|o| &o.events);
+        let read: Vec<_> = read.filter_map(|e| e.usage.as_ref()).collect();
+        assert_eq!(read.len(), 2);
+        assert!(read.iter().all(|u| u.input_tokens == 0));
+        assert!(read.iter().all(|u| u.cache_read_tokens == i64::MAX));
     }
 
     #[test]

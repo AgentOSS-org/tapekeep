@@ -396,11 +396,11 @@ impl CodexRolloutState {
         }
         let prev = &self.totals;
         let added = CodexTokenTotals {
-            input: (cur.input - prev.input).max(0),
-            cached_input: (cur.cached_input - prev.cached_input).max(0),
-            cache_write: (cur.cache_write - prev.cache_write).max(0),
-            output: (cur.output - prev.output).max(0),
-            reasoning: (cur.reasoning - prev.reasoning).max(0),
+            input: cur.input.saturating_sub(prev.input).max(0),
+            cached_input: cur.cached_input.saturating_sub(prev.cached_input).max(0),
+            cache_write: cur.cache_write.saturating_sub(prev.cache_write).max(0),
+            output: cur.output.saturating_sub(prev.output).max(0),
+            reasoning: cur.reasoning.saturating_sub(prev.reasoning).max(0),
         };
         if added == CodexTokenTotals::default() {
             return None;
@@ -642,7 +642,11 @@ pub fn parse_codex_line(
                         total.input, total.output, total.reasoning
                     ),
                     // why: Codex counts tokens read from and written to a cache as input too, other tools keep them apart
-                    input_tokens: (added.input - added.cached_input - added.cache_write).max(0),
+                    input_tokens: added
+                        .input
+                        .saturating_sub(added.cached_input)
+                        .saturating_sub(added.cache_write)
+                        .max(0),
                     output_tokens: added.output,
                     cache_read_tokens: added.cached_input,
                     cache_write_tokens: added.cache_write,
@@ -1223,7 +1227,7 @@ pub(crate) fn extract_generic_usage(u: &Value, dedup_key: &str) -> Option<UsageR
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(0);
-    if input + output + cache_read + cache_write + reasoning == 0 {
+    if [input, output, cache_read, cache_write, reasoning] == [0; 5] {
         return None;
     }
     Some(UsageRecord {
@@ -1399,6 +1403,57 @@ mod fuzz_tests {
             let _ = parse_pi_line("fuzz", "s1", i as i64, &mutated, t, None);
             crate::goose::tests::parse_anything(&mutated);
         }
+    }
+
+    // why: every input here once stopped a reader; `bash fuzz/run.sh <target>` looks for more
+    #[test]
+    fn inputs_that_stopped_a_reader_are_read() {
+        const MOST: i64 = i64::MAX;
+        const LEAST: i64 = i64::MIN;
+        let codex = |counts: Value| {
+            let info = json!({"total_token_usage": counts});
+            json!({"type": "event_msg", "payload": {"type": "token_count", "info": info}})
+                .to_string()
+        };
+        let t = DateTime::UNIX_EPOCH;
+        let mut state = CodexRolloutState::default();
+        let mut used = |line: &str| {
+            let read = parse_codex_line("fuzz", "s1", 1, line, t, &mut state, |_| None);
+            read.unwrap().events[0].usage.clone()
+        };
+        used(&codex(json!({"input_tokens": LEAST, "output_tokens": 1})));
+        let most = used(&codex(json!({"input_tokens": MOST, "output_tokens": 1})));
+        assert_eq!(most.unwrap().input_tokens, MOST);
+        used(&codex(json!({
+            "input_tokens": MOST, "cached_input_tokens": MOST, "cache_write_input_tokens": MOST,
+        })));
+
+        let all = json!({"input_tokens": MOST, "output_tokens": MOST, "cached_tokens": MOST,
+            "input_tokens_details": {"cached_tokens": MOST}});
+        let line = json!({"role": "assistant", "content": "x", "usage": all});
+        let mut generic = crate::json_lines::JsonLines::new("fuzz", None);
+        generic.add_line(line.to_string().as_bytes());
+        let usage = generic.take().1.remove(0).usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.cache_read_tokens), (0, MOST));
+
+        let mut old = CodexRolloutState {
+            old_form: Some(OldLog::default()),
+            ..CodexRolloutState::default()
+        };
+        for line in ["\"x\"", "[1]", "7", "true", "null"] {
+            let read = parse_codex_line("fuzz", "s1", 1, line, t, &mut old, |_| None);
+            assert_eq!(read.unwrap().events[0].event_kind, EventKind::Meta);
+        }
+
+        for raw in [
+            json!({"workspaceIdentifier": {"uri": {"scheme": "file", "path": "\u{e9}:"}}}),
+            json!({"tokenCount": {"inputTokens": MOST, "outputTokens": MOST}}),
+        ] {
+            crate::cursor::tests::parse_anything(&raw.to_string());
+        }
+        let tokens = json!({"input": MOST, "tool": MOST});
+        let chat = json!({"messages": [{"type": "gemini", "content": "x", "tokens": tokens}]});
+        crate::gemini::tests::parse_anything(&chat.to_string());
     }
 }
 
