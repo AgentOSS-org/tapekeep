@@ -644,25 +644,28 @@ struct Family(Option<u32>);
 
 impl Family {
     fn end(&mut self) {
-        let Some(first) = self.0.take() else {
-            return;
-        };
-        // why: the shell has its own kill, so none is looked for in PATH and none can be missing
-        let mut kill = if cfg!(windows) {
-            let mut kill = std::process::Command::new("taskkill");
-            kill.args(["/T", "/F", "/PID", &first.to_string()]);
-            kill
-        } else {
-            let mut kill = std::process::Command::new("/bin/sh");
-            kill.args(["-c", &format!("kill -s KILL -- -{first}")]);
-            kill
-        };
-        let _ = kill
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Some(first) = self.0.take() {
+            end_family(first, "KILL");
+        }
     }
+}
+
+pub(crate) fn end_family(first: u32, signal: &str) {
+    // why: the shell has its own kill, so none is looked for in PATH and none can be missing
+    let mut kill = if cfg!(windows) {
+        let mut kill = std::process::Command::new("taskkill");
+        kill.args(["/T", "/F", "/PID", &first.to_string()]);
+        kill
+    } else {
+        let mut kill = std::process::Command::new("/bin/sh");
+        kill.args(["-c", &format!("kill -s {signal} -- -{first}")]);
+        kill
+    };
+    let _ = kill
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 impl Drop for Family {

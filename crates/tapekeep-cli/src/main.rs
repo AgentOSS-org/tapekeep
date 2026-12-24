@@ -20,16 +20,17 @@ mod own_server;
 mod prices;
 mod quoting;
 mod save_changes;
+mod self_update;
 mod service_manager;
 mod tables;
 mod uninstall;
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -49,8 +50,8 @@ use collect::{
 use http_body_util::BodyExt;
 use joining::{OldArchive, command_to_leave, may_leave_team, usual_archive, what_goes_to};
 use local_server::{
-    DEFAULT_PORT, INSTALL, Patience, Places, ServiceStart, UP, give_up_on, moved,
-    needs_enable_to_move, service_starts, stop_server_of,
+    DEFAULT_PORT, INSTALL, Places, ServiceStart, Start, UP, moved, needs_enable_to_move,
+    service_starts, stop_server_of,
 };
 use mcp_config::{McpClient, McpEntry, TokenSource, Written, same_server};
 use older_chats::OlderChats;
@@ -72,12 +73,12 @@ use tapekeep_harnesses::{
 use tapekeep_redact::{
     REDACTOR_VERSION, RedactionPolicy, Redactor, TraceIgnore, load_or_create_placeholder_key,
 };
-use tapekeep_schema::own_server::{Life, SERVICE_VARIABLE, life};
+use tapekeep_schema::own_server::STARTED_BY;
 use tapekeep_schema::{
     ApiErrorEnvelope, DAMAGED_ENTRIES_HEADER, E_AUTH_REQUIRED, E_DAMAGED_ENTRIES,
     E_FEEDBACK_DISABLED, E_FORBIDDEN, E_INTERNAL, E_INVALID_INPUT, E_NOT_FOUND,
     E_PROTOCOL_MISMATCH, E_SERVER_UNREACHABLE, E_USAGE, FeedbackCategory, HarnessKind,
-    PROTOCOL_HEADER, PROTOCOL_VERSION, UPGRADE_NOTICE, new_ulid,
+    PROTOCOL_HEADER, PROTOCOL_VERSION, new_ulid,
 };
 use tapekeep_spool::{Limits, OverflowPolicy, Queue, QueueStatus};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -523,6 +524,22 @@ enum Command {
         shell: String,
     },
     #[command(
+        about = "Install the newest signed release and restart the local archive (looks only when you run it, or once a day after --auto on)"
+    )]
+    Update {
+        #[arg(long, help = "Only say whether there is a newer version")]
+        check: bool,
+        #[arg(
+            long,
+            value_name = "on|off",
+            conflicts_with = "check",
+            help = "Let the background service look once a day and update by itself (default: off)"
+        )]
+        auto: Option<self_update::Auto>,
+        #[arg(long, hide = true)]
+        in_service: bool,
+    },
+    #[command(
         about = "Remove installed binaries, completions, and service units (preserves archive data unless --purge-data)"
     )]
     Uninstall {
@@ -691,6 +708,8 @@ struct ClientConfig {
     #[serde(default)]
     feedback_url: Option<String>,
     #[serde(default)]
+    auto_update: bool,
+    #[serde(default)]
     amp_chats: Option<bool>,
     #[serde(default)]
     amp_program: Option<PathBuf>,
@@ -718,6 +737,7 @@ impl Default for ClientConfig {
             harness_dirs: BTreeMap::new(),
             feedback_enabled: false,
             feedback_url: None,
+            auto_update: false,
             amp_chats: None,
             amp_program: None,
         }
@@ -2598,6 +2618,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             let stopped_services = stop_user_services(&config_dir);
             let unreached = unreached_services(&config_dir);
             let stopped_pid = stop_local_server(&config_dir, &state_dir).await?;
+            self_update::forget_stopped_server(&state_dir);
             if !unreached.is_empty() {
                 eprintln!("{}", service_manager::GOES_ON);
                 eprintln!("{}", when_they_start_again(&unreached));
@@ -2626,6 +2647,23 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 }
             }
             Ok(())
+        }
+
+        Command::Update {
+            check,
+            auto,
+            in_service,
+        } => {
+            let update = self_update::Update {
+                config_dir: &config_dir,
+                state_dir: &state_dir,
+                json: json_mode,
+                in_service,
+            };
+            match auto {
+                Some(auto) => update.set_auto(auto),
+                None => update.run(check).await,
+            }
         }
 
         Command::Uninstall {
@@ -3025,6 +3063,7 @@ async fn run_legacy_commands(
         | Command::Doctor { .. }
         | Command::Completions { .. }
         | Command::Uninstall { .. }
+        | Command::Update { .. }
         | Command::Search { .. }
         | Command::Show { .. }
         | Command::Failures { .. }
@@ -3314,6 +3353,7 @@ async fn run_legacy_commands(
                 if cfg.amp_chats.is_none() && amp::ready().is_some() {
                     eprintln!("tapekeep watch: Amp: {}", amp::NOT_ANSWERED);
                 }
+                let mut updates = self_update::Watcher::new(&config_dir, &state_dir);
                 collecting
                     .keep_watching(
                         &mut cfg,
@@ -3331,9 +3371,11 @@ async fn run_legacy_commands(
                             if let Some(serving) = &otlp_task {
                                 serving.take_over(capture_settings(cfg));
                             }
+                            updates.go_on(cfg)
                         },
                     )
                     .await?;
+                updates.restart_service_if_updated();
                 eprintln!("tapekeep watch: shutting down cleanly");
             }
             if let Some(serving) = otlp_task {
@@ -3391,6 +3433,7 @@ async fn run_legacy_commands(
                 let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
             }
             let only_up = lock_the_start(&state_dir)?;
+            self_update::forget_stopped_server(&state_dir);
             let daemon_bin = resolve_tapekeepd_bin(tapekeepd);
             let user_name = system_user_name();
             // why: after a question that got no answer, nobody sits there to answer another one
@@ -3516,82 +3559,14 @@ async fn run_legacy_commands(
 
             let log_path = state_dir.join("tapekeepd.log");
             let mut spawned_pid: Option<u32> = None;
-
             if !is_up {
-                let log_file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                    .with_context(|| format!("open {}", log_path.display()))?;
-                let mut log_start = log_file.metadata()?.len();
-                let spawn = || {
-                    let mut daemon = ProcessCommand::new(&daemon_bin);
-                    outlive_ctrl_c(&mut daemon);
-                    daemon
-                        .arg("--db")
-                        .arg(&db_path)
-                        .args(["serve", "--listen", &format!("127.0.0.1:{port}")])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::from(log_file.try_clone()?))
-                        .stderr(Stdio::from(log_file.try_clone()?))
-                        .spawn()
-                        .with_context(|| format!("spawn {}", daemon_bin.display()))
+                let start = Start {
+                    places: &places,
+                    daemon_bin: &daemon_bin,
+                    log_path: &log_path,
+                    port,
                 };
-                let mut child = spawn()?;
-
-                let mut patience = Patience::new();
-                let mut upgrading = false;
-                loop {
-                    let has_ended = child.try_wait()?.is_some();
-                    if let Some(own) = places.running(&http).await
-                        && own.is_on(port)
-                    {
-                        spawned_pid = Some(own.pid);
-                        break;
-                    }
-                    // why: an interrupted `up` can leave a server that was still starting until now
-                    if has_ended && life(&db_path) == Life::Running {
-                        if let Some(old) = places.move_to(&http, port).await? {
-                            first_run::tell(&moved(old, port));
-                            log_start = log_file.metadata()?.len();
-                            child = spawn()?;
-                            patience = Patience::new();
-                        }
-                        continue;
-                    }
-                    let said = log_since(&log_path, log_start);
-                    if !upgrading
-                        && let Some(notice) = said.lines().find(|l| l.starts_with(UPGRADE_NOTICE))
-                    {
-                        first_run::say(notice);
-                        upgrading = true;
-                    }
-                    // why: a big archive is copied before its upgrade, which takes minutes
-                    let given_up =
-                        has_ended || (!upgrading && patience.is_over(&http, &db_path, port).await);
-                    if given_up && upgrading {
-                        bail!("the archive was not upgraded:\n{}", said.trim());
-                    }
-                    if given_up {
-                        if !has_ended {
-                            give_up_on(&mut child);
-                        }
-                        let said = match said.trim() {
-                            "" => format!("It wrote nothing to {}.", log_path.display()),
-                            said => said.into(),
-                        };
-                        let what = if has_ended {
-                            "did not start correctly"
-                        } else {
-                            "was stopped, because it did not answer"
-                        };
-                        bail!("the local server {what} on {local_url}\n{said}");
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                if upgrading {
-                    first_run::say("The archive is upgraded.");
-                }
+                spawned_pid = Some(start.run(&http).await?);
             }
             drop(only_up);
             let page = format!("{local_url}/login");
@@ -3769,6 +3744,7 @@ async fn run_legacy_commands(
                         interval_secs.max(1)
                     );
                 }
+                let mut updates = self_update::Watcher::new(&config_dir, &state_dir);
                 collecting
                     .keep_watching(
                         &mut cfg,
@@ -3786,6 +3762,7 @@ async fn run_legacy_commands(
                             if let Some((_, serving)) = &otlp_task {
                                 serving.take_over(capture_settings(cfg));
                             }
+                            updates.go_on(cfg)
                         },
                     )
                     .await?;
@@ -4935,7 +4912,7 @@ struct ServiceInstallOutcome {
 
 fn render_systemd_watch_unit(tapekeep_exe: &Path, config_dir: &Path, state_dir: &Path) -> String {
     format!(
-        "[Unit]\nDescription=Tapekeep Passive AI Coding Harness Trace Collector\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={} --config-dir {} --state-dir {} watch\nRestart=on-failure\nRestartSec=5\nIOSchedulingClass=idle\nMemoryMax=128M\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Tapekeep Passive AI Coding Harness Trace Collector\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment={STARTED_BY}=service\nExecStart={} --config-dir {} --state-dir {} watch\nRestart=on-failure\nRestartSec=5\nIOSchedulingClass=idle\nMemoryMax=128M\n\n[Install]\nWantedBy=default.target\n",
         systemd_program(tapekeep_exe),
         systemd_word(config_dir),
         systemd_word(state_dir)
@@ -4944,7 +4921,7 @@ fn render_systemd_watch_unit(tapekeep_exe: &Path, config_dir: &Path, state_dir: 
 
 fn render_systemd_daemon_unit(tapekeepd_exe: &Path, db_path: &Path, port: u16) -> String {
     format!(
-        "[Unit]\nDescription=Tapekeep Local Loopback Archive Server\nAfter=network.target\n\n[Service]\nType=simple\nEnvironment={SERVICE_VARIABLE}=1\nExecStart={} --db {} serve --listen 127.0.0.1:{}\nRestart=on-failure\nRestartSec=3\nMemoryMax=512M\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Tapekeep Local Loopback Archive Server\nAfter=network.target\n\n[Service]\nType=simple\nEnvironment={STARTED_BY}=service\nExecStart={} --db {} serve --listen 127.0.0.1:{}\nRestart=on-failure\nRestartSec=3\nMemoryMax=512M\n\n[Install]\nWantedBy=default.target\n",
         systemd_program(tapekeepd_exe),
         systemd_word(db_path),
         port
@@ -4958,6 +4935,7 @@ fn render_launchd_watch_plist(tapekeep_exe: &Path, config_dir: &Path, state_dir:
 <plist version="1.0"><dict>
   <key>Label</key><string>org.agentoss.tapekeep.watch</string>
   <key>ProgramArguments</key><array>{}<string>--config-dir</string>{}<string>--state-dir</string>{}<string>watch</string></array>
+  <key>EnvironmentVariables</key><dict><key>{STARTED_BY}</key><string>service</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Background</string>
@@ -4976,7 +4954,7 @@ fn render_launchd_daemon_plist(tapekeepd_exe: &Path, db_path: &Path, port: u16) 
 <plist version="1.0"><dict>
   <key>Label</key><string>org.agentoss.tapekeep.daemon</string>
   <key>ProgramArguments</key><array>{}<string>--db</string>{}<string>serve</string><string>--listen</string><string>127.0.0.1:{}</string></array>
-  <key>EnvironmentVariables</key><dict><key>{SERVICE_VARIABLE}</key><string>1</string></dict>
+  <key>EnvironmentVariables</key><dict><key>{STARTED_BY}</key><string>service</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Background</string>

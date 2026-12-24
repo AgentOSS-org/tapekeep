@@ -522,7 +522,7 @@ impl Collecting<'_> {
         limits: Limits,
         every: Duration,
         (mut collector, mut amp): (Option<Collector>, AmpServer),
-        mut refresh: impl FnMut(&mut ClientConfig),
+        mut refresh: impl FnMut(&mut ClientConfig) -> bool,
     ) -> std::result::Result<(), CliError> {
         let installed = Installed::now();
         amp.is_watching = true;
@@ -530,7 +530,9 @@ impl Collecting<'_> {
         let mut shutdown = std::pin::pin!(amp::told_to_stop());
         let mut said = String::new();
         loop {
-            refresh(cfg);
+            if !refresh(cfg) {
+                return Ok(());
+            }
             let round = async {
                 if collector.is_none() {
                     collector = self.start(limits).await?;

@@ -62,6 +62,8 @@ Use the URL and sign-in details printed in your terminal. Search for `SQLITE_BUS
 
 **Ctrl+C** stops recording. `tapekeep down` stops the server. Your archive stays on disk.
 
+`tapekeep update` installs the newest signed version and starts the server again.
+
 ### Top gotchas
 
 - Redaction can miss secrets. Review sessions before sharing.

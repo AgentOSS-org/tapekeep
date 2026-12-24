@@ -3,6 +3,8 @@ param(
   [string]$Version = "latest",
   [string]$BinDir = "$env:LOCALAPPDATA\tapekeep\bin",
   [switch]$NoRunDemo,
+  [switch]$PrintLatest,
+  [string]$UpdateTo,
   [switch]$Uninstall,
   [switch]$PurgeData
 )
@@ -17,7 +19,8 @@ $AllowedSigners = @'
 release@agentoss.org namespaces="agentoss-release" ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBMrdSYLBZWaQgO4WOl00abt04bTMEe2we2Z8uOQH/rYv/XVSTiK42z2TlhLn3ZYpcekBecAFqTJuVkOJ5JvOvLU=
 release@agentoss.org namespaces="agentoss-release" ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBPgbvJxlLB1rXyDaTJ2s2CBWQrOzMBv7tqCkdUP9Eo9whoEuFv6HIR+iTS2xruaj7oGCwD0fZz81Mxs/HSFnjiM=
 '@
-$WindowsBins = @("tapekeep.exe", "tapekeepd.exe")
+# why: tapekeep.exe goes last, so an update that is stopped in between still counts as not done and runs again
+$WindowsBins = @("tapekeepd.exe", "tapekeep.exe")
 
 $Receipt = Join-Path $BinDir ".$Slug-receipt"
 
@@ -50,6 +53,42 @@ function Assert-NotRunning {
     } catch {
       throw "$path is in use. Close the window running '$Slug up' or '$Slug watch', run '$Slug down', then try again. ($($_.Exception.Message))"
     }
+  }
+}
+
+function Remove-Replaced {
+  foreach ($b in $WindowsBins) {
+    foreach ($file in @(Get-ChildItem -Force -File -LiteralPath $BinDir -ErrorAction SilentlyContinue)) {
+      if ($file.Name -like ".$b.old-*" -or $file.Name -eq ".$b.new") {
+        Remove-Item -Force -LiteralPath $file.FullName -ErrorAction SilentlyContinue
+      }
+    }
+  }
+  Remove-Item -Force -LiteralPath "$Receipt.new" -ErrorAction SilentlyContinue
+}
+
+# why: a receipt that is cut off half-way would make our own programs look like somebody else's
+function Write-Receipt([string[]]$Lines) {
+  $dest = Join-Path (Resolve-Path -LiteralPath $BinDir).ProviderPath ".$Slug-receipt"
+  Set-Content -LiteralPath "$dest.new" -Value $Lines -Encoding Ascii
+  if (Test-Path -LiteralPath $dest) {
+    [System.IO.File]::Replace("$dest.new", $dest, [NullString]::Value)
+  } else {
+    Move-Item -LiteralPath "$dest.new" -Destination $dest
+  }
+}
+
+# why: Windows cannot overwrite a running program but can rename it, and Replace leaves no moment without one
+function Install-Bin([string]$Source, [string]$Name) {
+  $dir = (Resolve-Path -LiteralPath $BinDir).ProviderPath
+  $dest = Join-Path $dir $Name
+  $new = Join-Path $dir ".$Name.new"
+  Copy-Item -Force -LiteralPath $Source -Destination $new
+  if (Test-Path -LiteralPath $dest) {
+    $old = Join-Path $dir ".$Name.old-$([System.Guid]::NewGuid().ToString("N"))"
+    [System.IO.File]::Replace($new, $dest, $old)
+  } else {
+    Move-Item -LiteralPath $new -Destination $dest
   }
 }
 
@@ -123,13 +162,14 @@ if ($Uninstall) {
       }
     }
   }
+  Remove-Replaced
   if (-not $binsLeft -and (Test-PlainFile $Receipt)) {
     Remove-Item -Force -LiteralPath $Receipt
     if (-not @(Get-ChildItem -Force -LiteralPath $BinDir).Count) { Remove-Item -Force -LiteralPath $BinDir }
   }
   if ($PurgeData) {
     Remove-DataDir (Get-DataDir $env:XDG_CONFIG_HOME ".config") "config.toml" '^client_id = "cli_[0-9A-Za-z]+"' @("redact.toml", "traceignore", "config.toml.new-*")
-    Remove-DataDir (Get-DataDir $env:XDG_STATE_HOME ".local/state") "redact-placeholder.key" '^[0-9a-f]{64}$' @("allowlist-stops.json", "amp-chats*", "client.db*", "closed-folders.json", "collector.lock", "import.lock", "local-archive.db*", "last-poll-errors.json", "older-chats.json", "tapekeepd.log", "tapekeepd.pid", "traceignore-left-out.json", "up.lock")
+    Remove-DataDir (Get-DataDir $env:XDG_STATE_HOME ".local/state") "redact-placeholder.key" '^[0-9a-f]{64}$' @("allowlist-stops.json", "amp-chats*", "client.db*", "closed-folders.json", "collector.lock", "import.lock", "local-archive.db*", "last-update", "last-update-check", "last-poll-errors.json", "older-chats.json", "tapekeepd.log", "tapekeepd.pid", "traceignore-left-out.json", "up.lock", "update.lock")
   } else {
     Write-Host "Left config and archive data in place (pass -PurgeData to remove them)."
   }
@@ -312,7 +352,7 @@ foreach ($b in $WindowsBins) {
     throw "$existing exists and was not installed by install.ps1; move it away or pass -BinDir <dir>."
   }
 }
-Assert-NotRunning
+if (-not $UpdateTo -and -not $PrintLatest) { Assert-NotRunning }
 
 $startNow = $false
 $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("$Slug-" + [System.Guid]::NewGuid().ToString("N"))
@@ -345,8 +385,10 @@ function Verify-SshSig([string]$DataFile, [string]$SigFile, [string]$SignersFile
 try {
   $SignersFile = Join-Path $WorkDir "allowed_signers"
   Set-Content -Path $SignersFile -Value $AllowedSigners -Encoding Ascii
+  if ($UpdateTo -or $PrintLatest) { $NoRunDemo = $true }
   if (Test-PersonIsHere) { Start-Look }
 
+  $doc = $null
   if ($Version -eq "latest") {
     $RelJson = Join-Path $WorkDir "releases.json"
     $RelSig = Join-Path $WorkDir "releases.json.sig"
@@ -356,6 +398,10 @@ try {
     $doc = Get-Content -Raw $RelJson | ConvertFrom-Json
     $Version = $doc.latest
     if (-not $Version) { throw "Signed releases.json missing latest version." }
+    if ($PrintLatest) { return $Version }
+    if ($UpdateTo -and $UpdateTo -ne $Version) {
+      throw "The newest version is now $Version, not $UpdateTo. Run the update again."
+    }
   }
   if (-not $Version.StartsWith("v")) {
     $Version = "v$Version"
@@ -394,6 +440,14 @@ try {
   }
   Write-Tick "checksum" "matches the signed list"
 
+  # why: only the signed list says which files belong to a version, so an old release cannot pass for the new one
+  if ($doc) {
+    $listed = @($doc.releases | ForEach-Object { $_.artifacts } | Where-Object { $_.path -ceq "$Version/$Archive" })
+    if ($listed.Count -ne 1 -or $listed[0].sha256 -ne $ActualSha) {
+      throw "Signed releases.json lists another $Archive for $Version."
+    }
+  }
+
   $UnpackDir = Join-Path $WorkDir "unpack"
   Expand-Archive -Path $ArchiveFile -DestinationPath $UnpackDir -Force
   New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
@@ -413,11 +467,12 @@ try {
   $header = "# $Slug-receipt v1 $Version"
   $pathLine = @($previous | Where-Object { $_ -eq "# path-added" })
   # why: listing old and new digests before the swap keeps every binary provably ours if the install is interrupted
-  Set-Content -LiteralPath $Receipt -Value (@($header) + $previous + $current) -Encoding Ascii
+  Write-Receipt (@($header) + $previous + $current)
   foreach ($b in $WindowsBins) {
-    Copy-Item -Force (Join-Path $UnpackDir $b) (Join-Path $BinDir $b)
+    Install-Bin (Join-Path $UnpackDir $b) $b
   }
 
+  Remove-Replaced
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if (-not $userPath -or ($userPath -split ";" -notcontains $BinDir)) {
     $newPath = if ($userPath) { "$userPath;$BinDir" } else { $BinDir }
@@ -427,7 +482,7 @@ try {
   }
   $pathBefore = $env:Path
   if ($env:Path -split ";" -notcontains $BinDir) { $env:Path = "$env:Path;$BinDir" }
-  Set-Content -LiteralPath $Receipt -Value (@($header) + $pathLine + $current) -Encoding Ascii
+  Write-Receipt (@($header) + $pathLine + $current)
 
   if ($Look.On) {
     $said = "$(& (Join-Path $BinDir "$Slug.exe") --version 2>&1)"

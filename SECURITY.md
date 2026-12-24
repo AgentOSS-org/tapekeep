@@ -34,7 +34,11 @@ Target acknowledgement time is 48 hours.
 - **Zero telemetry and default-OFF feedback:** `tapekeepd` makes zero outbound
   network calls. Optional `send_feedback` on `tapekeep` CLI and MCP is strictly
   OFF by default (`feedback.enabled = false`) and requires explicit human
-  opt-in.
+  opt-in. Tapekeep looks for a new version only when you run `tapekeep update`
+  or turn on `tapekeep update --auto on`, and it sends nothing about you.
+- **Signed, forward-only updates:** `tapekeep update` runs the installer that is
+  built into the program, installs only what the signed `releases.json` lists
+  for a newer version, and never goes back to an older one.
 - **MCP indirect prompt-injection defense:** `/mcp` exposes a read-only surface
   wrapped in per-response random 128-bit nonce fences with delimiter escaping,
   `_meta.taint` tags, hard 16k token ceilings, and HMAC-bound `Mcp-Session-Id`.
