@@ -132,17 +132,57 @@ fn keys(m: &mut Made) -> Vec<(&'static str, String)> {
         ("Figma", ["fig", "d_"], DASHED, 40),
         ("Supabase", ["sb", "p_"], HEX, 40),
         ("Supabase project", ["sb_", "secret_"], DASHED, 31),
+        ("GitHub, installed app", ["gh", "s_"], LETTERS, 24),
+        ("GitHub, renewal", ["gh", "r_"], LETTERS, 36),
+        ("GitHub, classic", ["gh", "p_"], LETTERS, 36),
+        ("GitLab", ["glp", "at-"], DASHED, 26),
+        ("Stripe", ["sk_", "live_"], LETTERS, 24),
+        ("Stripe, test", ["sk_", "test_"], LETTERS, 24),
+        ("Stripe, restricted", ["rk_", "live_"], LETTERS, 24),
+        ("Stripe, restricted test", ["rk_", "test_"], LETTERS, 24),
+        ("Slack, app", ["xap", "p-"], LETTERS, 40),
+        ("Slack, bot", ["xox", "b-"], LETTERS, 40),
+        ("Slack, person", ["xox", "p-"], LETTERS, 40),
+        ("Slack, workspace", ["xox", "a-"], LETTERS, 40),
+        ("Slack, renewal", ["xox", "r-"], LETTERS, 40),
+        ("Slack, session", ["xox", "s-"], LETTERS, 40),
+        ("Slack, export", ["xox", "e-"], LETTERS, 40),
+        ("Slack, older", ["xox", "o-"], LETTERS, 40),
+        (
+            "Slack, webhook",
+            ["hooks.slack", ".com/services/"],
+            LETTERS,
+            40,
+        ),
+        ("Hugging Face", ["h", "f_"], LETTERS, 34),
+        ("Tapekeep, sending", ["tk_", "ing_"], DASHED, 40),
+        ("Tapekeep, reading", ["tk_", "rd_"], DASHED, 40),
+        ("Tapekeep, MCP", ["tk_", "mcp_"], DASHED, 40),
+        ("Tapekeep, export", ["tk_", "exp_"], DASHED, 40),
+        ("Tapekeep, admin", ["tk_", "adm_"], DASHED, 40),
+        ("Google app", ["GOC", "SPX-"], DASHED, 28),
+        ("npm", ["np", "m_"], LETTERS, 36),
+        ("PyPI", ["py", "pi-"], DASHED, 70),
+        ("webhook signature", ["wh", "sec_"], LETTERS, 32),
+        ("DigitalOcean app", ["doo", "_v1_"], HEX, 64),
+        ("DigitalOcean", ["dop", "_v1_"], HEX, 64),
+        ("DigitalOcean renewal", ["dor", "_v1_"], HEX, 64),
     ] {
         all.push((service, key(start, from, len)));
     }
     let sentry = key(["sntr", "ys_"], LETTERS, 120);
     all.push(("Sentry, company", key([&sentry, "_"], LETTERS, 43)));
+    let sendgrid = key(["S", "G."], DASHED, 22);
+    all.push(("SendGrid", key([&sendgrid, "."], DASHED, 43)));
     let id = key(["sgamp_", "user_"], LETTERS, 26);
     all.push(("Amp", key([&id, "_"], HEX, 64)));
     all.push(("Amp short", key(["sga", "mp_"], LETTERS, 40)));
     let session = key(["sk-ant-", "cc-"], LETTERS, 40);
     let session = key([&session, "."], LETTERS, 60);
     all.push(("Claude Code session", key([&session, "."], LETTERS, 43)));
+    let session = key(["sk-ant-", "ccsr-"], LETTERS, 40);
+    let session = key([&session, "."], LETTERS, 60);
+    all.push(("Claude Code session, renewal", session));
     all.push(("sign-in as a JWT", m.jwt()));
     all.push(("Cline sign-in", ["workos:", &m.jwt()].concat()));
     let tail = m.text(HEX, 64);
@@ -173,12 +213,60 @@ fn every_tools_own_keys_are_hidden_wherever_they_stand() {
 }
 
 #[test]
+fn amazons_short_keys_are_hidden_wherever_they_stand() {
+    let r = redactor().unwrap();
+    let mut m = Made(12);
+    for start in [["AK", "IA"], ["AS", "IA"]] {
+        let body = m.text("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16);
+        let key = [&start.concat(), body.as_str()].concat();
+        for (place, shape) in PLACES {
+            let text = shape.replace("{}", &key).replace("~~", "//");
+            assert!(!r.scrub_text(&text, false).text.contains(&body), "{place}");
+        }
+        assert!(!r.scrub_text(&key, false).text.contains(&body));
+    }
+}
+
+#[test]
+fn keys_glued_to_each_other_are_hidden_wherever_they_stand() {
+    let r = redactor().unwrap();
+    let mut m = Made(14);
+    let capitals = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    for (start, letters, length) in [
+        (["AK", "IA"], capitals, 16),
+        (["AS", "IA"], capitals, 16),
+        (["AI", "za"], LETTERS, 35),
+        (["da", "pi"], HEX, 32),
+    ] {
+        let bodies = [(); 3].map(|()| m.text(letters, length));
+        let glued: String = bodies.iter().map(|b| start.concat() + b).collect();
+        for (place, shape) in PLACES {
+            let text = shape.replace("{}", &glued).replace("~~", "//");
+            let out = r.scrub_text(&text, false).text;
+            assert!(!bodies.iter().any(|b| out.contains(b)), "{start:?} {place}");
+        }
+    }
+}
+
+#[test]
+fn a_key_that_is_the_whole_text_is_hidden() {
+    let r = redactor().unwrap();
+    for (tool, key) in keys(&mut Made(13)) {
+        assert!(!shows(&r.scrub_text(&key, false).text, &key), "{tool}");
+    }
+}
+
+#[test]
 fn half_of_a_tools_key_is_recognised() {
     let r = redactor().unwrap();
     for (tool, key) in keys(&mut Made(31)) {
         let key = key.trim_start_matches("workos:");
-        // why: this one starts with an account id and a date, and only its end is secret
-        let start = if tool == "Copilot chat token" { 52 } else { 13 };
+        // why: these start with an account id and a date, or with an address, and only their end is secret
+        let start = match tool {
+            "Copilot chat token" => 52,
+            "Slack, webhook" => 25,
+            _ => 13,
+        };
         for cut in start..key.len() {
             let half = &key[..cut];
             for before in ["done\\n", "a\\u0022", "?q=%3D", "\u{1b}[38;2;1;2;3m"] {

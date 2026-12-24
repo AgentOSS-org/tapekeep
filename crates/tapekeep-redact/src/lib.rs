@@ -20,6 +20,13 @@ const REGEX_SIZE_LIMIT: usize = 10 * 1024 * 1024;
 const CODE_END: &str = r"(?-u:\\[bfnrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|\[[0-9;]{0,48}[A-Za-z])";
 const SECRET_NAMES: &str = "API[_-]?KEY|SECRET_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CLIENT_?SECRET|WEBHOOK_?SECRET|JWT_?SECRET|APP_?SECRET|SIGNING_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|REFRESH_?TOKEN|BEARER_?TOKEN(?:_BEDROCK)?|SESSION_?TOKEN|PASSWORD|PASSWD|PASSPHRASE|DATABASE_?URL|POSTGRES_?URL|REDIS_?URL|DSN";
 
+const HEADER_NAMES: &str =
+    r"(?-u:\\[nrt]|\b)((?i-u:x-api-key|x-auth-token|cookie|set-cookie)[ \t]*:[ \t]*)";
+// why: a cookie that is cut after a ";" goes on in the next line of a shell command or in the next string of a list
+const HEADER_VALUE: &str = r#"((?:;[ \t]*(?:\\|\\*['"],)\r?\n|[^\r\n]){8,})"#;
+// why: in JSON the line of a header ends with its string. The value can also stand on the next line, or in the next string
+const HEADER_VALUE_IN_JSON: &str = r#"((?:\\\\)*\\"[ \t]*[,:](?:[^"\\]|\\.){6,}|(?:(?:\\r)?\\n[ \t]*)*(?:;[ \t]*(?:\\\\|(?:\\\\)*(?:'|\\"),)(?:\\r)?\\n|\\r\\n[ \t]|\\[^rn]|[^\r\n"\\]){8,})"#;
+
 #[derive(Debug, Error)]
 pub enum RedactError {
     #[error("fail-closed redactor compilation error in rule '{rule_id}': {detail}")]
@@ -404,6 +411,7 @@ fn has_at_least_digits(bytes: &[u8], min: usize) -> bool {
 struct CompiledRule {
     id: String,
     regex: Regex,
+    in_json: Option<Regex>,
     replace_group: Option<usize>,
     validator: RuleValidator,
     prefilter: RulePrefilter,
@@ -437,6 +445,7 @@ pub struct ScrubResult {
 pub struct Redactor {
     rules: Vec<CompiledRule>,
     words: WordSearch,
+    open_header: Regex,
     ruleset_sha256: String,
     placeholder_key: [u8; 32],
 }
@@ -526,7 +535,7 @@ impl Redactor {
             ),
             (
                 "api_key_header".into(),
-                r"(?-u:\\[nrt]|\b)((?i-u:x-api-key|x-auth-token|cookie|set-cookie)[ \t]*:[ \t]*)([^\r\n]{8,})".into(),
+                format!("{HEADER_NAMES}{HEADER_VALUE}"),
                 Some(2),
                 RuleValidator::Always,
             ),
@@ -715,9 +724,20 @@ impl Redactor {
             let prefilter = build_rule_prefilter(&id, &mut words);
             // why: these know a key by its own letters, the others by the name in front of it
             let known_by_form = group != Some(2) && !id.starts_with("custom_");
+            let in_json = if id == "api_key_header" {
+                let pattern = format!("{HEADER_NAMES}{HEADER_VALUE_IN_JSON}");
+                let in_json = Regex::new(&pattern);
+                Some(in_json.map_err(|e| RedactError::RuleCompile {
+                    rule_id: id.clone(),
+                    detail: e.to_string(),
+                })?)
+            } else {
+                None
+            };
             compiled.push(CompiledRule {
                 id,
                 regex,
+                in_json,
                 replace_group: group,
                 validator,
                 prefilter,
@@ -725,8 +745,16 @@ impl Redactor {
             });
         }
 
+        // why: the value of such a header stands in the string after it
+        let open_header = Regex::new(&format!(r"{HEADER_NAMES}(?:[^\r\n]*[;\\])?\s*$"));
+        let open_header = open_header.map_err(|e| RedactError::RuleCompile {
+            rule_id: "api_key_header".into(),
+            detail: e.to_string(),
+        })?;
+
         Ok(Self {
             rules: compiled,
+            open_header,
             words: WordSearch::new(words)?,
             ruleset_sha256: hex::encode(digest.finalize()),
             placeholder_key,
@@ -748,6 +776,15 @@ impl Redactor {
         input: &'a str,
         record_hits: bool,
     ) -> (Cow<'a, str>, BTreeMap<String, u64>, Vec<RedactionHit>) {
+        self.scrub_cow(input, record_hits, false)
+    }
+
+    fn scrub_cow<'a>(
+        &self,
+        input: &'a str,
+        record_hits: bool,
+        is_json: bool,
+    ) -> (Cow<'a, str>, BTreeMap<String, u64>, Vec<RedactionHit>) {
         if input.is_empty() {
             return (Cow::Borrowed(input), BTreeMap::new(), Vec::new());
         }
@@ -761,19 +798,16 @@ impl Redactor {
             if !rule.prefilter.may_match(&seen, current.as_ref()) {
                 continue;
             }
-            if !rule.regex.is_match(current.as_ref()) {
+            let in_json = rule.in_json.as_ref().filter(|_| is_json);
+            let regex = in_json.unwrap_or(&rule.regex);
+            if !regex.is_match(current.as_ref()) {
                 continue;
             }
             let mut next: Option<String> = None;
             let mut last_end = 0usize;
 
             let mut apply_span = |start: usize, end: usize, matched_str: &str| {
-                // why: earlier rules can mask just the prefix of a longer password
-                let only_placeholder = matched_str.starts_with("[REDACTED:")
-                    && matched_str
-                        .find(']')
-                        .is_none_or(|end| end + 1 == matched_str.len());
-                if only_placeholder || inside_placeholder(&current, start) {
+                if is_only_placeholder(matched_str) || inside_placeholder(&current, start) {
                     return;
                 }
                 if !validate_match(rule.validator, matched_str)
@@ -800,12 +834,12 @@ impl Redactor {
 
             match rule.replace_group {
                 None => {
-                    for m in rule.regex.find_iter(current.as_ref()) {
+                    for m in regex.find_iter(current.as_ref()) {
                         apply_span(m.start(), m.end(), m.as_str());
                     }
                 }
                 Some(g) => {
-                    for caps in rule.regex.captures_iter(current.as_ref()) {
+                    for caps in regex.captures_iter(current.as_ref()) {
                         if let Some(m) = caps.get(g) {
                             apply_span(m.start(), m.end(), m.as_str());
                         }
@@ -866,7 +900,9 @@ impl Redactor {
         let mut counts = BTreeMap::new();
         let mut hits = Vec::new();
 
-        let pass_a: Cow<'_, str> = match serde_json::from_str::<serde_json::Value>(raw_json) {
+        let parsed = serde_json::from_str::<serde_json::Value>(raw_json);
+        let is_json = parsed.is_ok();
+        let pass_a: Cow<'_, str> = match parsed {
             Ok(mut val) => {
                 let mut mutated = false;
                 self.scrub_json_value(&mut val, &mut counts, &mut hits, record_hits, &mut mutated);
@@ -888,7 +924,7 @@ impl Redactor {
         };
 
         let (pass_b_text, pass_b_counts, pass_b_hits) =
-            self.scrub_text_cow(pass_a.as_ref(), record_hits);
+            self.scrub_cow(pass_a.as_ref(), record_hits, is_json);
         merge_counts(&mut counts, &pass_b_counts);
         for h in pass_b_hits {
             if hits.len() < 64 {
@@ -898,6 +934,12 @@ impl Redactor {
 
         let final_text = match pass_b_text {
             Cow::Borrowed(_) => pass_a.into_owned(),
+            // why: a rule of your own can hide a bracket or a bare number, and a broken entry would lose everything in it
+            Cow::Owned(s)
+                if is_json && serde_json::from_str::<serde::de::IgnoredAny>(&s).is_err() =>
+            {
+                serde_json::Value::String(s).to_string()
+            }
             Cow::Owned(s) => s,
         };
 
@@ -930,13 +972,40 @@ impl Redactor {
                     }
                 }
             }
+            serde_json::Value::Number(number) => {
+                let number = number.to_string();
+                let (text, c, h) = self.scrub_text_cow(&number, record_hits);
+                if !c.is_empty() {
+                    *val = serde_json::Value::String(text.into_owned());
+                    *mutated = true;
+                    merge_counts(counts, &c);
+                    for hit in h {
+                        if hits.len() < 64 {
+                            hits.push(hit);
+                        }
+                    }
+                }
+            }
             serde_json::Value::Array(items) => {
+                let mut is_awaited = false;
                 for item in items {
+                    let is_open = item.as_str().and_then(|s| self.open_header_at(s)).is_some();
+                    if is_awaited {
+                        self.hide_header_value(item, counts, hits, record_hits, mutated);
+                    }
+                    is_awaited = is_open;
                     self.scrub_json_value(item, counts, hits, record_hits, mutated);
                 }
             }
             serde_json::Value::Object(map) => {
+                let is_header = |v: &serde_json::Value| {
+                    v.as_str().and_then(|s| self.open_header_at(s)) == Some(0)
+                };
+                let has_header = map.values().any(is_header);
                 for (k, v) in map.iter_mut() {
+                    if has_header && !is_header(v) || self.open_header_at(k).is_some() {
+                        self.hide_header_value(v, counts, hits, record_hits, mutated);
+                    }
                     if k == "d"
                         && let serde_json::Value::String(s) = v
                         && s.len() >= 20
@@ -959,6 +1028,56 @@ impl Redactor {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn open_header_at(&self, text: &str) -> Option<usize> {
+        let text = text.trim();
+        // why: this runs on every string of an entry, and nearly all of them end in another way
+        if !text.ends_with([':', ';', '\\']) {
+            return None;
+        }
+        self.open_header.find(text).map(|found| found.start())
+    }
+
+    fn hide_header_value(
+        &self,
+        val: &mut serde_json::Value,
+        counts: &mut BTreeMap<String, u64>,
+        hits: &mut Vec<RedactionHit>,
+        record_hits: bool,
+        mutated: &mut bool,
+    ) {
+        let secret = match val {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.hide_header_value(item, counts, hits, record_hits, mutated);
+                }
+                return;
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values_mut() {
+                    self.hide_header_value(item, counts, hits, record_hits, mutated);
+                }
+                return;
+            }
+            _ => return,
+        };
+        if secret.chars().count() < 8 || is_only_placeholder(&secret) {
+            return;
+        }
+        let placeholder = self.placeholder("api_key_header", &secret);
+        *val = serde_json::Value::String(placeholder.clone());
+        *mutated = true;
+        *counts.entry("api_key_header".into()).or_insert(0) += 1;
+        if record_hits && hits.len() < 64 {
+            hits.push(RedactionHit {
+                rule_id: "api_key_header".into(),
+                preview_before: mask_preview(&secret),
+                placeholder,
+            });
         }
     }
 
@@ -1091,6 +1210,11 @@ fn begins_in_escape(text: &str, at: usize) -> bool {
     let (before, found) = text.as_bytes().split_at(at);
     let backslashes = before.iter().rev().take_while(|b| **b == b'\\').count();
     backslashes % 2 == 1 && found.first().is_some_and(|b| b"bfnrtu".contains(b))
+}
+
+// why: earlier rules can mask just the prefix of a longer password
+fn is_only_placeholder(text: &str) -> bool {
+    text.starts_with("[REDACTED:") && text.find(']').is_none_or(|end| end + 1 == text.len())
 }
 
 fn inside_placeholder(text: &str, at: usize) -> bool {
@@ -1701,6 +1825,9 @@ fn merge_counts(dst: &mut BTreeMap<String, u64>, src: &BTreeMap<String, u64>) {
 }
 
 #[cfg(test)]
+mod edge_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::Utc;
@@ -1817,7 +1944,7 @@ mod tests {
         let input = format!(
             "ANTHROPIC_API_KEY=sk-ant-api03-1234567890abcdefghijklmnop\n\
              Authorization: Bearer {jwt}\n\
-             DATABASE_URL=postgres:
+             DATABASE_URL=postgres://admin:supersecret99@db.example:5432/app\n\
              commit={git_sha}\n\
              {pem_begin}\nMIIEvQIBADANBgkqhkiG\n{pem_end}"
         );

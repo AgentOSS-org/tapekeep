@@ -845,8 +845,8 @@ version = "1.0.2"
 dependencies = [
  "chrono",
  "hex",
- "libc",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tapekeep-redact",

@@ -13,6 +13,9 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - If a download is blocked or missing, the installer names the address and says that nothing was installed.
 - A damaged line in an old Codex log or in a Copilot chat, or a Cursor folder that begins with a letter such as `é`, no longer stops the reader.
 - Long Gemini CLI chats are read much faster. Before, a chat of a few megabytes could keep Tapekeep busy for a very long time.
+- A damaged number in a Grok chat or in received telemetry is no longer taken for another number, such as 0.
+- Hiding a secret no longer breaks the saved original of an entry. Before, a `Cookie:` or `x-api-key:` line cut off everything after it in that entry, and a long number that looked like a card number left the entry unreadable for exports. A header value that stands on the next line or in the next field is hidden on purpose now, no longer by accident.
+- If a folder is swapped for a link while Tapekeep opens a log in it, Tapekeep no longer reads a file from somewhere else. On Windows, a log that has a second name (a hard link) is not read any more, as on Linux and Mac.
 
 ## [1.0.2] - 2026-12-24
 
