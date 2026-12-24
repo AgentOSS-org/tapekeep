@@ -79,6 +79,9 @@ pub(crate) fn plist_string(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use proptest::prelude::*;
+
     use super::*;
 
     const ODD: [&str; 7] = [
@@ -101,6 +104,33 @@ mod tests {
                 .output();
             let read = String::from_utf8(out.unwrap().stdout).unwrap();
             assert_eq!(read, format!("[{path}][--db][{path}]"), "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn word() -> impl Strategy<Value = String> {
+        let word = prop_oneof![
+            "[^\\x00]{0,20}",
+            "[ '\"\\\\$`!*?~#&;|<>(){}\\[\\]\n\t=%^a-c-]{0,12}",
+        ];
+        word.prop_filter("a password to fill in stays as it is", |w| {
+            w != NEW_PASSWORD
+        })
+    }
+
+    #[cfg(unix)]
+    proptest! {
+        #[test]
+        fn sh_reads_a_quoted_command_as_the_same_words(
+            words in prop::collection::vec(word(), 1..8),
+        ) {
+            let mut all = vec!["printf", r"%s\0"];
+            all.extend(words.iter().map(String::as_str));
+            let line = command_for(false, &all);
+            let out = std::process::Command::new("sh").args(["-c", &line]).output()?;
+            let read = String::from_utf8(out.stdout)?;
+            let read: Vec<&str> = read.split_terminator('\0').collect();
+            prop_assert_eq!(read, words, "{}", line);
         }
     }
 
