@@ -4,7 +4,7 @@ schema = 1
 [project]
 slug = "tapekeep"
 name = "Tapekeep"
-summary = "Automatic passive AI coding-harness trace collector with fail-closed client redaction, offline disk spooling, and SQLite/PostgreSQL archive."
+summary = "Records your AI coding sessions into an archive you host"
 repo = "AgentOSS-org/tapekeep"
 # why: dedicated apex domain with signed releases hosted on get.tapekeep.dev
 domain = "tapekeep.dev"
@@ -27,16 +27,16 @@ demo_cmd = "tapekeep demo"
 [channels]
 r2 = true
 github_release = true
-homebrew = false
-crates_io = false
-npm = false
-docker = false
-scoop = false
+homebrew = true
+crates_io = true
+npm = true
+docker = true
+scoop = true
 nix = false
-pypi = false
+pypi = true
 winget = false
 deb_rpm = false
-mcp_registry = false
+mcp_registry = true
 
 [channels.npm_config]
 package = "@agentoss/tapekeep"
@@ -60,10 +60,12 @@ binstall_crate = "tapekeep-cli"
 
 [channels.docker_config]
 image = "ghcr.io/agentoss-org/tapekeep"
-dockerfile = "Dockerfile"
+dockerfile = "deploy/Dockerfile.release"
+prebuilt = true
 platforms = ["linux/amd64", "linux/arm64"]
 
 [channels.mcp_config]
 server_name = "dev.tapekeep/tapekeep"
 transport = "stdio"
 args = ["mcp"]
+description = "Search your AI coding sessions from Claude Code, Codex, Cursor and more in an archive you host."

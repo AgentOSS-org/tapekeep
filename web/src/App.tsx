@@ -1030,7 +1030,7 @@ function LoginView({
                 />
               </div>
               <h1 className="login-title">
-                Welcome back to your <span className="login-title-accent">trace vault.</span>
+                Welcome to your <span className="login-title-accent">trace vault.</span>
               </h1>
               <p className="login-lead">
                 Search, inspect, and export redacted coding-agent sessions from Claude Code, Codex,
@@ -1079,12 +1079,12 @@ function LoginView({
             </div>
           </section>
 
-          <section className="login-panel" aria-label="Operator sign in">
+          <section className="login-panel" aria-label="Sign in">
             <div className="login-panel-inner">
               <div className="login-panel-head">
                 <h2 className="login-form-title">Sign in to console</h2>
                 <p className="login-form-sub">
-                  Use your local or team operator handle and password.
+                  Use the username and password from your Tapekeep setup or your team.
                 </p>
               </div>
 
@@ -1101,11 +1101,10 @@ function LoginView({
                 onSubmit={(e) => void onSubmit(e)}
               >
                 <label className="field-label">
-                  <span>Operator handle</span>
+                  <span>Username</span>
                   <input
                     className="input login-input"
                     name="handle"
-                    placeholder="e.g. demo or kwalsh"
                     value={handle}
                     onChange={(e) => setHandle(e.target.value)}
                     autoComplete="username"
@@ -1121,7 +1120,7 @@ function LoginView({
                       className="input login-input password-input"
                       type={showPassword ? "text" : "password"}
                       name="password"
-                      placeholder="Enter operator password"
+                      placeholder="Enter your password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       autoComplete="current-password"

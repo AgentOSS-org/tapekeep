@@ -96,7 +96,7 @@ Signed-off-by: Your Name <you@example.com>
 - **Four parts, in this order, none empty:** `Why:`, `What:`, `Checked:`, `Not checked:`. Each begins a line. Lists inside a part are fine. If nothing is left to check, write `Not checked: nothing`.
 - **At the end of a commit:** an empty line, then `Signed-off-by:` (`git commit -s` adds it). A pull request does not need it.
 - **Merges:** keep the title git gives them (`git merge --no-edit`). They need nothing else.
-- **Reverts:** keep the title `Revert "..."`, and add the four parts. Put git's line `This reverts commit ...` under `What:`.
+- **Reverts:** keep the title `Revert "..."`, and add the four parts. Put git's line `This reverts commit ...` under `What:`. A revert made by CI needs neither if it is exactly the reverse of the merge it names.
 
 To check before you push:
 

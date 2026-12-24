@@ -457,7 +457,7 @@ try {
     } elseif (Read-Yes "Start Tapekeep now?") {
       $startNow = $true
     } else {
-      Write-Host "`n  Next step:  $Slug up`n"
+      Write-Host "`n  Next step:  $Slug up`n  Or a demo:  $Slug demo`n"
     }
   } else {
     Write-Host "Verified OpenSSH signature + SHA-256 and installed $Slug $Version into $BinDir"

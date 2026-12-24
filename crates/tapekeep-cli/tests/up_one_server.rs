@@ -128,11 +128,7 @@ esac
 
         fn stop_server(&self, port: u16) {
             fs::remove_file(self.path(&format!("serving-{port}"))).unwrap();
-            let end = Instant::now() + Duration::from_secs(10);
-            while TcpListener::bind(("127.0.0.1", port)).is_err() {
-                assert!(Instant::now() < end, "the server on {port} did not stop");
-                thread::sleep(Duration::from_millis(20));
-            }
+            listen(port);
         }
 
         fn server_file(&self) -> PathBuf {
@@ -172,6 +168,18 @@ esac
         }
     }
 
+    // why: a program that another test starts holds a copy of every open socket for a moment, so a port just let go can still be taken
+    fn listen(port: u16) -> TcpListener {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => return listener,
+                Err(e) => assert!(Instant::now() < end, "port {port} did not become free: {e}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     struct Stranger {
         port: u16,
         heads: Arc<Mutex<Vec<String>>>,
@@ -179,7 +187,7 @@ esac
 
     impl Stranger {
         fn start(port: u16, body: &'static str) -> Self {
-            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = listen(port);
             let port = listener.local_addr().unwrap().port();
             let heads = Arc::new(Mutex::new(Vec::new()));
             let seen = Arc::clone(&heads);
@@ -496,7 +504,7 @@ esac
         assert_eq!(home.serving(), [old]);
         text_of_success(&home.run(&["down"]));
         assert_eq!(home.serving(), []);
-        drop(TcpListener::bind(("127.0.0.1", old)).unwrap());
+        drop(listen(old));
     }
 
     #[test]
@@ -536,7 +544,7 @@ esac
         let lock = home.server_file().with_extension("server.lock");
         let held = fs::File::create(lock).unwrap();
         held.lock().unwrap();
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let listener = listen(port);
         let sent = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
@@ -861,7 +869,12 @@ esac
     fn up_ends_when_tapekeep_is_uninstalled_and_says_why() {
         let home = Home::new(1);
         let program = home.path("tapekeep");
-        fs::copy(env!("CARGO_BIN_EXE_tapekeep"), &program).unwrap();
+        // why: if this test held the copy open for writing, a program started beside it would too, and "text file busy" stops the start
+        let copied = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_tapekeep"))
+            .arg(&program)
+            .status();
+        assert!(copied.unwrap().success());
         let port = home.ports[0].to_string();
         let open = home.command(&[]);
         let mut window = Command::new(&program);

@@ -19,7 +19,7 @@ hmac = "0.12.1"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.10.9"
 subtle = "2.6.1"
-tapekeep-schema = { version = "1.0.1", path = "../tapekeep-schema" }
+tapekeep-schema = { version = "1.0.2", path = "../tapekeep-schema" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync"] }
 zeroize = { version = "1.9.2", features = ["zeroize_derive"] }

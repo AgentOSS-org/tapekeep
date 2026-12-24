@@ -731,11 +731,13 @@ path_help() {
   if ! path_file_writable_type; then
     printf 'Leaving %s alone because it is linked or is not a regular file.\n' "$rc_file"
     printf 'For this window, run:\n  %s\n' "$path_line"
+    window_told=1
     return 0
   fi
   printf 'To fix that for good, run this once:\n'
   printf '  echo %s >> "%s"\n' "$(in_single_quotes "$path_line")" "$(for_double_quotes "$rc_file")"
   printf 'For this window, also run:\n  %s\n' "$path_line"
+  window_told=1
 }
 
 # why: a second line for the same folder helps nobody, also when the first one says $HOME or ~
@@ -833,6 +835,14 @@ next_step() {
   printf '\n  %s  %s\n\n' "$1" "${BOLD}${CLI_PREFIX} $2${RESET}"
 }
 
+# why: the installer cannot change the PATH of the window it runs in, so what it prints must work there as it stands
+start_later() {
+  printf '\n  Next step:  %s\n' "${BOLD}${CLI_PREFIX} up${RESET}"
+  printf '  Or a demo:  %s\n\n' "${BOLD}${CLI_PREFIX} demo${RESET}"
+  if [ "$has_path" -eq 1 ] || [ "$window_told" -eq 1 ] || [ "$path_shell" = fish ]; then return 0; fi
+  printf '  To type just %s in this window, run this first:\n    %s\n\n' "$SLUG" "$path_line"
+}
+
 talk_to_the_person() {
   "${BIN_DIR}/${SLUG}" --version >/dev/null 2>"${WORK_DIR}/err" || failed $?
   draw_reels done 7
@@ -849,6 +859,7 @@ talk_to_the_person() {
 
   CLI_PREFIX="$SLUG"
   has_path=1
+  window_told=0
   case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;
     *)
@@ -881,7 +892,7 @@ talk_to_the_person() {
     return 0
   fi
   if ! ask "Start Tapekeep now?"; then
-    next_step "Next step:" "up"
+    start_later
     return 0
   fi
   cleanup

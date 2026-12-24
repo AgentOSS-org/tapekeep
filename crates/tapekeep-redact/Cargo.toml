@@ -21,7 +21,7 @@ regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10.9"
-tapekeep-schema = { version = "1.0.1", path = "../tapekeep-schema" }
+tapekeep-schema = { version = "1.0.2", path = "../tapekeep-schema" }
 thiserror = "2.0.21"
 toml = "1.1.2"
 zeroize = { version = "1.9.2", features = ["zeroize_derive"] }

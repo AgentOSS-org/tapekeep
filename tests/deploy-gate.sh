@@ -28,7 +28,13 @@ cargo build --release ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} -p tapekeep-server -
 
 TMP_DIR="$(mktemp -d)"
 FOREIGN_PID=""
+IMAGE_NAME="tapekeep-deploy-gate-$$"
 cleanup() {
+  if command -v docker >/dev/null 2>&1; then
+    timeout 30 docker rm -f "$IMAGE_NAME" >/dev/null 2>&1 || true
+    timeout 30 docker volume rm "$IMAGE_NAME" >/dev/null 2>&1 || true
+    timeout 30 docker rmi -f "$IMAGE_NAME" >/dev/null 2>&1 || true
+  fi
   ./deploy-app.sh --state-dir "$TMP_DIR/app-state" --stop >/dev/null 2>&1 || true
   if [[ -n "$FOREIGN_PID" ]] && kill -0 "$FOREIGN_PID" 2>/dev/null; then
     kill -TERM "$FOREIGN_PID" 2>/dev/null || true
