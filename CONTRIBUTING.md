@@ -52,6 +52,18 @@ out of this release, including patches received privately or through forks.
    ./tests/gates.sh
    ```
 
+### Tests with random input
+
+Some tests make up new input on every run ([proptest](https://docs.rs/proptest)). They try few cases by default.
+Before a release, or after a change to the upload queue, the log readers, the stores or quoting, try more:
+
+```sh
+PROPTEST_CASES=500 cargo test --locked --offline -p tapekeep-spool -p tapekeep-store -p tapekeep-harnesses -p tapekeep-cli
+```
+
+A failure prints the shortest input it found and saves it in a `proptest-regressions` file near the test.
+Commit that file with the fix: later runs try the saved cases first. The input is made up, never from a real session.
+
 ### Commit and pull request format
 
 Commits and pull requests have the same form. `tests/change-form.py` checks it, and a commit in any other form is not merged.

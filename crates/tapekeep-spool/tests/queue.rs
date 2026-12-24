@@ -5,6 +5,9 @@ mod queue {
     use std::path::Path;
 
     use chrono::{TimeZone, Utc};
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use proptest::test_runner::FileFailurePersistence;
     use rusqlite::Connection;
     use tapekeep_schema::{
         BatchEnvelope, EventKind, EventRecord, HarnessKind, RedactionProof, SessionUpsert,
@@ -14,7 +17,7 @@ mod queue {
         Answer, Collector, Limits, OverflowPolicy, Queue, QueueStatus, Settled, SourceCheckpoint,
         SpoolError,
     };
-    use tempfile::tempdir;
+    use tempfile::{tempdir, tempdir_in};
 
     const MIB: usize = 1024 * 1024;
     const SERVER: &str = "https://a.example";
@@ -577,41 +580,171 @@ mod queue {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        TokenRejected,
+        NoConnection,
+        TryLater,
+        TooLarge,
+        Accepted,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Before {
+        crash: bool,
+        read_lines: Option<usize>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Sent {
+        reply: Reply,
+        crash: bool,
+    }
+
+    trait Chance {
+        const WAIT_MS: i64;
+        fn before(&mut self, more_to_read: bool) -> Before;
+        fn sent(&mut self) -> Sent;
+    }
+
+    impl Chance for Dice {
+        const WAIT_MS: i64 = 1000;
+
+        fn before(&mut self, more_to_read: bool) -> Before {
+            let crash = self.roll(3) == 0;
+            let reads = more_to_read && self.roll(2) == 0;
+            Before {
+                crash,
+                read_lines: reads.then(|| 1 + usize::try_from(self.roll(20)).unwrap()),
+            }
+        }
+
+        fn sent(&mut self) -> Sent {
+            let reply = match self.roll(8) {
+                0 => Reply::TokenRejected,
+                1 => Reply::NoConnection,
+                2 => Reply::TryLater,
+                3 => Reply::TooLarge,
+                _ => Reply::Accepted,
+            };
+            Sent {
+                reply,
+                crash: self.roll(5) == 0,
+            }
+        }
+    }
+
+    // why: when the lists end, everything goes well, so every case comes to an end
+    struct Listed {
+        before: std::vec::IntoIter<Before>,
+        sent: std::vec::IntoIter<Sent>,
+    }
+
+    impl Chance for Listed {
+        const WAIT_MS: i64 = 60_000;
+
+        fn before(&mut self, _more_to_read: bool) -> Before {
+            self.before.next().unwrap_or(Before {
+                crash: false,
+                read_lines: Some(20),
+            })
+        }
+
+        fn sent(&mut self) -> Sent {
+            self.sent.next().unwrap_or(Sent {
+                reply: Reply::Accepted,
+                crash: false,
+            })
+        }
+    }
+
     #[test]
     fn a_crash_between_any_two_steps_loses_nothing() {
         std::thread::scope(|threads| {
             for first in 1..=12 {
-                threads.spawn(move || (first..=60).step_by(12).for_each(crash_at_random));
+                threads.spawn(move || {
+                    for seed in (first..=60).step_by(12) {
+                        let mut dice = Dice(u64::wrapping_mul(seed, 0x9E37_79B9_7F4A_7C15));
+                        let poison = usize::try_from(dice.roll(60)).unwrap();
+                        crash_at_random(&format!("seed {seed}"), 60, poison, &mut dice);
+                    }
+                });
             }
         });
     }
 
-    fn crash_at_random(seed: u64) {
-        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let dir = tempdir().unwrap();
-        let total = 60usize;
-        let poison = format!("evt_{}", dice.roll(total as u64));
+    fn config(cases: u32) -> ProptestConfig {
+        let mut config = ProptestConfig::default();
+        if std::env::var_os("PROPTEST_CASES").is_none() {
+            config.cases = cases;
+        }
+        config.failure_persistence = Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        )));
+        config
+    }
+
+    fn befores() -> impl Strategy<Value = Vec<Before>> {
+        let read_lines = prop::option::of(1usize..=20);
+        let before = (prop::bool::weighted(0.3), read_lines);
+        vec(
+            before.prop_map(|(crash, read_lines)| Before { crash, read_lines }),
+            0..60,
+        )
+    }
+
+    fn sents() -> impl Strategy<Value = Vec<Sent>> {
+        let reply = prop_oneof![
+            4 => Just(Reply::Accepted),
+            1 => Just(Reply::TooLarge),
+            1 => Just(Reply::TryLater),
+            1 => Just(Reply::NoConnection),
+            1 => Just(Reply::TokenRejected),
+        ];
+        let sent = (reply, prop::bool::weighted(0.2));
+        vec(sent.prop_map(|(reply, crash)| Sent { reply, crash }), 0..40)
+    }
+
+    proptest! {
+        #![proptest_config(config(24))]
+
+        #[test]
+        fn no_order_of_crashes_and_answers_loses_an_event(
+            (total, poison) in (1usize..=60).prop_flat_map(|total| (Just(total), 0..total)),
+            before in befores(),
+            sent in sents(),
+        ) {
+            let mut listed = Listed { before: before.into_iter(), sent: sent.into_iter() };
+            crash_at_random("this case", total, poison, &mut listed);
+        }
+    }
+
+    fn crash_at_random<C: Chance>(case: &str, total: usize, poison: usize, chance: &mut C) {
+        // why: only the program ends here, not the computer, so waiting for the disk tests nothing
+        let dir = tempdir_in("/dev/shm").or_else(|_| tempdir()).unwrap();
+        let poison = format!("evt_{poison}");
         let mut archive: BTreeMap<String, u32> = BTreeMap::new();
         let mut now = 0i64;
         let mut c = collector(dir.path());
         for step in 0.. {
-            assert!(step < 5000, "seed {seed} never finished");
+            assert!(step < 5000, "{case} never finished");
             let lines = c
                 .position("log")
                 .unwrap()
                 .map_or(0, |p| usize::try_from(p.line_num).unwrap());
-            if dice.roll(3) == 0 {
+            let before = chance.before(lines < total);
+            if before.crash {
                 drop(c);
                 c = collector(dir.path());
             }
-            if lines < total && dice.roll(2) == 0 {
-                let to = (lines + 1 + usize::try_from(dice.roll(20)).unwrap()).min(total);
+            if let Some(more) = before.read_lines.filter(|_| lines < total) {
+                let to = (lines + more).min(total);
                 c.save(Some(range(lines, to)), "log", SERVER, Some(&position(to)))
                     .unwrap();
                 continue;
             }
             let Some(u) = c.next_upload(SERVER, now).unwrap() else {
-                now += 1000;
+                now += C::WAIT_MS;
                 let st = QueueStatus::read(dir.path(), SERVER).unwrap();
                 if lines == total && st.waiting_uploads == 0 {
                     break;
@@ -619,15 +752,16 @@ mod queue {
                 continue;
             };
             let b = decode(&u.payload);
-            let answer = match dice.roll(8) {
-                0 => Answer::TokenRejected("401".into()),
-                1 => Answer::NoConnection("refused".into()),
-                2 => Answer::TryLater {
+            let sent = chance.sent();
+            let answer = match sent.reply {
+                Reply::TokenRejected => Answer::TokenRejected("401".into()),
+                Reply::NoConnection => Answer::NoConnection("refused".into()),
+                Reply::TryLater => Answer::TryLater {
                     reason: "500".into(),
                     after: None,
                 },
                 _ if uids(&b).contains(&poison) => refused("no"),
-                3 if b.events.len() > 1 => refused("413"),
+                Reply::TooLarge if b.events.len() > 1 => refused("413"),
                 _ => {
                     for e in uids(&b) {
                         *archive.entry(e).or_default() += 1;
@@ -635,16 +769,16 @@ mod queue {
                     Answer::Accepted
                 }
             };
-            if dice.roll(5) == 0 {
+            if sent.crash {
                 drop(c);
                 c = collector(dir.path());
                 continue;
             }
             c.settle(&u, answer, now).unwrap();
         }
-        assert_eq!(archive.len(), total - 1, "seed {seed}");
+        assert_eq!(archive.len(), total - 1, "{case}");
         assert!(!archive.contains_key(&poison));
         let st = QueueStatus::read(dir.path(), SERVER).unwrap();
-        assert_eq!(st.refused_events, 1, "seed {seed}");
+        assert_eq!(st.refused_events, 1, "{case}");
     }
 }
