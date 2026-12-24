@@ -2256,6 +2256,7 @@ dependencies = [
  "chrono",
  "deadpool-postgres",
  "fs4",
+ "proptest",
  "rusqlite",
  "serde",
  "serde_json",
