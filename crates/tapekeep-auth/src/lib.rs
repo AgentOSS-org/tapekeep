@@ -438,6 +438,14 @@ struct FailureTracker {
     locked_until: Option<Instant>,
 }
 
+// why: a clock cannot count on without end, and adding too long a time to it panics
+const LONGEST_LOCKOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn lock_time(base: Duration, failures: u32) -> Option<Duration> {
+    let doublings = failures.checked_sub(5)?.min(5);
+    Some(base.saturating_mul(1 << doublings).min(LONGEST_LOCKOUT))
+}
+
 impl AuthRateLimiter {
     pub fn new(window: Duration, max_attempts: usize, base_lockout: Duration) -> Self {
         Self {
@@ -495,9 +503,7 @@ impl AuthRateLimiter {
                 locked_until: None,
             });
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        if entry.consecutive_failures >= 5 {
-            let shift = (entry.consecutive_failures - 5).min(5);
-            let lock_dur = self.base_lockout.saturating_mul(1u32 << shift);
+        if let Some(lock_dur) = lock_time(self.base_lockout, entry.consecutive_failures) {
             entry.locked_until = Some(now + lock_dur);
         }
     }
@@ -560,5 +566,103 @@ mod tests {
         assert!(matches!(err, AuthError::RateLimited { .. }));
         rl.record_success("dev");
         assert!(rl.check_allowed("192.0.2.6", "dev").is_ok());
+    }
+
+    #[test]
+    fn lock_time_doubles_from_the_fifth_failure_and_then_stays() {
+        let base = Duration::from_secs(30);
+        let seconds = |failures| lock_time(base, failures).map(|t| t.as_secs());
+        let first_eleven: Vec<_> = (1..=11).map(seconds).collect();
+        let [none, five, six, seven, eight, nine, ten] = [
+            None,
+            Some(30),
+            Some(60),
+            Some(120),
+            Some(240),
+            Some(480),
+            Some(960),
+        ];
+        assert_eq!(
+            first_eleven,
+            [
+                none, none, none, none, five, six, seven, eight, nine, ten, ten
+            ]
+        );
+        assert_eq!(seconds(0), None);
+        assert_eq!(seconds(u32::MAX), Some(960));
+    }
+
+    #[test]
+    fn a_huge_lock_time_is_cut_to_a_day_instead_of_a_panic() {
+        for failures in [5, 10, u32::MAX] {
+            assert_eq!(lock_time(Duration::MAX, failures), Some(LONGEST_LOCKOUT));
+        }
+        let rl = AuthRateLimiter::new(Duration::from_secs(60), 20, Duration::MAX);
+        for _ in 0..5 {
+            rl.record_failure("dev");
+        }
+        assert!(rl.check_allowed("192.0.2.5", "dev").is_err());
+    }
+
+    #[test]
+    fn malformed_session_headers_are_refused() {
+        let signer = McpSessionSigner::from_key([7; 32]);
+        let valid = signer.mint_for_token("tok_alpha");
+        assert!(signer.verify_for_token(&valid, "tok_alpha").is_ok());
+        let (sid, sig) = valid.split_once('.').unwrap();
+        let table = [
+            ("nothing", String::new()),
+            ("only a dot", ".".into()),
+            ("no dot", format!("{sid}{sig}")),
+            ("no session", format!(".{sig}")),
+            ("no signature", format!("{sid}.")),
+            ("session too short", format!("{}.{sig}", &sid[1..])),
+            ("session too long", format!("{sid}0.{sig}")),
+            ("signature too short", format!("{sid}.{}", &sig[1..])),
+            ("signature too long", format!("{sid}.{sig}0")),
+            ("signature one byte too long", format!("{sid}.{sig}00")),
+            ("two dots in a row", format!("{sid}..{}", &sig[1..])),
+            (
+                "dot in the session",
+                format!("{}.{}.{sig}", &sid[..13], &sid[14..]),
+            ),
+            (
+                "dot in the signature",
+                format!("{sid}.{}.{}", &sig[..16], &sig[17..]),
+            ),
+            ("signature not hex", format!("{sid}.{}", "g".repeat(32))),
+            (
+                "32 bytes in 16 letters",
+                format!("{sid}.{}", "é".repeat(16)),
+            ),
+            (
+                "26 bytes in 13 letters",
+                format!("{}.{sig}", "é".repeat(13)),
+            ),
+            (
+                "zero bytes",
+                format!("{}.{}", "\0".repeat(26), "\0".repeat(32)),
+            ),
+            ("space before", format!(" {valid}")),
+            ("line end after", format!("{valid}\n")),
+            ("another signature", format!("{sid}.{}", "0".repeat(32))),
+            (
+                "very long",
+                format!("{}.{}", "0".repeat(1 << 20), "0".repeat(1 << 20)),
+            ),
+        ];
+        for (what, header) in &table {
+            let answer = signer.verify_for_token(header, "tok_alpha");
+            assert!(
+                matches!(answer, Err(AuthError::InvalidMcpSession)),
+                "{what}"
+            );
+        }
+        for cut in 0..valid.len() {
+            let start = signer.verify_for_token(&valid[..cut], "tok_alpha");
+            assert!(start.is_err(), "only the first {cut} bytes");
+            let end = signer.verify_for_token(&valid[cut + 1..], "tok_alpha");
+            assert!(end.is_err(), "without the first {} bytes", cut + 1);
+        }
     }
 }

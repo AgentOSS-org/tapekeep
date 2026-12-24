@@ -13,6 +13,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - If a download is blocked or missing, the installer names the address and says that nothing was installed.
 - A damaged line in an old Codex log or in a Copilot chat, or a Cursor folder that begins with a letter such as `é`, no longer stops the reader.
 - Long Gemini CLI chats are read much faster. Before, a chat of a few megabytes could keep Tapekeep busy for a very long time.
+- A damaged number in a Grok chat or in received telemetry is no longer taken for another number, such as 0.
 
 ## [1.0.2] - 2026-12-24
 

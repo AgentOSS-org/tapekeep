@@ -152,7 +152,12 @@ fn varint(rest: &mut &[u8]) -> Option<u64> {
     let mut out = 0u64;
     for shift in (0..64).step_by(7) {
         let byte = split(rest, 1)?[0];
-        out |= u64::from(byte & 0x7f) << shift;
+        let bits = u64::from(byte & 0x7f);
+        // why: the tenth byte has room for one more bit, and a number that needs more is damaged
+        if bits << shift >> shift != bits {
+            return None;
+        }
+        out |= bits << shift;
         if byte & 0x80 == 0 {
             return Some(out);
         }
@@ -246,5 +251,86 @@ pub fn unchunk(mut rest: &[u8]) -> Option<Vec<u8>> {
         if split(&mut rest, 2)? != b"\r\n" {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expected(bytes: &[u8]) -> Option<u64> {
+        let last = bytes.iter().take(10).position(|b| b & 0x80 == 0)?;
+        let digits = bytes[..=last].iter().rev();
+        let number = digits.fold(0u128, |n, b| n << 7 | u128::from(b & 0x7f));
+        u64::try_from(number).ok()
+    }
+
+    #[test]
+    fn varint_is_right_for_every_continuation_pattern_up_to_11_bytes() {
+        let fills: [fn(usize) -> u8; 6] = [
+            |_| 0,
+            |_| 1,
+            |_| 2,
+            |_| 0x7f,
+            |at| [0x55, 0x2a][at % 2],
+            |at| if at == 9 { 1 } else { 0x7f },
+        ];
+        for len in 0..=11 {
+            for pattern in 0u16..1 << len {
+                for fill in fills {
+                    let goes_on = |at: usize| u8::from(pattern >> at & 1 == 1) << 7;
+                    let bytes: Vec<u8> = (0..len).map(|at| fill(at) | goes_on(at)).collect();
+                    let mut rest = &bytes[..];
+                    let number = varint(&mut rest);
+                    assert_eq!(number, expected(&bytes), "{bytes:02x?}");
+                    let read = bytes.len() - rest.len();
+                    assert!(read <= 10, "{bytes:02x?}");
+                    assert_eq!(rest, &bytes[read..], "{bytes:02x?}");
+                    if number.is_some() {
+                        let last = bytes.iter().position(|b| b & 0x80 == 0);
+                        assert_eq!(Some(read - 1), last, "{bytes:02x?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn messages_are_right_for_every_input_up_to_2_bytes() {
+        let nothing = json!({"resourceLogs": []});
+        let one_empty = json!({"resourceLogs": [{"scopeLogs": []}]});
+        assert_eq!(decode_logs(&[]).as_ref(), Some(&nothing));
+        for key in 0..=u8::MAX {
+            assert_eq!(decode_logs(&[key]), None, "{key:02x}");
+            for next in 0..=u8::MAX {
+                let expected = match (key >> 3, key & 7, next) {
+                    _ if key > 0x7f => None,
+                    (1, 2, 0) => Some(&one_empty),
+                    (1, ..) => None,
+                    (_, 0, 0..=0x7f) | (_, 2, 0) => Some(&nothing),
+                    _ => None,
+                };
+                let found = decode_logs(&[key, next]);
+                assert_eq!(found.as_ref(), expected, "{key:02x} {next:02x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_larger_than_64_bits_is_refused() {
+        let mut body = vec![0x10];
+        body.extend([0x80; 9]);
+        body.push(1);
+        assert!(decode_logs(&body).is_some());
+        body[10] = 2;
+        assert_eq!(decode_logs(&body), None);
+    }
+
+    #[test]
+    fn a_length_beyond_the_end_is_refused() {
+        let mut body = vec![0x0a];
+        body.extend([0xff; 9]);
+        body.push(1);
+        assert_eq!(decode_logs(&body), None);
     }
 }
