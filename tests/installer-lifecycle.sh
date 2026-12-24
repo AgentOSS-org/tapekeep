@@ -251,6 +251,14 @@ EOF
   grep -q 'needs a Linux with glibc' "$TMP/out" || fail "it does not say that musl is the reason"
 fi
 
+new_home blocked
+mkdir -p "$TMP/blocked"
+printf '#!/bin/sh\necho "curl: (22) The requested URL returned error: 403" >&2\nexit 22\n' > "$TMP/blocked/curl"
+chmod +x "$TMP/blocked/curl"
+if env -i HOME="$H" PATH="$TMP/blocked:$STUB:/usr/bin:/bin" sh "$INSTALLER" --version v0.1.0 --no-run-demo > "$TMP/out" 2>&1; then fail "a blocked download was taken for an install"; fi
+grep -q '^error: https://get.tapekeep.dev/v0.1.0/SHA256SUMS could not be downloaded; nothing was installed$' "$TMP/out" || fail "it does not name the address that is blocked"
+[[ -z "$(ls -A "$BIN")" ]] || fail "a blocked download left files behind"
+
 new_home path-set
 env -i HOME="$H" PATH="$BIN:$STUB:/usr/bin:/bin" sh "$INSTALLER" --version v0.1.0 --no-run-demo > "$TMP/out" 2>&1 || fail "install with a working PATH failed"
 grep -q 'PATH' "$TMP/out" && fail "the installer gave PATH advice that is not needed"
@@ -475,6 +483,11 @@ ps 1 -Version v0.1.0 -NoRunDemo
 grep -q 'OpenSSH signature verification failed' "$TMP/out" || fail "install.ps1 did not reject a changed checksum file"
 [[ ! -e "$BIN/tapekeep.exe" ]] || fail "install.ps1 installed an unverified program"
 cp "$TMP/original-sums" "$SERVED/v0.1.0/SHA256SUMS"
+
+new_home ps-blocked
+ps 1 -Version v0.3.0 -NoRunDemo
+grep -q 'https://get.tapekeep.dev/v0.3.0/SHA256SUMS could not be' "$TMP/out" || fail "install.ps1 does not name the address it can't reach"
+[[ -z "$(ls -A "$BIN")" ]] || fail "install.ps1 left files behind after a failed download"
 
 new_home ps-owned
 ps 0 -Version v0.1.0 -NoRunDemo

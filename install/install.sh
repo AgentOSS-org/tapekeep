@@ -534,15 +534,16 @@ fetch() {
 
 get() {
   if [ "$LOOK" -eq 0 ]; then
-    fetch "$1" -o "$2"
+    fetch "$1" -o "$2" || failed $? "$1"
     return
   fi
-  fetch "$1" -D "${WORK_DIR}/head" -o "$2" 2>"${WORK_DIR}/err" || failed $?
+  fetch "$1" -D "${WORK_DIR}/head" -o "$2" 2>"${WORK_DIR}/err" || failed $? "$1"
 }
 
 failed() {
   end_look
-  cat "${WORK_DIR}/err" >&2
+  [ ! -f "${WORK_DIR}/err" ] || cat "${WORK_DIR}/err" >&2
+  [ -z "${2:-}" ] || printf 'error: %s could not be downloaded; nothing was installed\n' "$2" >&2
   exit "$1"
 }
 
