@@ -96,7 +96,7 @@ seed_data() {
   printf 'client_id = "cli_01TEST"\nhost_label = "h"\n' > "$CFG/config.toml"
   touch "$CFG/redact.toml" "$CFG/traceignore" "$CFG/config.toml.new-01TEST"
   printf 'a%.0s' {1..64} > "$STATE/redact-placeholder.key"
-  touch "$STATE"/{allowlist-stops.json,amp-chats.json,client.db,client.db-wal,closed-folders.json,collector.lock,import.lock,last-poll-errors.json,last-update,last-update-check,local-archive.db,local-archive.db-shm,local-archive.db.pre-v2.bak,local-archive.db.server,local-archive.db.server.lock,older-chats.json,tapekeepd.log,tapekeepd.pid,traceignore-left-out.json,up.lock,update.lock} "$STATE/spool/a.zst"
+  touch "$STATE"/{allowlist-stops.json,amp-chats.json,chats-without-folder.json,client.db,client.db-wal,closed-folders.json,collector.lock,import.lock,last-poll-errors.json,last-update,last-update-check,local-archive.db,local-archive.db-shm,local-archive.db.pre-v2.bak,local-archive.db.server,local-archive.db.server.lock,older-chats.json,tapekeepd.log,tapekeepd.pid,traceignore-left-out.json,up.lock,update.lock} "$STATE/spool/a.zst"
 }
 seed_unit() {
   printf '[Unit]\nDescription=Tapekeep Local Loopback Archive Server\n[Service]\nExecStart=%s --db x serve\n' "$1" > "$UNITS/tapekeepd.service"

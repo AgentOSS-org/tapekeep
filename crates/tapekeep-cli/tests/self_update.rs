@@ -330,6 +330,18 @@ esac
     }
 
     #[test]
+    fn an_uninstall_after_an_update_leaves_nothing_even_if_tapekeep_never_ran() {
+        let home = Home::new();
+        home.new_release();
+        home.ok(&["update"]);
+        assert!(home.path(".local/state/tapekeep/last-update").exists());
+        let mut uninstall = home.installer();
+        let out = uninstall.args(["--uninstall", "--purge-data"]).output();
+        let said = text(&out.unwrap());
+        assert!(!home.path(".local/state/tapekeep").exists(), "{said}");
+    }
+
+    #[test]
     fn a_service_manager_that_never_answers_does_not_hold_up_an_update() {
         let home = Home::new();
         home.up(&["--background"]);

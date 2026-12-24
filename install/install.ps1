@@ -169,7 +169,7 @@ if ($Uninstall) {
   }
   if ($PurgeData) {
     Remove-DataDir (Get-DataDir $env:XDG_CONFIG_HOME ".config") "config.toml" '^client_id = "cli_[0-9A-Za-z]+"' @("redact.toml", "traceignore", "config.toml.new-*")
-    Remove-DataDir (Get-DataDir $env:XDG_STATE_HOME ".local/state") "redact-placeholder.key" '^[0-9a-f]{64}$' @("allowlist-stops.json", "amp-chats*", "client.db*", "closed-folders.json", "collector.lock", "import.lock", "local-archive.db*", "last-update", "last-update-check", "last-poll-errors.json", "older-chats.json", "tapekeepd.log", "tapekeepd.pid", "traceignore-left-out.json", "up.lock", "update.lock")
+    Remove-DataDir (Get-DataDir $env:XDG_STATE_HOME ".local/state") "redact-placeholder.key" '^[0-9a-f]{64}$' @("allowlist-stops.json", "amp-chats*", "chats-without-folder.json", "client.db*", "closed-folders.json", "collector.lock", "import.lock", "local-archive.db*", "last-update", "last-update-check", "last-poll-errors.json", "older-chats.json", "tapekeepd.log", "tapekeepd.pid", "traceignore-left-out.json", "up.lock", "update.lock")
   } else {
     Write-Host "Left config and archive data in place (pass -PurgeData to remove them)."
   }

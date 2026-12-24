@@ -296,7 +296,7 @@ uninstall() {
   if [ "$PURGE_DATA" -eq 1 ]; then
     purge_dir "${CFG_ROOT}/${SLUG}" config.toml '^client_id = "cli_[0-9A-Za-z]+"' redact.toml traceignore 'config.toml.new-*'
     purge_dir "${STATE_ROOT}/${SLUG}" redact-placeholder.key '^[0-9a-f]{64}$' \
-      allowlist-stops.json 'amp-chats*' 'client.db*' closed-folders.json collector.lock import.lock 'local-archive.db*' last-update last-update-check last-poll-errors.json older-chats.json tapekeepd.log tapekeepd.pid traceignore-left-out.json up.lock update.lock 'spool/*.zst' 'spool/*.zst.tmp'
+      allowlist-stops.json 'amp-chats*' chats-without-folder.json 'client.db*' closed-folders.json collector.lock import.lock 'local-archive.db*' last-update last-update-check last-poll-errors.json older-chats.json tapekeepd.log tapekeepd.pid traceignore-left-out.json up.lock update.lock 'spool/*.zst' 'spool/*.zst.tmp'
   else
     printf 'Left config and archive data in place (pass --purge-data to remove them).\n'
   fi

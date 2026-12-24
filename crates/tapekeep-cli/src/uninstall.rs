@@ -14,6 +14,7 @@ const CONFIG_FILES: &[&str] = &["redact.toml", "traceignore"];
 const CONFIG_PREFIXES: &[&str] = &["config.toml.new-"];
 const STATE_FILES: &[&str] = &[
     "allowlist-stops.json",
+    "chats-without-folder.json",
     "closed-folders.json",
     "collector.lock",
     "import.lock",

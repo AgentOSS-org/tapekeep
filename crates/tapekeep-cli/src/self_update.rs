@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use clap::ValueEnum;
 use semver::Version;
+use tapekeep_redact::load_or_create_placeholder_key;
 use tapekeep_schema::own_server::{STARTED_BY, StartedBy};
 
 use crate::amp::end_family;
@@ -149,6 +150,8 @@ fn run_installer(config_dir: &Path, program: &Path, args: [&str; 2], show: bool)
                 .arg("-BinDir")
                 .arg(dir)
                 .args(args.iter().filter(|a| !a.is_empty()))
+                // why: started from PowerShell 7, Windows PowerShell would look in the folders of the newer one and not find Get-FileHash
+                .env_remove("PSModulePath")
                 .stdin(Stdio::null())
                 .stdout(shown(show))
                 .stderr(Stdio::piped())
@@ -333,6 +336,9 @@ impl Update<'_> {
             None
         } else {
             fs::create_dir_all(self.state_dir).map_err(failed)?;
+            // why: an uninstall deletes this folder only if it holds this key, and `up` may never have run
+            load_or_create_placeholder_key(&self.state_dir.join("redact-placeholder.key"))
+                .map_err(failed)?;
             let mut options = fs::File::options();
             options.read(true).write(true).create(true).truncate(false);
             let lock = options.open(self.state_dir.join(LOCK)).map_err(failed)?;

@@ -220,4 +220,16 @@ SOAK_PID=""
 sh -n "$REPO_ROOT/install/install.sh"
 "$REPO_ROOT/install/install.sh" --help >/dev/null
 bash "$REPO_ROOT/tests/installer-lifecycle.sh"
+
+# why: otherwise this test runs only on the Macs and Windows machines of a release, and a fault in it stops the release
+tar -czf "$TMP_DIR/release.tar.gz" -C "$REPO_ROOT/target/release" tapekeep tapekeepd
+WAY=(python3 "$REPO_ROOT/tests/installer-real.py" --offline "$TMP_DIR/release.tar.gz")
+# why: the test needs the usual port, and in a network of its own nobody else has it
+if unshare --user --map-current-user --keep-caps --net true 2>/dev/null; then
+  unshare --user --map-current-user --keep-caps --net sh -c 'ip link set lo up && exec "$@"' sh "${WAY[@]}"
+elif ! (exec 3<> /dev/tcp/127.0.0.1/7620) 2>/dev/null; then
+  "${WAY[@]}"
+else
+  echo "[ttfv-soak-gate] NOT CHECKED: tests/installer-real.py (port 7620 is taken here)"
+fi
 echo "[ttfv-soak-gate] PASS"
