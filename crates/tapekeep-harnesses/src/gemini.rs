@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
@@ -34,6 +35,7 @@ struct Conversation {
     meta: serde_json::Map<String, Value>,
     messages: Vec<Value>,
     by_id: HashMap<String, usize>,
+    by_call: HashMap<(usize, String), usize>,
 }
 
 pub(crate) fn is_session_file(path: &Path) -> bool {
@@ -107,13 +109,13 @@ pub(crate) fn poll_gemini_file(
         let has_time = |v: &Value| parse_timestamp(v.get("timestamp")).is_some();
         let msg = &chat.messages[index];
         if copied.contains(&index) || !has_time(msg) {
-            let dated_calls: Vec<&str> = tool_calls(msg)
+            let dated_calls: HashSet<&str> = tool_calls(msg)
                 .filter(|c| !copied.contains(&index) && has_time(c))
                 .filter_map(|c| c["id"].as_str())
                 .collect();
             let is_dated = |e: &&EventRecord| {
                 let call = e.tool_call.as_ref().and_then(|c| c.call_id.as_deref());
-                call.is_some_and(|id| dated_calls.contains(&id))
+                call.is_some_and(|id| dated_calls.contains(id))
             };
             let made_up = found.iter().filter(|e| !is_dated(e));
             undated.extend(made_up.map(|e| e.event_uid.clone()));
@@ -179,6 +181,7 @@ pub(crate) fn poll_gemini_file(
 struct FirstFile {
     messages: HashSet<String>,
     calls: HashSet<String>,
+    // why: sorted by time, each with the highest number up to then
     places: Vec<(DateTime<Utc>, i64)>,
 }
 
@@ -211,17 +214,24 @@ impl FirstFile {
             .filter(|c| started(c).is_some_and(|t| t < start))
             .min_by_key(started)?;
         let calls = first.messages.iter().flat_map(tool_calls);
+        let mut places: Vec<(DateTime<Utc>, i64)> = first
+            .messages
+            .iter()
+            .enumerate()
+            .flat_map(|(i, msg)| message_events(namespace, session, i, msg, true).0)
+            .map(|ev| (ev.occurred_at, ev.seq_num))
+            .collect();
+        places.sort_unstable();
+        let mut highest = i64::MIN;
+        for (_, seq) in &mut places {
+            highest = highest.max(*seq);
+            *seq = highest;
+        }
         Some(Self {
             calls: calls
                 .filter_map(|c| c["id"].as_str().map(str::to_string))
                 .collect(),
-            places: first
-                .messages
-                .iter()
-                .enumerate()
-                .flat_map(|(i, msg)| message_events(namespace, session, i, msg, true).0)
-                .map(|ev| (ev.occurred_at, ev.seq_num))
-                .collect(),
+            places,
             messages: first.by_id.into_keys().collect(),
         })
     }
@@ -241,8 +251,8 @@ impl FirstFile {
     // why: the archive keeps the lower number of two copies, so numbers only go up here and nothing it has moves
     fn put_in_order(&self, events: &mut [EventRecord]) {
         for (n, ev) in (0..).zip(events) {
-            let before = self.places.iter().filter(|(at, _)| *at <= ev.occurred_at);
-            if let Some(place) = before.map(|(_, seq)| *seq).max()
+            let before = self.places.partition_point(|(at, _)| *at <= ev.occurred_at);
+            if let Some((_, place)) = before.checked_sub(1).map(|last| self.places[last])
                 && place > ev.seq_num
             {
                 ev.seq_num = place;
@@ -300,25 +310,40 @@ impl Conversation {
         let id = new["id"].as_str().map(str::to_string);
         let Some(&at) = id.as_ref().and_then(|id| self.by_id.get(id)) else {
             if let Some(id) = id {
-                self.by_id.insert(id, self.messages.len());
+                let at = self.messages.len();
+                for (n, call) in tool_calls(&new).enumerate() {
+                    let key = (at, call["id"].to_string());
+                    self.by_call.entry(key).or_insert(n);
+                }
+                self.by_id.insert(id, at);
             }
             self.messages.push(new);
             return;
         };
-        let old = std::mem::replace(&mut self.messages[at], new);
+        let mut old = std::mem::replace(&mut self.messages[at], new);
         let merged = &mut self.messages[at];
         for field in ["content", "thoughts", "tokens"] {
             if !is_blank(&old[field]) {
-                merged[field] = old[field].clone();
+                merged[field] = old[field].take();
             }
         }
         // why: later copies of a finished call may hold a shortened result
-        let mut calls = old["toolCalls"].as_array().cloned().unwrap_or_default();
-        for call in merged["toolCalls"].as_array().into_iter().flatten() {
-            match calls.iter_mut().find(|c| c["id"] == call["id"]) {
-                Some(known) if outcome(known).is_none() => *known = call.clone(),
-                Some(_) => {}
-                None => calls.push(call.clone()),
+        let mut calls = match old["toolCalls"].take() {
+            Value::Array(calls) => calls,
+            _ => Vec::new(),
+        };
+        for call in tool_calls(merged) {
+            match self.by_call.entry((at, call["id"].to_string())) {
+                Entry::Occupied(known) => {
+                    let known = &mut calls[*known.get()];
+                    if outcome(known).is_none() {
+                        *known = call.clone();
+                    }
+                }
+                Entry::Vacant(place) => {
+                    place.insert(calls.len());
+                    calls.push(call.clone());
+                }
             }
         }
         if !calls.is_empty() {
@@ -352,13 +377,17 @@ impl Conversation {
             gap.is_some_and(|gap| gap.num_milliseconds().abs() < COPY_PAUSES_MS)
         };
         let mut copied = HashSet::new();
-        for (at, msg) in self.messages.iter().enumerate() {
-            if msg["type"] != "gemini" || !msg["model"].is_null() || !msg["content"].is_array() {
-                continue;
+        let is_copy = |msg: &Value| {
+            msg["type"] == "gemini" && msg["model"].is_null() && msg["content"].is_array()
+        };
+        let mut first = 0;
+        while first < times.len() {
+            let end = (first + 1..times.len()).find(|i| !is_close(i - 1, *i));
+            let end = end.unwrap_or(times.len());
+            if self.messages[first..end].iter().any(is_copy) {
+                copied.extend(first..end);
             }
-            let first = (1..=at).rev().find(|i| !is_close(i - 1, *i)).unwrap_or(0);
-            let end = (at + 1..times.len()).find(|i| !is_close(i - 1, *i));
-            copied.extend(first..end.unwrap_or(times.len()));
+            first = end;
         }
         copied
     }
@@ -765,7 +794,9 @@ fn message_events(
         out.events[0].usage = Some(UsageRecord {
             dedup_key: format!("gemini-cli:{}:{}", session.external_session_id, out.key),
             // why: Gemini's "input" already includes the cached tokens, but not those of tool results
-            input_tokens: (count("input") - count("cached")).max(0) + count("tool"),
+            input_tokens: (count("input") - count("cached"))
+                .max(0)
+                .saturating_add(count("tool")),
             output_tokens: count("output"),
             cache_read_tokens: count("cached"),
             cache_write_tokens: 0,
@@ -884,6 +915,45 @@ pub(crate) mod tests {
     }
 
     const CALL: &str = "replace({\"file_path\":\"src/parser.rs\"})";
+
+    // why: comparing every message with every other one takes hours for a large file
+    #[test]
+    fn long_chats_are_read_in_reasonable_time() {
+        const MANY: usize = 5_000;
+        let began = std::time::Instant::now();
+        let message = |i: usize, id: &str, hour: usize| {
+            json!({"id": id, "type": "gemini", "timestamp": format!("2025-12-21T0{hour}:00:01Z"),
+                "content": [{"text": "x"}],
+                "toolCalls": [{"id": format!("{hour}t{i}"), "name": "a", "status": "success"}]})
+        };
+        let start = |hour: usize| json!({"sessionId": "s1", "startTime": format!("2025-12-21T0{hour}:00:00Z")});
+        let chat = |hour: usize| {
+            let messages = (0..MANY).map(|i| message(i, &format!("{hour}m{i}"), hour));
+            [start(hour)]
+                .into_iter()
+                .chain(messages)
+                .collect::<Vec<_>>()
+        };
+        let home = Home::new();
+        home.write("session-0-abcd1234.jsonl", &chat(6), true);
+        home.write("session-1-abcd1234.jsonl", &chat(8), true);
+        let sources = home.sources();
+        let second = sources
+            .iter()
+            .find(|s| s.path.ends_with("session-1-abcd1234.jsonl"));
+        let read = poll_gemini_file("team", second.unwrap(), None).unwrap();
+        assert!(read.events.len() > MANY);
+
+        let repeated: String = (0..MANY)
+            .map(|i| format!("{}\n", message(i, "m", 6)))
+            .collect();
+        let chat = Conversation::from_jsonl(&repeated);
+        assert_eq!(
+            chat.messages[0]["toolCalls"].as_array().unwrap().len(),
+            MANY
+        );
+        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+    }
 
     #[test]
     fn current_jsonl_sessions_are_read_with_tools_tokens_and_repo() {

@@ -775,8 +775,9 @@ fn uri_folder(uri: &Value) -> Option<String> {
     // why: Cursor writes `fsPath` only if something has asked for it before, but always `path`
     let path = filled("fsPath").or_else(|| {
         let path = filled("path").filter(|_| uri["scheme"] == "file")?;
-        let has_drive = path.as_bytes().get(2) == Some(&b':');
-        Some(if has_drive { &path[1..] } else { path })
+        let drive = path.strip_prefix('/');
+        let drive = drive.filter(|p| p.as_bytes().get(1) == Some(&b':'));
+        Some(drive.unwrap_or(path))
     })?;
     Some(path.to_string())
 }
@@ -1173,7 +1174,7 @@ impl BubbleEvents<'_> {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
         };
-        if usage.input_tokens + usage.output_tokens == 0 {
+        if usage.input_tokens == 0 && usage.output_tokens == 0 {
             return;
         }
         if self.events.is_empty() {

@@ -298,9 +298,10 @@ fn is_from_another_chat(request: &Value, id: &str) -> bool {
 fn replay_log(raw: &str) -> Option<Value> {
     let mut chat = None;
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(mut entry) = serde_json::from_str::<Value>(line) else {
+        let Ok(Value::Object(entry)) = serde_json::from_str(line) else {
             break;
         };
+        let mut entry = Value::Object(entry);
         let value = entry["v"].take();
         if entry["kind"] == 0 {
             chat = Some(value);
@@ -1311,6 +1312,14 @@ mod tests {
             checkpoint = out.next_checkpoint.or(checkpoint);
         }
         events
+    }
+
+    #[test]
+    fn a_line_that_is_no_object_ends_the_log_like_a_damaged_one() {
+        for line in ["\"x\"", "[1]", "7", "true"] {
+            let log = format!("{{\"kind\":0,\"v\":{{\"a\":1}}}}\n{line}\n");
+            assert_eq!(replay_log(&log), Some(json!({"a": 1})));
+        }
     }
 
     #[test]

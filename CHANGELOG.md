@@ -11,6 +11,8 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - `tapekeep up --background` no longer hangs for minutes when your computer's service manager doesn't answer. It stops after ten seconds and says what to do.
 - `tapekeep update` installs the newest signed version and starts the server again. `--check` only looks. On Linux and Mac, `--auto on` lets the background service look once a day; it is off unless you turn it on.
 - If a download is blocked or missing, the installer names the address and says that nothing was installed.
+- A damaged line in an old Codex log or in a Copilot chat, or a Cursor folder that begins with a letter such as `é`, no longer stops the reader.
+- Long Gemini CLI chats are read much faster. Before, a chat of a few megabytes could keep Tapekeep busy for a very long time.
 
 ## [1.0.2] - 2026-12-24
 
