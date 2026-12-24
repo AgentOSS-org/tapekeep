@@ -1,0 +1,1 @@
+[{"role":"assistant","content":[{"type":"tool_use","id":1,"name":"Read","input":"not-obj"}]}]

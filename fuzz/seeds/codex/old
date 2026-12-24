@@ -1,0 +1,7 @@
+{"id":"th1","timestamp":"2025-12-21T07:00:01Z","instructions":null,"git":{"repository_url":"https://github.com/acme/alpha.git"}}
+{"record_type":"state"}
+{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/work/alpha</cwd>\n</environment_context>"}]}
+{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix it"}]}
+{"type":"local_shell_call","call_id":"c1","action":{"type":"exec","command":["ls"],"working_directory":"/work/alpha"}}
+{"type":"function_call_output","call_id":"c1","output":"{\"output\":\"no\",\"metadata\":{\"exit_code\":2,\"duration_seconds\":0.1}}"}
+{"type":"reasoning","summary":[{"type":"summary_text","text":"Look"}]}

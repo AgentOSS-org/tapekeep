@@ -1,0 +1,6 @@
+{"type":"session","id":"s1","timestamp":"2025-12-21T07:00:00Z","cwd":"/work/alpha","parentSession":"/x/2025_s0.jsonl"}
+{"type":"model_change","id":"e0","modelId":"model-p","timestamp":"2025-12-21T07:00:01Z"}
+{"type":"message","id":"e1","parentId":"e0","timestamp":"2025-12-21T07:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Fix it"}]}}
+{"type":"message","id":"e2","parentId":"e1","timestamp":"2025-12-21T07:00:02Z","message":{"role":"assistant","model":"model-p","stopReason":"error","errorMessage":"overloaded","content":[{"type":"thinking","thinking":"Look"},{"type":"text","text":"Yes"},{"type":"toolCall","id":"t1","name":"edit","arguments":{"path":"a.rs"}}],"usage":{"input":9,"output":3,"cacheRead":2,"cacheWrite":1}}}
+{"type":"message","id":"e3","timestamp":"2025-12-21T07:00:03Z","message":{"role":"toolResult","toolCallId":"t1","toolName":"edit","isError":true,"content":[{"type":"text","text":"no such file"}]}}
+{"type":"compaction","id":"e4","summary":"Done so far","timestamp":1766300400000}
