@@ -2624,8 +2624,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 eprintln!("{}", when_they_start_again(&unreached));
             }
             let cfg = load_config(&config_dir).unwrap_or_default();
-            let goes_on =
-                unreached.is_empty() && background::goes_on_in_a_window(&cfg, &state_dir).await;
+            let goes_on = unreached.is_empty()
+                && background::goes_on_in_a_window(&cfg, &state_dir, &stopped_services);
             if json_mode {
                 println!(
                     "{}",
