@@ -22,10 +22,23 @@ pub(crate) fn is_recording(state_dir: &Path) -> Option<bool> {
     }
 }
 
+fn is_team(cfg: &ClientConfig) -> bool {
+    cfg.server_url.is_some() && cfg.local_archive.is_none() && !cfg.is_unnamed_local_archive()
+}
+
+// why: only one can record, so where the service did, no window goes on, and on a Mac it can end later
+pub(crate) fn goes_on_in_a_window(
+    cfg: &ClientConfig,
+    state_dir: &Path,
+    stopped: &[String],
+) -> bool {
+    !is_team(cfg)
+        && !stopped.iter().any(|unit| unit.contains("watch"))
+        && is_recording(state_dir) == Some(true)
+}
+
 pub(crate) fn describe(cfg: &ClientConfig, state_dir: &Path) -> String {
-    let is_team =
-        cfg.server_url.is_some() && cfg.local_archive.is_none() && !cfg.is_unnamed_local_archive();
-    let (open, service) = match is_team {
+    let (open, service) = match is_team(cfg) {
         true => ("tapekeep watch", "tapekeep service install --enable"),
         false => ("tapekeep up", "tapekeep up --background"),
     };
