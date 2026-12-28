@@ -517,6 +517,13 @@ pub struct BatchEnvelope {
     pub events: Vec<EventRecord>,
 }
 
+const MAX_ID_BYTES: usize = 200;
+
+fn is_id(id: &str) -> bool {
+    let is_divider = |c: char| c == '/' || c == '\\' || c.is_control() || c.is_whitespace();
+    (1..=MAX_ID_BYTES).contains(&id.len()) && !id.contains(is_divider)
+}
+
 impl BatchEnvelope {
     pub fn validate(&self) -> Result<(), SchemaError> {
         if self.schema_version != WIRE_SCHEMA_VERSION {
@@ -543,6 +550,14 @@ impl BatchEnvelope {
         }
         if self.client_id.trim().is_empty() {
             return Err(SchemaError::InvalidBatch("client_id is empty".into()));
+        }
+        let of_sessions = self.sessions.iter().map(|s| &s.session_uid);
+        let of_events = self.events.iter().map(|e| &e.session_uid);
+        if !of_sessions.chain(of_events).all(|uid| is_id(uid)) {
+            return Err(SchemaError::InvalidBatch(format!(
+                "a session_uid must have 1 to {MAX_ID_BYTES} characters, \
+                 without spaces, slashes, backslashes or control characters"
+            )));
         }
         for ev in &self.events {
             if ev.raw_verbatim_json.len() > MAX_SINGLE_EVENT_RAW_BYTES {
