@@ -389,6 +389,15 @@ async fn apply_postgres_migrations(
         .map_err(pg_err)?;
         tx.commit().await.map_err(pg_err)?;
     }
+    let tx = client.transaction().await.map_err(pg_err)?;
+    let is_false = crate::has_false_tokens_sql();
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM sessions WHERE {is_false})");
+    if tx.query_one(&sql, &[]).await.map_err(pg_err)?.get(0) {
+        tx.batch_execute(&crate::repair_false_tokens_sql())
+            .await
+            .map_err(pg_err)?;
+    }
+    tx.commit().await.map_err(pg_err)?;
     client
         .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK])
         .await
@@ -1716,7 +1725,7 @@ impl ArchiveStore for PostgresStore {
         {
             let mut occ = ev.occurred_at.to_rfc3339();
             let kind_s = ev.event_kind.as_str();
-            let red_cnt = ev.redaction_count as i64;
+            let red_cnt = crate::hidden_in(ev);
             let Some(session_uid) = stored_sessions.get(ev.session_uid.as_str()) else {
                 return Err(StoreError::Conflict(format!(
                     "session '{}'",

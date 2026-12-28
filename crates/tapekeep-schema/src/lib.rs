@@ -452,11 +452,12 @@ pub struct UsageRecord {
     pub reasoning_tokens: i64,
 }
 
-const MOST_TOKENS: i64 = 10_000_000_000;
+pub const MOST_TOKENS_OF_A_REPLY: i64 = 10_000_000_000;
 
 // why: a damaged log can hold any number. No reply has this many tokens, and a few of the largest numbers do not fit in a sum
 pub fn token_count(told: Option<i64>) -> i64 {
-    told.filter(|n| (0..=MOST_TOKENS).contains(n)).unwrap_or(0)
+    told.filter(|n| (0..=MOST_TOKENS_OF_A_REPLY).contains(n))
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -793,7 +794,7 @@ mod tests {
 
     #[test]
     fn only_a_count_that_a_reply_can_have_counts() {
-        let most = MOST_TOKENS;
+        let most = MOST_TOKENS_OF_A_REPLY;
         for (told, wanted) in [
             (None, 0),
             (Some(i64::MIN), 0),
