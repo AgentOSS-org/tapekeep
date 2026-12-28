@@ -31,6 +31,7 @@ pub const E_RATE_LIMITED: &str = "E_RATE_LIMITED";
 pub const E_PROTOCOL_MISMATCH: &str = "E_PROTOCOL_MISMATCH";
 pub const E_FEEDBACK_DISABLED: &str = "E_FEEDBACK_DISABLED";
 pub const E_SERVER_UNREACHABLE: &str = "E_SERVER_UNREACHABLE";
+pub const E_SERVICE_UNAVAILABLE: &str = "E_SERVICE_UNAVAILABLE";
 pub const E_INTERNAL: &str = "E_INTERNAL";
 pub const E_DAMAGED_ENTRIES: &str = "E_DAMAGED_ENTRIES";
 pub const DAMAGED_ENTRIES_HEADER: &str = "x-tapekeep-damaged-entries";

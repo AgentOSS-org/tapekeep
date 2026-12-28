@@ -180,7 +180,7 @@ tapekeep ingest --flush < sessions.jsonl
 
 **Give each line a `timestamp` or an `id`.** Without either, each import stores the line again. When you import a growing file, Tapekeep compares all fields, ignoring field order and formatting. It preserves identical lines that occur twice in the same file.
 
-The maximum line size is 3 MiB. If a line cannot be read, the command reports its number and exits with an error.
+The maximum line size is 3 MiB. If a line cannot be read or holds no message, the command reports its number and exits with an error.
 
 ## Collect OpenTelemetry
 

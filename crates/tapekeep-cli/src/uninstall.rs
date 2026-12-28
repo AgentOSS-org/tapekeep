@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::mcp_config::{self, CLIENTS, McpClient, WRITTEN_CONFIGS};
 use crate::quoting::{plist_string, systemd_program};
 use crate::service_manager;
 
@@ -21,6 +23,7 @@ const STATE_FILES: &[&str] = &[
     "last-poll-errors.json",
     "last-update",
     "last-update-check",
+    WRITTEN_CONFIGS,
     "older-chats.json",
     "tapekeepd.log",
     "tapekeepd.pid",
@@ -40,6 +43,7 @@ pub struct Kept {
 pub struct Report {
     pub removed: Vec<String>,
     pub kept: Vec<Kept>,
+    pub mcp_backups: Vec<String>,
 }
 
 pub struct Uninstaller<'a> {
@@ -70,6 +74,18 @@ pub(crate) fn read_plain(path: &Path) -> Option<String> {
 pub(crate) fn sha256_of(path: &Path) -> Option<String> {
     let digest = Sha256::digest(fs::read(path).ok()?);
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+// why: the program itself may be gone already, but its folder still says which one was meant
+fn resolved(program: &Path) -> PathBuf {
+    let in_its_folder = || {
+        let folder = fs::canonicalize(program.parent()?).ok()?;
+        Some(folder.join(program.file_name()?))
+    };
+    fs::canonicalize(program)
+        .ok()
+        .or_else(in_its_folder)
+        .unwrap_or_else(|| program.to_path_buf())
 }
 
 fn is_our_path_line(line: &[u8], bin_dir: &Path) -> bool {
@@ -261,6 +277,92 @@ impl Uninstaller<'_> {
         }
     }
 
+    // why: this comes before `binaries`, because the receipt there proves which program is ours
+    pub fn mcp_entries(&mut self, state_dir: &Path, env: impl Fn(&str) -> Option<OsString>) {
+        let installed = self.bin_dir().join(exe_name("tapekeep"));
+        let mut programs = vec![resolved(self.exe)];
+        if !present(&installed) || receipt_lists(&installed) {
+            programs.push(resolved(&installed));
+        }
+        let is_ours = |program: &str| {
+            let program = Path::new(program);
+            program.is_absolute() && programs.contains(&resolved(program))
+        };
+        let usual = CLIENTS.map(|c| (c, c.config_path(self.home, |_| None)));
+        let moved = CLIENTS.map(|c| (c, c.config_path(self.home, &env)));
+        let written = mcp_config::written_configs(state_dir);
+        let mut seen: Vec<(McpClient, PathBuf)> = Vec::new();
+        let mut files: Vec<(McpClient, PathBuf)> = Vec::new();
+        for (client, path) in usual.into_iter().chain(moved).chain(written) {
+            // why: a linked file is changed where it is, so that the link stays
+            let Ok(real) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !seen.contains(&(client, real.clone())) {
+                let is_linked = !is_plain(&path, false);
+                files.push((client, if is_linked { real.clone() } else { path }));
+                seen.push((client, real));
+            }
+        }
+        let mut is_done = true;
+        for (client, path) in files {
+            is_done &= self.mcp_entry(client, &path, is_ours);
+            let backup = mcp_config::backup_of(&path);
+            if is_plain(&backup, false) {
+                self.report.mcp_backups.push(backup.display().to_string());
+            }
+        }
+        if is_done && !self.dry_run && fs::remove_file(state_dir.join(WRITTEN_CONFIGS)).is_ok() {
+            let _ = fs::remove_dir(state_dir);
+        }
+    }
+
+    fn mcp_entry(
+        &mut self,
+        client: McpClient,
+        path: &Path,
+        is_ours: impl Fn(&str) -> bool,
+    ) -> bool {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.keep(path, format!("could not be read: {e}. If it has a `tapekeep` entry, take that out yourself"));
+                return false;
+            }
+        };
+        let rest = match mcp_config::without_entry(client, &text, is_ours) {
+            Ok(Some(rest)) => rest,
+            Ok(None) => return true,
+            Err(_) if !mcp_config::names_tapekeep(&text) => return true,
+            Err(_) => {
+                self.keep(path, "it is not in a form Tapekeep can edit safely; take its `tapekeep` entry out yourself");
+                return false;
+            }
+        };
+        if !self.dry_run {
+            // why: without a backup the file was not there before Tapekeep wrote it
+            let is_only_ours = rest.trim().is_empty() && !present(&mcp_config::backup_of(path));
+            let changed = if is_only_ours {
+                fs::remove_file(path)
+            } else if rest.is_empty() && client != McpClient::Codex {
+                mcp_config::put_in_place(path, "{}\n")
+            } else {
+                mcp_config::put_in_place(path, &rest)
+            };
+            if let Err(e) = changed {
+                self.keep(
+                    path,
+                    format!("its `tapekeep` entry could not be taken out: {e}"),
+                );
+                return false;
+            }
+        }
+        let name = client.display_name();
+        let removed = format!("the tapekeep entry for {name} in {}", path.display());
+        self.report.removed.push(removed);
+        true
+    }
+
     pub fn binaries(&mut self) {
         let dir = self.bin_dir();
         let mut left = false;
@@ -440,6 +542,84 @@ impl Uninstaller<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp_config::{McpEntry, TokenSource};
+
+    fn add_entry(client: McpClient, exe: &Path, path: &Path) {
+        let exe = exe.to_str().unwrap();
+        let url = "http://127.0.0.1:7620";
+        McpEntry::new(client, exe, url, None, &TokenSource::Saved)
+            .unwrap()
+            .write(path)
+            .unwrap();
+    }
+
+    fn take_out(home: &Path, exe: &Path, state_dir: &Path, dry_run: bool) -> Report {
+        let mut job = Uninstaller {
+            home,
+            exe,
+            dry_run,
+            report: Report::default(),
+        };
+        job.mcp_entries(state_dir, |_| None);
+        job.report
+    }
+
+    #[test]
+    fn mcp_entries_of_this_install_go_and_later_edits_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let (exe, state) = (home.join("tapekeep"), home.join("state"));
+        fs::write(&exe, "program").unwrap();
+        let claude = home.join(".claude.json");
+        fs::write(&claude, "{\"theme\": \"dark\"}").unwrap();
+        for client in CLIENTS {
+            add_entry(client, &exe, &client.config_path(&home, |_| None));
+        }
+        let moved = home.join("elsewhere/config.toml");
+        add_entry(McpClient::Codex, &exe, &moved);
+        mcp_config::remember_config(&state, McpClient::Codex, &moved).unwrap();
+        let edited = fs::read_to_string(&claude)
+            .unwrap()
+            .replace("dark", "light");
+        fs::write(&claude, &edited).unwrap();
+
+        let would = take_out(&home, &exe, &state, true);
+        assert_eq!(would.removed.len(), 7, "{would:?}");
+        assert_eq!(fs::read_to_string(&claude).unwrap(), edited);
+        assert!(moved.is_file() && state.is_dir());
+
+        let done = take_out(&home, &exe, &state, false);
+        assert_eq!(done.removed, would.removed);
+        assert!(done.kept.is_empty(), "{done:?}");
+        let backup = mcp_config::backup_of(&claude);
+        assert_eq!(done.mcp_backups, [backup.display().to_string()]);
+        assert!(fs::read_to_string(&backup).unwrap().contains("dark"));
+        let left: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude).unwrap()).unwrap();
+        assert_eq!(left, serde_json::json!({ "theme": "light" }));
+        assert!(!moved.exists() && !state.exists());
+        assert!(!home.join(".cursor/mcp.json").exists());
+        assert!(take_out(&home, &exe, &state, false).removed.is_empty());
+    }
+
+    #[test]
+    fn mcp_entries_of_another_install_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let (exe, other) = (home.join("tapekeep"), home.join("other/tapekeep"));
+        let config = McpClient::Cursor.config_path(&home, |_| None);
+        add_entry(McpClient::Cursor, &other, &config);
+        let before = fs::read_to_string(&config).unwrap();
+        let gemini = McpClient::GeminiCli.config_path(&home, |_| None);
+        fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+        fs::write(&gemini, "// my own note about tapekeep\n{}").unwrap();
+
+        let report = take_out(&home, &exe, &home.join("state"), false);
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), before);
+        assert_eq!(report.kept.len(), 1, "{report:?}");
+        assert_eq!(report.kept[0].path, gemini.display().to_string());
+    }
 
     #[test]
     fn both_installers_remove_the_same_files() {

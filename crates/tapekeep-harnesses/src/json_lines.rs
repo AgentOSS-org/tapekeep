@@ -223,6 +223,9 @@ impl JsonLines {
 
     fn add_message(&mut self, harness: HarnessKind, line: &Value, raw: &str) {
         let fields = &Fields::of(line);
+        if harness == HarnessKind::GenericJsonl && !fields.has_message() {
+            return self.skip(NO_MESSAGE);
+        }
         let external_id = fields
             .text(&["session_id", "sessionId"])
             .unwrap_or_else(|| "generic-default".into());
@@ -405,6 +408,11 @@ impl<'a> Fields<'a> {
         }
     }
 
+    fn has_message(&self) -> bool {
+        let is_plain_message = self.line.get("message").is_some_and(|m| !m.is_null());
+        self.first(MESSAGE_KEYS).is_some() || (self.message.is_none() && is_plain_message)
+    }
+
     fn role(&self) -> Option<&'static str> {
         let named = self.text(&["role"]).or_else(|| self.text(&["type"]));
         match named.as_deref().map(str::to_ascii_lowercase).as_deref() {
@@ -427,6 +435,22 @@ const TIME_KEYS: &[&str] = &[
     "createdAt",
     "created",
 ];
+// why: a line with only a title or a type still says something about its session
+const MESSAGE_KEYS: &[&str] = &[
+    "role",
+    "type",
+    "content",
+    "text",
+    "reasoning_content",
+    "reasoning",
+    "thinking",
+    "tool_calls",
+    "tool_call_id",
+    "tool_use_id",
+    "usage",
+    "title",
+];
+const NO_MESSAGE: &str = "no message fields such as `role`, `content`, `tool_calls` or `usage`";
 const CALL_ID_KEYS: &[&str] = &["tool_call_id", "tool_use_id"];
 
 fn read_time(val: &Value) -> Option<DateTime<Utc>> {

@@ -4,9 +4,9 @@ use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::E_INVALID_INPUT;
 use crate::local_server::{INSTALL, UP};
 use crate::onboarding::CliError;
+use tapekeep_schema::E_SERVICE_UNAVAILABLE;
 
 pub(crate) const GOES_ON: &str = "Your computer's service manager doesn't answer, so the Tapekeep services can't be stopped now. One that collects sessions goes on until you restart your computer.";
 const ANSWER_LIMIT: Duration = Duration::from_secs(10);
@@ -74,7 +74,7 @@ fn run(mut command: Command) -> io::Result<Output> {
 
 pub(crate) fn no_background(instead: &str, later: &str) -> CliError {
     CliError::new(
-        E_INVALID_INPUT,
+        E_SERVICE_UNAVAILABLE,
         "your computer's service manager doesn't answer, so Tapekeep can't run in the background",
         format!(
             "Keep `{instead}` open instead. After the next restart of your computer, `{later}` works again."

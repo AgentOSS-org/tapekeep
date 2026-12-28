@@ -8,12 +8,16 @@ use anyhow::{Context, Result, bail};
 use tapekeep_harnesses::json_lines::{JsonLines, MAX_LINE_BYTES, OtlpMemory, Recall, SkippedLine};
 use tapekeep_redact::{REDACTOR_VERSION, Redactor};
 use tapekeep_schema::{
-    BatchEnvelope, EventRecord, HarnessKind, RedactionProof, SessionUpsert, WIRE_SCHEMA_VERSION,
-    derive_session_uid,
+    BatchEnvelope, E_INVALID_INPUT, EventRecord, HarnessKind, RedactionProof, SessionUpsert,
+    WIRE_SCHEMA_VERSION, derive_session_uid,
 };
 use tapekeep_spool::{ImportMemory, Queue};
 
+use crate::onboarding::CliError;
+use crate::tables::for_reader;
+
 const SKIPPED_LINES_SHOWN: usize = 5;
+const ONE_PER_LINE: &str = "Write one JSON object per line, not one spread over several lines, each with a message such as {\"role\":\"user\",\"content\":\"Fix the parser\"}. `tapekeep ingest --help` shows an example.";
 
 pub struct ImportTarget<'a> {
     pub namespace: &'a str,
@@ -128,7 +132,9 @@ impl ImportTarget<'_> {
         for row in memory.take_unreadable() {
             eprintln!(
                 "tapekeep: a note about the session {} cannot be read (import_memory in client.db, {} {}). The session goes on, but messages from before can be stored twice",
-                row.session_id, row.key, row.place
+                for_reader(&row.session_id),
+                for_reader(&row.key),
+                row.place
             );
         }
         let changes = memory.take_changes().into_iter().map(|told| ImportMemory {
@@ -219,10 +225,11 @@ impl ImportReport {
 
     pub fn fail_if_incomplete(&self) -> Result<()> {
         if !self.skipped.is_empty() {
-            bail!(
+            let message = format!(
                 "{} line(s) were not imported. Fix them and import the file again; lines with a time or an id are not stored twice",
                 self.skipped.len()
             );
+            return Err(CliError::new(E_INVALID_INPUT, message, ONE_PER_LINE).into());
         }
         if self.events == 0 && self.held_back > 0 {
             bail!("nothing was imported");

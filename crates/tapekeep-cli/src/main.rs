@@ -65,7 +65,7 @@ use quoting::{plist_string, systemd_program, systemd_refuses, systemd_word};
 pub(crate) use reqwest::{Body, Client, Response as HttpResponse, header::HeaderMap, redirect};
 use save_changes::{READ_WAIT, SAVE_WAIT, Server, is_in_use, save_changes, while_in_use};
 use serde::{Deserialize, Serialize};
-use tables::Window;
+use tables::{Window, clean, for_reader};
 use tapekeep_harnesses::{
     AdapterTier, DiscoveryConfig, HarnessInventoryItem, adapter_for, discover_all,
     inspect_harness_inventory, json_lines::JsonLines,
@@ -414,7 +414,8 @@ enum Command {
         action: ServiceAction,
     },
     #[command(
-        about = "Import sessions from your own agent: one JSON message per line on stdin (fields: README, \"Import your own sessions\")"
+        about = "Import sessions from your own agent: one JSON message per line on stdin",
+        after_help = "Example line:\n  {\"session_id\":\"run-42\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"role\":\"user\",\"content\":\"Fix the parser\"}\n\nAll fields: \"Import your own sessions\" in docs/guide.md, https://github.com/AgentOSS-org/tapekeep/blob/main/docs/guide.md#import-your-own-sessions"
     )]
     Ingest {
         #[arg(long, default_value = "jsonl", help = "Input format: jsonl or otel")]
@@ -1104,7 +1105,7 @@ fn print_harness_inventory(items: &[HarnessInventoryItem]) {
                 println!(
                     "      [{:<7}]  {} ({state})",
                     loc.origin,
-                    loc.path.display()
+                    printable(&loc.path.to_string_lossy())
                 );
             }
         }
@@ -1659,9 +1660,9 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     src.harness.as_str(),
                     tier,
                     src.size_bytes,
-                    src.path.display(),
+                    printable(&src.path.to_string_lossy()),
                     "",
-                    src.note
+                    for_reader(&src.note)
                 )
                 .is_err()
                 {
@@ -2282,6 +2283,15 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 let entry = McpEntry::new(harness, &exe, target_url, custom_config_dir, &token)?;
                 let dest_path = harness.config_path(&home, |k| std::env::var_os(k));
                 let written = write.then(|| entry.write(&dest_path)).transpose()?;
+                if written.is_some()
+                    && dest_path != harness.config_path(&home, |_| None)
+                    && let Err(e) = mcp_config::remember_config(&state_dir, harness, &dest_path)
+                {
+                    eprintln!(
+                        "`tapekeep uninstall` may not find {} later: {e}",
+                        dest_path.display()
+                    );
+                }
                 let uses_saved_token = token == TokenSource::Saved;
                 if json_mode {
                     let backup = match &written {
@@ -2612,7 +2622,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 }
                 println!("  Poll errors      : {}", poll_errors.len());
                 for pe in poll_errors.iter().take(5) {
-                    println!("    - [{}] {}: {}", pe.harness, pe.path, pe.error);
+                    let line = format!("    - [{}] {}: {}", pe.harness, pe.path, pe.error);
+                    println!("{}", for_reader(&line));
                 }
                 println!(
                     "  Feedback opt-in  : {}",
@@ -2714,11 +2725,16 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 None
             };
             job.completions();
+            job.mcp_entries(&state_dir, |name| std::env::var_os(name));
             job.binaries();
             if purge_data {
                 job.purge(&config_dir, &state_dir);
             }
-            let uninstall::Report { removed, kept } = job.report;
+            let uninstall::Report {
+                removed,
+                kept,
+                mcp_backups,
+            } = job.report;
             if json_mode {
                 println!(
                     "{}",
@@ -2728,6 +2744,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                         "stopped_local_daemon_pid": stopped_pid,
                         "paths": removed,
                         "kept": kept,
+                        "mcp_backups": mcp_backups,
                     }))
                     .unwrap_or_default()
                 );
@@ -2740,7 +2757,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 }
                 if removed.is_empty() && kept.is_empty() {
                     println!(
-                        "No installed Tapekeep binaries, completions, or service units found."
+                        "No installed Tapekeep binaries, completions, service units, or MCP entries found."
                     );
                 } else {
                     let verb = if dry_run { "Would remove" } else { "Removed" };
@@ -2754,6 +2771,13 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                             state_dir.display()
                         );
                     }
+                }
+            }
+            if !json_mode {
+                for backup in &mcp_backups {
+                    println!(
+                        "Your MCP config from before Tapekeep is still in {backup}. Delete it if you don't need it."
+                    );
                 }
             }
             if !kept.is_empty() {
@@ -2812,9 +2836,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             } else {
                 let shown = match Window::of_a_person() {
                     Some(window) => window.search(&body),
-                    None => {
-                        tables::for_reader(format_search_table(&body), io::stdout().is_terminal())
-                    }
+                    None => for_reader(&format_search_table(&body)),
                 };
                 print!("{shown}");
             }
@@ -2878,7 +2900,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 );
             } else {
                 let shown = format_session_detail(&body, raw, all);
-                print!("{}", tables::for_reader(shown, io::stdout().is_terminal()));
+                print!("{}", for_reader(&shown));
             }
             Ok(())
         }
@@ -2920,9 +2942,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             } else {
                 let shown = match Window::of_a_person() {
                     Some(window) => window.failures(&body),
-                    None => {
-                        tables::for_reader(format_failures_table(&body), io::stdout().is_terminal())
-                    }
+                    None => for_reader(&format_failures_table(&body)),
                 };
                 print!("{shown}");
             }
@@ -2950,9 +2970,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             } else {
                 let shown = match Window::of_a_person() {
                     Some(window) => window.stats(&body),
-                    None => {
-                        tables::for_reader(format_stats_report(&body), io::stdout().is_terminal())
-                    }
+                    None => for_reader(&format_stats_report(&body)),
                 };
                 print!("{shown}");
             }
@@ -3115,7 +3133,7 @@ async fn run_legacy_commands(
 
             let mut report_rows = Vec::new();
             macro_rules! say {
-                ($($arg:tt)*) => { if !json_mode { println!($($arg)*) } };
+                ($($arg:tt)*) => { if !json_mode { println!("{}", for_reader(&format_args!($($arg)*).to_string())) } };
             }
             say!(
                 "Tapekeep dry-run redaction preview (redactor v{}, ruleset {}...)",
@@ -3160,7 +3178,7 @@ async fn run_legacy_commands(
                         let found = out.events.len();
                         out.hold_back(&src, None);
                         if found > 0 && out.events.is_empty() && !out.more {
-                            println!("[IGNORED .traceignore] {}", src.path.display());
+                            say!("[IGNORED .traceignore] {}", src.path.display());
                             continue;
                         }
                         scanned += 1;
@@ -4128,7 +4146,7 @@ async fn run_legacy_commands(
                         late.len()
                     );
                     for id in &late {
-                        println!("  - {id}");
+                        println!("  - {}", printable(id));
                     }
                 }
                 println!(
@@ -4137,7 +4155,8 @@ async fn run_legacy_commands(
                 );
                 println!("Last Poll Errors : {}", poll_errors.len());
                 for pe in poll_errors.iter().take(5) {
-                    println!("  - [{}] {}: {}", pe.harness, pe.path, pe.error);
+                    let line = format!("  - [{}] {}: {}", pe.harness, pe.path, pe.error);
+                    println!("{}", for_reader(&line));
                 }
                 if poll_errors.len() > 5 {
                     println!(
@@ -4281,7 +4300,7 @@ fn print_missing(label: &str, queue: &QueueStatus, unread_files: usize, closed: 
             .iter()
             .enumerate()
     {
-        println!("{}{line}", if i == 0 { label } else { &pad });
+        println!("{}{}", if i == 0 { label } else { &pad }, for_reader(line));
     }
 }
 
@@ -4487,7 +4506,7 @@ fn export_file_error(out: &Path, err: &io::Error) -> CliError {
 }
 
 fn trunc_cell(s: &str, max: usize) -> String {
-    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = clean(s);
     let mut out: String = clean.chars().take(max).collect();
     if clean.chars().count() > max && max > 1 {
         out.pop();
@@ -4553,14 +4572,14 @@ fn session_cells(s: &serde_json::Value) -> [String; 8] {
         None => title_of(s).to_string(),
     };
     [
-        uid.to_string(),
+        clean(uid),
         trunc_cell(harness, 12),
         trunc_cell(&format!("@{actor}"), 10),
-        repo.to_string(),
+        clean(repo),
         ev.to_string(),
         err.to_string(),
         format_compact_count(tok),
-        title,
+        clean(&title),
     ]
 }
 
@@ -4686,6 +4705,9 @@ fn format_session_detail(body: &serde_json::Value, show_raw: bool, show_all: boo
         .get("primary_model")
         .and_then(|v| v.as_str())
         .unwrap_or("-");
+    // why: a line break in one of these could pass for a line of Tapekeep's own
+    let [uid, title, harness, actor, repo, branch, model] =
+        [uid, title, harness, actor, repo, branch, model].map(clean);
     let in_tok = ses
         .get("input_tokens")
         .and_then(|v| v.as_i64())
@@ -4723,7 +4745,7 @@ fn format_session_detail(body: &serde_json::Value, show_raw: bool, show_all: boo
                 let arr = pair.as_array()?;
                 let path = arr.first()?.as_str()?;
                 let op = arr.get(1)?.as_str().unwrap_or("touch");
-                Some(format!("{op}:{path}"))
+                Some(clean(&format!("{op}:{path}")))
             })
             .collect();
         let more = files.len().saturating_sub(8);
@@ -4750,10 +4772,10 @@ fn format_session_detail(body: &serde_json::Value, show_raw: bool, show_all: boo
             let tool = ev.get("tool_name").and_then(|v| v.as_str());
             let err = ev.get("error_summary").and_then(|v| v.as_str());
             let body_txt = ev.get("text_body").and_then(|v| v.as_str()).unwrap_or("");
-            let label = match tool {
+            let label = clean(&match tool {
                 Some(t) => format!("{kind}:{t}"),
                 None => kind.to_string(),
-            };
+            });
             let snippet = trunc_cell(err.unwrap_or(body_txt), 120);
             out.push_str(&format!("#{seq:03} [{label:<20}] {snippet}\n"));
             if show_raw && let Some(raw_json) = ev.get("raw_verbatim_json").and_then(|v| v.as_str())
@@ -5596,6 +5618,31 @@ mod tests {
             assert_eq!(rows(&full), 27, "{full}");
             assert!(!full.contains("hidden"), "{full}");
         }
+    }
+
+    #[test]
+    fn cells_lose_escape_codes_before_they_are_cut() {
+        assert_eq!(trunc_cell("\x1b[31mred", 20), "[31mred");
+        assert_eq!(trunc_cell("a\x1b]52;c;eA==\x07 b", 40), "a]52;c;eA== b");
+        assert_eq!(trunc_cell("\x1b\x1b\x1babc", 3), "abc");
+    }
+
+    #[test]
+    fn ingest_help_shows_a_line_that_works_and_where_the_fields_are() {
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("ingest")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("docs/guide.md") && !help.contains("README"));
+        let line = help.lines().find(|l| l.trim().starts_with('{')).unwrap();
+        let mut lines = JsonLines::new("ns", None);
+        lines.add_line(line.trim().as_bytes());
+        assert!(lines.skipped.is_empty(), "{line}");
+        assert_eq!((lines.untimed, lines.take().1.len()), (0, 1));
+        let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/guide.md");
+        let guide = fs::read_to_string(guide).unwrap();
+        assert!(guide.contains("\n## Import your own sessions\n"));
     }
 
     #[test]
