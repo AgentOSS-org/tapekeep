@@ -114,6 +114,131 @@ fn an_escaped_sign_does_not_end_a_named_secret() {
 }
 
 #[test]
+fn a_secret_in_quotes_is_hidden_up_to_the_closing_quote() {
+    for shape in [
+        "DB_PASSWORD=\"{}\"",
+        "SSH_PASSPHRASE='{}'",
+        "export DB_PASSWORD=\"{}\" && ./run",
+        "password: \"{}\"",
+        "password = '{}'",
+        "don't run PASSWORD='{}' here",
+        "MY_SECRET=\"{}\"",
+        "a\\nMY_TOKEN='{}'",
+        "docker run -e \"X=1\" -e DB_PASSWORD=\"{}\" image",
+        "{\\\"cmd\\\":\\\"DB_PASSWORD='{}'\\\"}",
+        "{\\\"cmd\\\":\\\"DB_PASSWORD=\\\\\\\"{}\\\\\\\"\\\"}",
+        "cut off: DB_PASSWORD=\\\"{}\\\", \\\"next\\\"",
+        "os.environ[\"DB_PASSWORD\"] = \"{}\"",
+        "os.environ['MY_TOKEN'] = '{}'",
+        "set -gx DB_PASSWORD \"{}\"",
+        "setx DB_PASSWORD \"{}\"",
+        concat!("curl -", "u 'bob:{}' https://a.example"),
+        concat!("curl --", "user=\"bob:{}\""),
+        "mysql -u root -p'{}' db",
+        "mysqldump -p\"{}\"",
+        "cut before its end: DB_PASSWORD=\"{}",
+    ] {
+        for value in [
+            "correct horse battery staple",
+            "my long pass phrase 2026",
+            "a, b; c `d` e",
+            ".starts, with a dot",
+        ] {
+            assert_hidden(shape, value);
+        }
+        assert_hidden(shape, PLAIN);
+    }
+    for (text, rest) in [
+        (r#"DB_PASSWORD="say \"hello\" to them" next"#, "\" next"),
+        (r#"DB_PASSWORD="ends in a \\" next"#, "\" next"),
+        (
+            r#"{\"cmd\":\"DB_PASSWORD=\\\"say \\\\\\\"hello\\\\\\\" to\\\" next\"}"#,
+            r#"\\\" next\"}"#,
+        ),
+        ("DB_PASSWORD='one two three' USER='bob'", "' USER='bob'"),
+        ("DB_PASSWORD='one two three'\nUSER='bob'", "'\nUSER='bob'"),
+    ] {
+        let out = REDACTOR.scrub_text(text, false).text;
+        let (_, after) = out.split_once("[REDACTED:env_secret:").unwrap();
+        assert_eq!(after.split_once(']').unwrap().1, rest, "{text} -> {out}");
+    }
+}
+
+#[test]
+fn a_secret_without_quotes_goes_on_after_a_comma() {
+    for shape in [
+        "DB_PASSWORD={}",
+        "DB_PASSWORD={}\nUSER=bob",
+        "export DB_PASSWORD={} && ./run",
+        "docker run -e DB_PASSWORD={} image",
+        "password: {}",
+        "db:\n  password: {}\n  user: bob",
+        "password={}\r\nuser=bob",
+        "MY_SECRET={}",
+        "{\\\"cmd\\\":\\\"DB_PASSWORD={}\\\"}",
+        "a\\nDB_PASSWORD={}\\nUSER=bob",
+    ] {
+        for value in [
+            "p@ss,w0rdXYZ123456",
+            "p,q,r,s,t,u,v",
+            "long-enough,p@ss,w0rd==",
+            "p@ss'w0rdXYZ123456",
+            r"p@ss\,w0rdXYZ123456",
+        ] {
+            assert_hidden(shape, value);
+        }
+    }
+    for shape in ["DB_PASSWORD={}", "db:\n  password: {}\n"] {
+        assert_hidden(shape, "p@ss;w0rdXYZ123456");
+    }
+    for (text, wanted) in [
+        ("PASSWORD=made-up-0001,user=bob", ",user=bob"),
+        (
+            "Server=x;Password=made-up-0001;Database=foo",
+            ";Database=foo",
+        ),
+        ("PASSWORD=made-up-0001, and more", ", and more"),
+        ("PASSWORD=made-up-0001;npm start", ";npm start"),
+        (
+            "{\"a\":\"PASSWORD=made-up-0001\",\"b\":\"c\"}",
+            "\",\"b\":\"c\"}",
+        ),
+    ] {
+        let out = REDACTOR.scrub_text(text, false).text;
+        assert!(out.ends_with(&format!("]{wanted}")), "{text} -> {out}");
+    }
+}
+
+#[test]
+fn text_beside_the_name_of_a_secret_stays() {
+    for text in [
+        "let url = \"/x?password=\" + encode(pw) + \"&user=\" + user;",
+        "\"SELECT 1 WHERE password='\" + pw + \"' AND user='\" + user + \"'\"",
+        "'password='.$pw.'&user='.$user",
+        "print(\"password=\", pw, \"user=\", user)",
+        "if password == \"\" { return Err(\"no password was given\") }",
+        "password=\"\"; echo \"a long line of text\"",
+        "DB_PASSWORD=\"$(op read op://vault/db/password)\"",
+        "DB_TOKEN=\"${CI_JOB_TOKEN}\"",
+        "password: \"{{ vault_db_password }}\"",
+        "password: \"${{ secrets.DB_PASSWORD }}\"",
+        "f(password=pw,user,host,port)",
+        "function({password:e},t,n,r,o){return e}",
+        "password = input(\"Enter it: \")",
+        "password: string; name: string; email: string",
+        "x['password'] = ask('Password: ')\nwhile not x['confirm']:\n    x['confirm'] = ask('Again: ')",
+        "fn from(key: &str, password: Ref<'_>) -> Result<Self>",
+        "the password: it is not \"in this line\"",
+    ] {
+        assert_eq!(REDACTOR.scrub_text(text, false).text, text);
+        let json = serde_json::json!({ "a": text, "b": "it's here" }).to_string();
+        assert_eq!(REDACTOR.scrub_json_str(&json, false).unwrap().text, json);
+    }
+    let json = r#"{"PASSWORD=":"PASSWORD=","b":"PASSWORD='","c":"it's a long text"}"#;
+    assert_eq!(REDACTOR.scrub_json_str(json, false).unwrap().text, json);
+}
+
+#[test]
 fn a_random_value_is_hidden_after_every_general_name() {
     for shape in [
         "secret: {}",
