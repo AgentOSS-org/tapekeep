@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -172,6 +173,15 @@ fn api_error(status: StatusCode, code: &str, message: impl Into<String>, hint: &
     with_protocol_header((status, Json(ApiErrorEnvelope::new(code, message, hint))).into_response())
 }
 
+fn unreadable_body(refused: &JsonRejection) -> Response {
+    api_error(
+        refused.status(),
+        E_INVALID_INPUT,
+        refused.body_text(),
+        "Send a JSON body with the header Content-Type: application/json.",
+    )
+}
+
 const MAX_BODY_OF_UNKNOWN_SENDER: usize = 2 * 1024 * 1024;
 
 fn check_protocol_version(headers: &HeaderMap) -> Result<(), Response> {
@@ -299,12 +309,15 @@ async fn metrics(
 }
 
 async fn api_openapi(State(state): State<AppState>) -> Response {
-    let servers = state
-        .public_url
-        .as_deref()
+    let spec = api_description(state.public_url.as_deref());
+    with_protocol_header((StatusCode::OK, Json(spec)).into_response())
+}
+
+fn api_description(public_url: Option<&str>) -> serde_json::Value {
+    let servers = public_url
         .map(|u| json!([{ "url": u }]))
         .unwrap_or_else(|| json!([]));
-    let spec = json!({
+    json!({
         "openapi": "3.1.0",
         "info": {
             "title": "Tapekeep Archive API",
@@ -317,6 +330,7 @@ async fn api_openapi(State(state): State<AppState>) -> Response {
             "/readyz": { "get": { "summary": "Storage readiness check" } },
             "/metrics": { "get": { "summary": "OpenMetrics usage and storage counters" } },
             "/v1/openapi.json": { "get": { "summary": "OpenAPI 3.1 contract" } },
+            "/v1/me": { "get": { "summary": "Who the token or the signed-in browser belongs to, and what it may do" } },
             "/v1/ingest/batches": { "post": { "summary": "Idempotently ingest a zstd-compressed redacted batch" } },
             "/v1/sessions": { "get": { "summary": "Search and list archived sessions; `kind` keeps main sessions or sub-agents, `family=true` adds how many sub-agents each has and the chats it belongs to" } },
             "/v1/sessions/{uid}": { "get": { "summary": "Inspect one archived session turn by turn" } },
@@ -325,11 +339,12 @@ async fn api_openapi(State(state): State<AppState>) -> Response {
             "/v1/sessions/{uid}/family": { "get": { "summary": "The chats a sub-agent belongs to, and the sub-agents and forks of a session" } },
             "/v1/session-counts": { "get": { "summary": "Count main sessions and sub-agents by developer, harness and repository. Pass q to count what a search finds" } },
             "/v1/export": { "get": { "summary": "Export slices as jsonl, parquet, chat-openai, chat-anthropic, eval-cases, or raw-bundle" } },
+            "/v1/admin/overview": { "get": { "summary": "People, tokens and the audit log. Needs an owner or admin" } },
+            "/v1/admin/tokens": { "post": { "summary": "Make a token for `actor_handle` with one `scope`: ingest, read, mcp_read, export or admin. The answer shows it once" } },
             "/v1/admin/tokens/{id}/revoke": { "post": { "summary": "Atomically revoke a scoped bearer token" } },
             "/mcp": { "post": { "summary": "Read-only 5-tool Streamable HTTP MCP endpoint" } }
         }
-    });
-    with_protocol_header((StatusCode::OK, Json(spec)).into_response())
+    })
 }
 
 async fn healthz(State(state): State<AppState>, proof: own_server::Proof) -> Response {
@@ -809,7 +824,7 @@ struct MintTokenRequest {
 async fn api_mint_token(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<MintTokenRequest>,
+    req: Result<Json<MintTokenRequest>, JsonRejection>,
 ) -> Response {
     if let Err(r) = check_protocol_version(&headers) {
         return r;
@@ -830,6 +845,10 @@ async fn api_mint_token(
             "Only owner or admin operators may mint scoped tokens.",
         );
     }
+    let req = match req {
+        Ok(Json(req)) => req,
+        Err(e) => return unreadable_body(&e),
+    };
     let Some(scope) = TokenScope::parse_str(&req.scope) else {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -912,6 +931,15 @@ fn too_large() -> Response {
     )
 }
 
+fn unreadable_batch(why: String) -> Response {
+    api_error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        E_INVALID_INPUT,
+        why,
+        "Send one batch as JSON, as `tapekeep` does. With Content-Encoding: zstd it has to be compressed.",
+    )
+}
+
 async fn api_ingest_batch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -976,13 +1004,7 @@ async fn api_ingest_batch(
         match zstd_decompress_bounded(&body, MAX_BATCH_BYTES, usize::MAX) {
             Ok(b) => b,
             Err(SchemaError::PayloadTooLarge { .. }) => return too_large(),
-            Err(e) => {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
+            Err(e) => return unreadable_batch(e.to_string()),
         }
     } else {
         body.to_vec()
@@ -990,13 +1012,7 @@ async fn api_ingest_batch(
 
     let batch: BatchEnvelope = match serde_json::from_slice(&json_bytes) {
         Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": format!("invalid batch JSON: {e}") })),
-            )
-                .into_response();
-        }
+        Err(e) => return unreadable_batch(format!("invalid batch JSON: {e}")),
     };
 
     match state
@@ -1552,7 +1568,7 @@ async fn api_revoke_token(
 async fn mcp_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcRequest>,
+    req: Result<Json<JsonRpcRequest>, JsonRejection>,
 ) -> Response {
     if let Err(r) = check_protocol_version(&headers) {
         return r;
@@ -1582,6 +1598,10 @@ async fn mcp_endpoint(
             "Mint a token with `--scope mcp_read` or `--scope read`.",
         );
     }
+    let req = match req {
+        Ok(Json(req)) => req,
+        Err(e) => return unreadable_body(&e),
+    };
     let token_id = caller.token_id.as_deref().unwrap_or("");
 
     let mut issued_session_id = None;
@@ -2387,6 +2407,29 @@ mod tests {
 
     async fn boom() -> StatusCode {
         panic!("made-up bug")
+    }
+
+    // why: three routes were missing for weeks, and nothing compared the two lists
+    #[test]
+    fn the_api_description_names_every_route() {
+        let described = api_description(None);
+        let source = include_str!("lib.rs");
+        let start = source.find("fn routes()").unwrap();
+        let end = start + source[start..].find("\n}\n").unwrap();
+        let mut seen = 0;
+        for route in source[start..end].split(".route(").skip(1) {
+            let path = route.split('"').nth(1).unwrap();
+            if !path.starts_with("/v1/") && path != "/mcp" {
+                continue;
+            }
+            seen += 1;
+            for method in ["get", "post"] {
+                let is_there = route.contains(&format!("{method}("));
+                let is_named = described["paths"][path][method]["summary"].is_string();
+                assert_eq!(is_there, is_named, "{method} {path}");
+            }
+        }
+        assert!(seen > 10, "only {seen} routes found");
     }
 
     #[tokio::test]

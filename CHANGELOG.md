@@ -11,6 +11,8 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - `cargo install tapekeep-cli` and `cargo install tapekeep-server` get the newest version again. 1.0.3 of these two is missing on crates.io, because the command-line program could not be built from its package there. Each version now also takes only its own parts, so a half-finished release no longer breaks `cargo install` of the version before.
 - `tapekeep down` says so if `tapekeep up` is still open in another window.
 - On Windows, the installer stops with a message after 30 seconds without an answer. Before, it could wait forever.
+- `/v1/openapi.json` lists `/v1/me`, `/v1/admin/overview` and `/v1/admin/tokens` too.
+- An upload, a new token or an MCP request that the server cannot read gets an error with a code, a message and a hint, like every other error. Before, it was plain text.
 
 ## [1.0.3] - 2026-12-24
 

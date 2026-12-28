@@ -6,7 +6,9 @@ use std::sync::Arc;
 use reqwest::Client;
 use serde_json::{Value, json};
 use tapekeep_auth::{AuthRateLimiter, HashParams, McpSessionSigner, PasswordHasher};
-use tapekeep_schema::{E_NOT_FOUND, E_PROTOCOL_MISMATCH, PROTOCOL_HEADER, PROTOCOL_VERSION};
+use tapekeep_schema::{
+    E_INVALID_INPUT, E_NOT_FOUND, E_PROTOCOL_MISMATCH, PROTOCOL_HEADER, PROTOCOL_VERSION,
+};
 use tapekeep_server::{AppState, build_router, seed_demo_archive};
 use tokio::net::TcpListener;
 
@@ -116,6 +118,38 @@ async fn parity_across_http_mcp_openapi_readyz_metrics_and_protocol_skew() {
             .unwrap_or("")
             .is_empty()
     );
+
+    let refused = [
+        ("/v1/ingest/batches", "", "{}", 422),
+        ("/v1/ingest/batches", "zstd", "{}", 422),
+        ("/v1/admin/tokens", "", "{}", 422),
+        ("/v1/admin/tokens", "", "not json", 400),
+        ("/mcp", "", "not json", 400),
+    ];
+    for (path, encoding, body, status) in refused {
+        let mut request = http.post(format!("{base}{path}")).bearer_auth(&token);
+        if !encoding.is_empty() {
+            request = request.header("Content-Encoding", encoding);
+        }
+        let answer = request
+            .header("Idempotency-Key", "example-1")
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_u16(), status, "{path} {body}");
+        assert!(
+            answer.headers().contains_key("x-tapekeep-protocol"),
+            "{path}"
+        );
+        let answer: Value = answer.json().await.unwrap();
+        assert_eq!(answer["error"]["code"], E_INVALID_INPUT, "{path} {body}");
+        for part in ["message", "hint"] {
+            let text = answer["error"][part].as_str().unwrap_or_default();
+            assert!(!text.is_empty(), "{path} {body}: no {part}");
+        }
+    }
 
     let mcp_init = http
         .post(format!("{base}/mcp"))
