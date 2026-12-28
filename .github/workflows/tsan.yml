@@ -1,0 +1,43 @@
+name: ThreadSanitizer
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tsan-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tsan:
+    name: ThreadSanitizer (advisory)
+    # why: advisory until green across runs and the suppressions in tests/tsan.supp are agreed
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TSAN_TOOLCHAIN: nightly-2026-12-28
+      CARGO_TARGET_DIR: target/tsan
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly toolchain with rust-src
+        run: rustup toolchain install "${TSAN_TOOLCHAIN}" --profile minimal --component rust-src
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/tsan/
+          key: tsan-${{ runner.os }}-${{ env.TSAN_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            tsan-${{ runner.os }}-${{ env.TSAN_TOOLCHAIN }}-
+      - name: Run concurrency tests under ThreadSanitizer
+        run: bash tests/tsan-check.sh

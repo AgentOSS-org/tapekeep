@@ -1,0 +1,10 @@
+# ThreadSanitizer suppressions for third-party / uninstrumented C code only.
+# Never suppress a tapekeep_* frame here.
+
+# why: bundled rusqlite compiles sqlite3.c without TSan instrumentation, so TSan
+# cannot see SQLite's internal locks and barriers on WAL-index shared memory.
+race:sqlite3.c
+
+# why: Linux TSan does not model the kernel happens-before edge between
+# epoll_ctl(ADD) and epoll_wait returning a newly registered ScheduledIo.
+race:tokio::runtime::io::driver::dispatch_event
