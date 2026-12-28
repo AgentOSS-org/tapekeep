@@ -317,6 +317,12 @@ async fn main() -> Result<()> {
                 "`tapekeepd restore` applies to local SQLite WAL databases; use pg_restore for PostgreSQL"
             );
         }
+        // why: a running server would go on writing to the replaced file, and those chats would be lost
+        let _only = if cli.db.exists() {
+            Some(OnlyServer::of(&cli.db).await?)
+        } else {
+            None
+        };
         let prev = SqliteStore::restore_from(&cli.db, &src)?;
         println!(
             "Restored SQLite archive {} from {}.",

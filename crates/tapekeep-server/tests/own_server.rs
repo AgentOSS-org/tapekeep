@@ -98,6 +98,42 @@ mod own_server {
         assert!(!path.exists());
     }
 
+    #[test]
+    fn a_restore_waits_until_the_server_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("archive.db");
+        let backup = dir.path().join("backup.db");
+        let (port, _held) = super::ports::reserve();
+        let (server, _) = serve(&db, &format!("127.0.0.1:{port}"));
+        let run = |what: &str, file: &Path| tapekeepd(&db).arg(what).arg(file).output().unwrap();
+        let made = run("backup", &backup);
+        assert!(made.status.success(), "{made:?}");
+        let safety_copies = || {
+            let files = fs::read_dir(dir.path()).unwrap();
+            files
+                .filter(|f| {
+                    let name = f.as_ref().unwrap().file_name();
+                    name.to_string_lossy().contains(".pre-restore-")
+                })
+                .count()
+        };
+
+        let refused = run("restore", &backup);
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{said}");
+        assert!(said.contains("already has a running server"), "{said}");
+        assert_eq!(safety_copies(), 0);
+        let onto_itself = run("backup", &db);
+        let said = String::from_utf8_lossy(&onto_itself.stderr);
+        assert!(!onto_itself.status.success(), "{said}");
+        assert!(said.contains("would overwrite the archive"), "{said}");
+
+        end(server, "-TERM");
+        let restored = run("restore", &backup);
+        assert!(restored.status.success(), "{restored:?}");
+        assert_eq!(safety_copies(), 1);
+    }
+
     #[tokio::test]
     async fn a_server_for_every_address_proves_only_the_one_it_was_asked_on() {
         let dir = tempfile::tempdir().unwrap();
