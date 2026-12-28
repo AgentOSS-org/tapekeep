@@ -248,6 +248,21 @@ fn genuine_cline_3_task_with_xml_tool_calls_is_read_completely() {
 }
 
 #[test]
+fn token_counts_too_large_to_add_up_count_as_zero() {
+    let whole = read_once(&ROO).tokens();
+    let most = i64::MAX;
+    let first = r#"\"tokensIn\":100,\"tokensOut\":20,\"cacheWrites\":0,\"cacheReads\":0"#;
+    assert!(ROO.ui.contains(first));
+    let wrong = format!(
+        r#"\"tokensIn\":-{most},\"tokensOut\":20,\"cacheWrites\":{most},\"cacheReads\":{most}"#
+    );
+    let mut home = Home::new(&ROO);
+    home.read(ROO.api, &ROO.ui.replacen(first, &wrong, 1));
+    let read = home.tokens();
+    assert_eq!(read, (whole.0, whole.1 - 100, whole.2, whole.3));
+}
+
+#[test]
 fn older_files_without_times_or_metrics_take_them_from_the_other_file() {
     let mut api: Value = serde_json::from_str(CLINE.api).unwrap();
     for m in api.as_array_mut().unwrap() {

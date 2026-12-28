@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tapekeep_schema::{
     EventKind, EventRecord, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus, UsageRecord,
-    blake3_hex, derive_event_uid, derive_session_uid,
+    blake3_hex, derive_event_uid, derive_session_uid, token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -279,7 +279,7 @@ impl EventLog {
 
     // why: versions without per-call records only give running totals when the session closes
     fn take_tokens(&mut self, event: &Value) -> Vec<(String, Tokens)> {
-        let read = |usage: &Value| TOKEN_FIELDS.map(|k| usage[k].as_i64().unwrap_or(0).max(0));
+        let read = |usage: &Value| TOKEN_FIELDS.map(|k| token_count(usage[k].as_i64()));
         let data = &event["data"];
         match event["type"].as_str() {
             Some("session.usage_record") if self.is_copied_usage(event) => vec![],

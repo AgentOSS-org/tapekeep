@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tapekeep_schema::{
     EventKind, EventRecord, FileOp, FileTouchRecord, HarnessKind, SessionLink, SessionUpsert,
     ToolCallRecord, ToolStatus, UsageRecord, blake3_hex, derive_error_fingerprint,
-    derive_event_uid, derive_session_uid,
+    derive_event_uid, derive_session_uid, token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -562,13 +562,7 @@ fn exit_code(results: &[Value]) -> Option<i32> {
 }
 
 fn read_usage(metrics: Option<&Value>, dedup_key: String) -> Option<UsageRecord> {
-    let count = |name: &str| {
-        metrics
-            .and_then(|m| m.get(name))
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            .max(0)
-    };
+    let count = |name: &str| token_count(metrics.and_then(|m| m.get(name)?.as_i64()));
     let (read, written) = (count("cacheReadTokens"), count("cacheWriteTokens"));
     let usage = UsageRecord {
         dedup_key,

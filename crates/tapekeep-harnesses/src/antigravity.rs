@@ -9,6 +9,7 @@ use serde_json::Value;
 use tapekeep_schema::{
     EventKind, EventRecord, FileOp, FileTouchRecord, HarnessKind, SessionLink, SessionUpsert,
     ToolCallRecord, ToolStatus, UsageRecord, blake3_hex, derive_event_uid, derive_session_uid,
+    token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -335,7 +336,8 @@ impl Step<'_> {
 
     fn add_result(&mut self, index: i64, calls: &OpenCalls) {
         // why: results can be logged out of order, but the step number says which call they answer
-        let nth = usize::try_from(index - calls.asked_at - 1).unwrap_or(usize::MAX);
+        let nth = usize::try_from(index.saturating_sub(calls.asked_at).saturating_sub(1))
+            .unwrap_or(usize::MAX);
         let kind_of_step = self.text("type").to_ascii_lowercase();
         let name = calls.tools.get(nth).map_or_else(
             || match kind_of_step.as_str() {
@@ -367,7 +369,7 @@ impl Step<'_> {
     }
 
     fn tokens(&self) -> Option<UsageRecord> {
-        let count = |key: &str| self.value[key].as_i64().unwrap_or(0).max(0);
+        let count = |key: &str| token_count(self.value[key].as_i64());
         let usage = UsageRecord {
             dedup_key: format!("antigravity:{}:{}", self.session_uid, self.key),
             input_tokens: count("input_tokens"),

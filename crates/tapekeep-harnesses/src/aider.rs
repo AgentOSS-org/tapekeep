@@ -7,7 +7,7 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeDelta, TimeZone, Utc};
 use serde_json::json;
 use tapekeep_schema::{
     EventKind, EventRecord, FileOp, FileTouchRecord, HarnessKind, SessionUpsert, UsageRecord,
-    blake3_hex, derive_event_uid, derive_session_uid,
+    blake3_hex, derive_event_uid, derive_session_uid, token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -227,7 +227,9 @@ fn parse_count(text: &str) -> Option<i64> {
     match digits.strip_suffix('k') {
         Some(thousands) => {
             let (whole, tenths) = thousands.split_once('.').unwrap_or((thousands, "0"));
-            Some(whole.parse::<i64>().ok()? * 1000 + tenths.parse::<i64>().ok()? * 100)
+            let whole = whole.parse::<i64>().ok()?.saturating_mul(1000);
+            let tenths = tenths.parse::<i64>().ok()?.saturating_mul(100);
+            Some(whole.saturating_add(tenths))
         }
         None => digits.parse().ok(),
     }
@@ -245,7 +247,7 @@ fn parse_usage(notice: &str) -> Option<UsageRecord> {
     };
     for part in line.split(". ").next()?.trim_end_matches('.').split(", ") {
         let (count, name) = part.split_once(' ')?;
-        let count = parse_count(count)?;
+        let count = token_count(Some(parse_count(count)?));
         match name {
             "sent" => usage.input_tokens = count,
             "received" => usage.output_tokens = count,

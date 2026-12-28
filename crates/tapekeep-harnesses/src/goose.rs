@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tapekeep_schema::{
     EventKind, EventRecord, HarnessKind, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
     UsageRecord, blake3_hex, derive_error_fingerprint, derive_event_uid, derive_session_uid,
+    token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -775,8 +776,9 @@ impl<'a> Collected<'a> {
         key: &str,
         (after, at): (i64, Option<DateTime<Utc>>),
         model: Option<String>,
-        [input, output, cache_read, cache_write]: Totals,
+        totals: Totals,
     ) {
+        let [input, output, cache_read, cache_write] = totals.map(|n| token_count(Some(n)));
         if [input, output, cache_read, cache_write] == [0; 4] {
             return;
         }
@@ -801,10 +803,7 @@ impl<'a> Collected<'a> {
             usage: Some(UsageRecord {
                 dedup_key: format!("goose:{session_uid}:{key}"),
                 // why: Goose counts cached tokens as part of the input
-                input_tokens: input
-                    .saturating_sub(cache_read)
-                    .saturating_sub(cache_write)
-                    .max(0),
+                input_tokens: (input - cache_read - cache_write).max(0),
                 output_tokens: output,
                 cache_read_tokens: cache_read,
                 cache_write_tokens: cache_write,
@@ -1311,14 +1310,22 @@ pub(crate) mod tests {
     #[test]
     fn token_counts_too_large_to_add_up_are_read() {
         let fx = Fixture::new();
-        fx.usage(1, [i64::MAX; 4], None);
-        fx.usage(2, [0, 0, i64::MAX, i64::MAX], None);
+        fx.usage(1, [i64::MAX, 5, i64::MAX, 7], None);
+        fx.usage(2, [i64::MAX; 4], None);
         let outputs = fx.read_all("sessions.db", &mut None);
         let read = outputs.iter().flat_map(|o| &o.events);
         let read: Vec<_> = read.filter_map(|e| e.usage.as_ref()).collect();
-        assert_eq!(read.len(), 2);
-        assert!(read.iter().all(|u| u.input_tokens == 0));
-        assert!(read.iter().all(|u| u.cache_read_tokens == i64::MAX));
+        assert_eq!(read.len(), 1);
+        let u = read[0];
+        assert_eq!(
+            [
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_tokens,
+                u.cache_write_tokens
+            ],
+            [0, 5, 0, 7]
+        );
     }
 
     #[test]

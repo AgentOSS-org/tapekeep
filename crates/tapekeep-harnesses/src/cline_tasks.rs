@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value, json};
 use tapekeep_schema::{
     EventKind, HarnessKind, SessionLink, SessionUpsert, ToolStatus, UsageRecord, blake3_hex,
-    derive_error_fingerprint, derive_session_uid,
+    derive_error_fingerprint, derive_session_uid, token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -284,7 +284,7 @@ impl Task {
             .filter(|m| text_at(m, "/say") == Some("api_req_started"))
             .filter_map(|m| {
                 let info: Value = serde_json::from_str(text_at(m, "/text")?).ok()?;
-                let count = |k: &str| info.get(k).and_then(Value::as_i64).unwrap_or(0).max(0);
+                let count = |k: &str| token_count(info.get(k).and_then(Value::as_i64));
                 let mut tokens = ["tokensIn", "tokensOut", "cacheReads", "cacheWrites"].map(count);
                 // why: only Roo and Kilo name the protocol, and their input includes the cached part
                 if info.get("apiProtocol").is_some() {
@@ -460,7 +460,7 @@ impl TaskReader<'_> {
         let from_ui = self.task.tokens_between(self.previous_reply, ts);
         self.previous_reply = ts;
         let own = raw.pointer("/metrics/tokens").map(|t| {
-            let count = |k: &str| t.get(k).and_then(Value::as_i64).unwrap_or(0).max(0);
+            let count = |k: &str| token_count(t.get(k).and_then(Value::as_i64));
             [
                 count("prompt"),
                 count("completion"),

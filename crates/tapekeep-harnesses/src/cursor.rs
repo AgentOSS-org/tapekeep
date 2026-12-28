@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tapekeep_schema::{
     EventKind, EventRecord, HarnessKind, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
     UsageRecord, blake3_hex, derive_error_fingerprint, derive_event_uid, derive_session_uid,
+    token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -1165,7 +1166,7 @@ impl BubbleEvents<'_> {
     }
 
     fn attach_tokens(&mut self, count: &Value) {
-        let tokens = |key: &str| count[key].as_i64().unwrap_or(0).max(0);
+        let tokens = |key: &str| token_count(count[key].as_i64());
         let usage = UsageRecord {
             dedup_key: format!("cursor:{}:{}", self.session_uid, self.bubble_id),
             input_tokens: tokens("inputTokens"),

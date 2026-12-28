@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use serde_json::Value;
 use tapekeep_schema::{
     EventKind, EventRecord, HarnessKind, SessionUpsert, ToolCallRecord, ToolStatus, UsageRecord,
-    blake3_hex, derive_error_fingerprint, derive_event_uid, derive_session_uid,
+    blake3_hex, derive_error_fingerprint, derive_event_uid, derive_session_uid, token_count,
 };
 
 use crate::otlp;
@@ -649,10 +649,7 @@ fn plain_text(val: &Value) -> String {
 fn read_usage(usage: &Value, dedup_key: &str) -> Option<UsageRecord> {
     let mut out = extract_generic_usage(usage, dedup_key)?;
     let inside = |keys: [&str; 2], field: &str| {
-        keys.iter()
-            .find_map(|k| usage.get(k)?.get(field)?.as_i64())
-            .unwrap_or(0)
-            .max(0)
+        token_count(keys.iter().find_map(|k| usage.get(k)?.get(field)?.as_i64()))
     };
     // why: OpenAI counts cached tokens inside the prompt; we store them apart
     let cached = inside(
@@ -661,7 +658,7 @@ fn read_usage(usage: &Value, dedup_key: &str) -> Option<UsageRecord> {
     )
     .min(out.input_tokens);
     out.input_tokens -= cached;
-    out.cache_read_tokens = out.cache_read_tokens.saturating_add(cached);
+    out.cache_read_tokens = out.cache_read_tokens + cached;
     if out.reasoning_tokens == 0 {
         out.reasoning_tokens = inside(
             ["completion_tokens_details", "output_tokens_details"],

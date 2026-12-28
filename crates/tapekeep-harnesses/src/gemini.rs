@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tapekeep_schema::{
     EventKind, EventRecord, HarnessKind, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
     UsageRecord, blake3_hex, derive_error_fingerprint, derive_event_uid, derive_session_uid,
+    token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -779,7 +780,7 @@ fn message_events(
         return (Vec::new(), false);
     }
     if has_tokens {
-        let count = |k: &str| msg["tokens"][k].as_i64().unwrap_or(0).max(0);
+        let count = |k: &str| token_count(msg["tokens"][k].as_i64());
         if out.events.is_empty() {
             let raw = json!({"message_id": out.key, "tokens": msg["tokens"]});
             out.push(
@@ -794,9 +795,7 @@ fn message_events(
         out.events[0].usage = Some(UsageRecord {
             dedup_key: format!("gemini-cli:{}:{}", session.external_session_id, out.key),
             // why: Gemini's "input" already includes the cached tokens, but not those of tool results
-            input_tokens: (count("input") - count("cached"))
-                .max(0)
-                .saturating_add(count("tool")),
+            input_tokens: (count("input") - count("cached")).max(0) + count("tool"),
             output_tokens: count("output"),
             cache_read_tokens: count("cached"),
             cache_write_tokens: 0,

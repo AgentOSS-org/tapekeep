@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tapekeep_schema::{
     EventKind, EventRecord, HarnessKind, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
     UsageRecord, blake3_hex, derive_error_fingerprint, derive_event_uid, derive_session_uid,
+    token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -998,7 +999,7 @@ impl<'a> Reader<'a> {
         }
         if let Some(count) = ending.at(3) {
             let [input, output, cache_read, cache_write, reasoning] =
-                [1, 2, 3, 4, 5].map(|field| count.number(field));
+                [1, 2, 3, 4, 5].map(|field| token_count(Some(count.number(field))));
             let tokens = Tokens {
                 input,
                 output,
@@ -1165,7 +1166,7 @@ pub(crate) struct Tokens {
 
 impl Tokens {
     pub(crate) fn from_json(usage: &Value) -> Self {
-        let count = |key: &str| usage[key].as_i64().unwrap_or(0);
+        let count = |key: &str| token_count(usage[key].as_i64());
         Self {
             input: count("inputTokens"),
             output: count("outputTokens"),
@@ -1744,6 +1745,18 @@ mod tests {
         only_fork.read();
         assert_eq!(only_fork.in_order("old"), home.in_order("old"));
         assert_eq!(only_fork.in_order("new"), home.in_order("new"));
+    }
+
+    #[test]
+    fn token_counts_too_large_to_add_up_count_as_zero() {
+        let most = i64::MAX.unsigned_abs();
+        let mut home = Home::new();
+        let turn = Turn::new("t1", 1000).says("done");
+        home.write("a", 0, &[turn.ends([most, 50, most, most, 7])], 0);
+        home.read();
+        let usage = home.saved.values().find_map(|e| e.usage.as_ref()).unwrap();
+        assert_eq!([usage.input_tokens, usage.output_tokens], [0, 50]);
+        assert_eq!([usage.cache_read_tokens, usage.cache_write_tokens], [0, 0]);
     }
 
     #[test]

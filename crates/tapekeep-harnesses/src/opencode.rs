@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tapekeep_schema::{
     EventKind, EventRecord, HarnessKind, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
     UsageRecord, blake3_hex, derive_error_fingerprint, derive_event_uid, derive_session_uid,
+    token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -488,7 +489,7 @@ fn message_model(data: &Value) -> Option<String> {
 
 fn message_usage(data: &Value, dedup_key: String) -> Option<UsageRecord> {
     let tokens = data.get("tokens")?;
-    let count = |v: &Value| v.as_i64().unwrap_or(0).max(0);
+    let count = |v: &Value| token_count(v.as_i64());
     let usage = UsageRecord {
         dedup_key,
         input_tokens: count(&tokens["input"]),
