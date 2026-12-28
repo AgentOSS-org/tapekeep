@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use tapekeep_schema::E_SERVICE_UNAVAILABLE;
 use tapekeep_schema::own_server::{Life, life};
 
 use crate::onboarding::CliError;
-use crate::{ClientConfig, E_INTERNAL, E_INVALID_INPUT, system_user_name};
+use crate::{ClientConfig, E_INTERNAL, system_user_name};
 
 // why: only the lock tells the truth, a service can be installed and still not run
 pub(crate) fn is_recording(state_dir: &Path) -> Option<bool> {
@@ -64,7 +65,7 @@ pub(crate) fn describe(cfg: &ClientConfig, state_dir: &Path) -> String {
 pub(crate) fn after_the_start(is_enabled: bool) -> Result<(), CliError> {
     if !is_enabled {
         return Err(CliError::new(
-            E_INVALID_INPUT,
+            E_SERVICE_UNAVAILABLE,
             "new chats are NOT recorded in the background here, because the service could not be started",
             "Run `tapekeep up` and keep it open. What is written while it is closed is saved the next time it runs. Your archive stays open until `tapekeep down`.",
         ));

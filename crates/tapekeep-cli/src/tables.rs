@@ -61,7 +61,7 @@ impl Window {
 
     pub fn search(&self, body: &Value) -> String {
         let Some(rows) = body.as_array().filter(|rows| !rows.is_empty()) else {
-            return for_reader(format_search_table(body), true);
+            return for_reader(&format_search_table(body));
         };
         // why: some terminals go to the next line as soon as the last column is written
         let mut room = self.columns.saturating_sub(1);
@@ -123,7 +123,7 @@ impl Window {
 
     pub fn failures(&self, body: &Value) -> String {
         let Some(rows) = body.as_array().filter(|rows| !rows.is_empty()) else {
-            return for_reader(format_failures_table(body), true);
+            return for_reader(&format_failures_table(body));
         };
         let room = self.columns.saturating_sub(1);
         let names = FAILURE_NAMES.map(str::to_string);
@@ -153,7 +153,7 @@ impl Window {
     }
 
     pub fn stats(&self, body: &Value) -> String {
-        let report = for_reader(format_stats_report(body), true);
+        let report = for_reader(&format_stats_report(body));
         let mut out = String::new();
         for (n, line) in report.lines().enumerate() {
             out.push_str(&match line.split_once(" : ") {
@@ -210,16 +210,13 @@ fn is_steering(c: char) -> bool {
     c.is_control() || turns_text
 }
 
-// why: scripts read a pipe or a file, and get every byte as it is
-pub(crate) fn for_reader(text: String, is_terminal: bool) -> String {
-    if !is_terminal {
-        return text;
-    }
-    let shown = text.chars().filter(|c| *c == '\n' || !is_steering(*c));
-    shown.collect()
+// why: a pipe often ends in a terminal too, as in `| less -R`; scripts that need every byte have --json
+pub(crate) fn for_reader(text: &str) -> String {
+    let is_shown = |c: &char| matches!(*c, '\n' | '\t') || !is_steering(*c);
+    text.chars().filter(is_shown).collect()
 }
 
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
     words.chars().filter(|c| !is_steering(*c)).collect()
 }
@@ -337,14 +334,36 @@ mod tests {
         let window = window(80);
         let fitted = [window.search(&sessions), window.failures(&failures)];
         assert!(fitted[0].contains("(untitled)"));
-        let on_screen = plain.iter().map(|text| for_reader(text.clone(), true));
+        let on_screen = plain.iter().map(|text| for_reader(text));
         for text in on_screen.chain(fitted.iter().map(|t| without_colours(t))) {
             assert!(!text.contains(|c| c != '\n' && is_steering(c)), "{text:?}");
             assert!(text.contains("b2Jcdef"), "{text:?}");
         }
-        for text in plain {
-            assert!(text.contains('\u{202e}') && text.contains('\x07'));
-            assert_eq!(for_reader(text.clone(), false), text);
+    }
+
+    #[test]
+    fn escape_codes_lose_their_effect_and_lines_and_tabs_stay() {
+        let clipboard = "\x1b]52;c;ZXZpbA==\x07";
+        let red = "\x1b[31mred\x1b[0m";
+        let text = format!("a\tb\n{clipboard}{red}\r\u{9d}x\u{9c}");
+        assert_eq!(for_reader(&text), "a\tb\n]52;c;ZXZpbA==[31mred[0mx");
+        assert_eq!(clean(&format!("a\nb {red}")), "a b [31mred[0m");
+
+        let bad = format!("{clipboard}{red}\nSession : ses_fake");
+        let sessions = serde_json::json!([{ "session_uid": "ses_1", "title": bad }]);
+        let failures = serde_json::json!([{ "tool_name": bad, "sample_summary": bad }]);
+        let detail = serde_json::json!({
+            "session": { "session_uid": "ses_1", "title": bad, "primary_model": bad },
+            "events": [{ "event_kind": "error", "tool_name": bad, "error_summary": bad }],
+        });
+        let detail = crate::format_session_detail(&detail, false, false);
+        assert_eq!(detail.matches("\nSession : ").count(), 0, "{detail}");
+        for text in [
+            format_search_table(&sessions),
+            format_failures_table(&failures),
+            detail,
+        ] {
+            assert!(!text.contains(['\x1b', '\x07']), "{text:?}");
         }
     }
 

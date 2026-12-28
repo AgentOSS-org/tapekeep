@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::Client;
 use crate::own_server::proven_url;
+use crate::tables::for_reader;
 use serde_json::{Value, json};
 use tapekeep_redact::Redactor;
 use tapekeep_schema::{
@@ -65,12 +66,13 @@ impl CliError {
             }
         }
         if self.code == STOPPED {
-            eprintln!("{}", self.message);
+            eprintln!("{}", for_reader(&self.message));
             return;
         }
-        eprintln!("error [{}]: {}", self.code, self.message);
+        // why: the message can repeat what a server answered
+        eprintln!("error [{}]: {}", self.code, for_reader(&self.message));
         if !self.hint.is_empty() {
-            eprintln!("hint: {}", self.hint);
+            eprintln!("hint: {}", for_reader(&self.hint));
         }
     }
 }

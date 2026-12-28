@@ -10,9 +10,18 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 - On Unix, `tapekeep export --out`, `tapekeepd doctor --out` and local status files are written owner-only (`0600`), and `tapekeepd backup --help` notes that backups contain operator password hashes and token hashes.
 
+### Security
+
+- Text from a saved chat can no longer send escape codes to your terminal through `search`, `show`, `failures`, `stats`, `audit`, `preview`, `status` or an error message, also when the output goes through a pipe. `--json` still gives every character, escaped.
+
 ### Fixed
 
 - Repeated OpenTelemetry messages and reused tool-call IDs are indexed instead of rescanned linearly, keeping large sessions fast.
+- `tapekeep uninstall` takes this install's `tapekeep` entry out of the config of every MCP client that `tapekeep mcp config --write` changed, and `--dry-run` lists it. Other entries and your later edits stay, and the backup from before Tapekeep is named.
+- `tapekeep up --background` and `tapekeep service install --enable` report `E_SERVICE_UNAVAILABLE` and exit with 1 if the background service cannot start. Before, it was `E_INVALID_INPUT` with exit code 2.
+- `tapekeep ingest` skips a JSON object without any message field, such as `{}`, and names its line. Skipped lines now end in `E_INVALID_INPUT` with exit code 2 and a hint about one JSON object per line, instead of `E_INTERNAL` with exit code 1.
+- `tapekeep ingest --help` shows an example line and points to the guide.
+- `tapekeep audit` leaves out the folders that a `.traceignore` excludes, like `preview` and `up` do, and says how many sessions it left out.
 
 ## [1.0.5] - 2026-12-28
 

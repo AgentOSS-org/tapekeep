@@ -109,6 +109,25 @@ fn broken_lines_are_named_and_the_rest_is_kept() {
 }
 
 #[test]
+fn input_that_is_not_one_message_per_line_is_a_mistake_in_the_input() {
+    let pretty = "{\n  \"role\": \"user\",\n  \"content\": \"hi\"\n}\n";
+    for (input, reason) in [
+        (pretty, "line 1: not complete JSON"),
+        ("{}\n", "line 1: no message fields"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let out = ingest(&home, input);
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{errors}");
+        for part in [reason, "E_INVALID_INPUT", "one JSON object per line"] {
+            assert!(errors.contains(part), "{part}: {errors}");
+        }
+        assert!(!errors.contains("tapekeep doctor"), "{errors}");
+        assert!(queued(&home).is_empty());
+    }
+}
+
+#[test]
 fn the_allowlist_counts_for_imports_too() {
     let home = tempfile::tempdir().unwrap();
     let out = run(&home, &["ingest"], &message(1, "private"));

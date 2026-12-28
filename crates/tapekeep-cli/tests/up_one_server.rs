@@ -872,7 +872,8 @@ esac
         let port = home.ports[0].to_string();
         let out = home.up(&["--port", &port, "--background"]);
         let shown = text(&out);
-        assert_eq!(out.status.code(), Some(2), "{shown}");
+        assert_eq!(out.status.code(), Some(1), "{shown}");
+        assert!(shown.contains("E_SERVICE_UNAVAILABLE"), "{shown}");
         assert!(shown.contains("NOT recorded in the background"), "{shown}");
         assert!(
             shown.contains("Run `tapekeep up` and keep it open"),

@@ -318,6 +318,46 @@ fn an_allowlist_holds_back_other_repos_and_sessions_without_one() {
 }
 
 #[test]
+fn objects_without_a_message_are_skipped_and_the_smallest_messages_are_kept() {
+    let mut import = JsonLines::new("ns", None);
+    let empty = [
+        json!({}),
+        json!({"session_id": "s", "timestamp": 1, "id": "a", "model": "m"}),
+        json!({"role": null, "content": null, "message": null}),
+        json!({"message": {}}),
+        json!([{}]),
+    ];
+    for line in &empty {
+        import.add_line(line.to_string().as_bytes());
+    }
+    let lines: Vec<_> = import.skipped.iter().map(|s| s.line).collect();
+    assert_eq!(lines, [1, 2, 3, 4, 5]);
+    assert!(import.skipped[0].reason.contains("no message fields"));
+    assert_eq!(import.untimed, 0);
+    let (sessions, events) = import.take();
+    assert!(sessions.is_empty() && events.is_empty());
+
+    let kept = [
+        json!({"role": "user"}),
+        json!({"content": "hi"}),
+        json!({"text": "hi"}),
+        json!({"message": "hi"}),
+        json!({"message": {"content": "hi"}}),
+        json!({"tool_calls": [{"id": "c", "name": "Read"}]}),
+        json!({"tool_call_id": "c"}),
+        json!({"usage": {"input_tokens": 1}}),
+        json!({"reasoning": "hm"}),
+        json!({"type": "session_start"}),
+        json!({"title": "A name"}),
+    ];
+    for line in &kept {
+        import.add_line(line.to_string().as_bytes());
+    }
+    assert_eq!(import.skipped.len(), empty.len());
+    assert_eq!(import.take().1.len(), kept.len());
+}
+
+#[test]
 fn lines_that_cannot_be_read_are_reported_by_number() {
     let mut import = JsonLines::new("ns", None);
     let good = br#"{"session_id":"s","timestamp":1,"role":"user","content":"hi"}"#;

@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
+use tapekeep_harnesses::safe_fs::{is_left_out, rule_file_and_folder};
 use tapekeep_harnesses::{
     AdapterTier, DiscoveredSource, DiscoveryConfig, adapter_for, discover_all,
 };
@@ -14,12 +15,14 @@ use tapekeep_redact::{REDACTOR_VERSION, Redactor, TraceIgnore};
 use tapekeep_schema::{EventRecord, HarnessKind, ToolStatus, UsageRecord, token_count};
 
 use crate::prices::{self, LeftOut, PRICES_AS_OF, Request};
+use crate::tables::{clean, for_reader};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditReport {
     pub redactor_version: String,
     pub ruleset_sha256: String,
     pub sources_scanned: usize,
+    pub left_out: LeftOutSummary,
     pub total_sessions: usize,
     pub total_events: usize,
     pub total_bytes_on_disk: u64,
@@ -41,6 +44,41 @@ pub struct AuditReport {
     pub by_model: Vec<ModelAuditSummary>,
     pub top_failures: Vec<FailureAuditItem>,
     pub unsupported_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LeftOutSummary {
+    pub sessions_by_traceignore: usize,
+    pub sessions_with_unclear_folder: usize,
+    pub files_by_traceignore: usize,
+}
+
+impl LeftOutSummary {
+    fn describe(&self) -> Option<String> {
+        let parts = [
+            (self.sessions_by_traceignore, "session", "by .traceignore"),
+            (
+                self.files_by_traceignore,
+                "whole log file",
+                "by .traceignore",
+            ),
+            (
+                self.sessions_with_unclear_folder,
+                "session",
+                "whose folder is unknown or closed",
+            ),
+        ];
+        let parts = parts.into_iter().filter(|(n, _, _)| *n > 0);
+        let parts: Vec<_> = parts
+            .map(|(n, what, why)| format!("{} {why}", count_of(n, what)))
+            .collect();
+        (!parts.is_empty()).then(|| {
+            format!(
+                "Left Out          : {} (not counted here)\n",
+                parts.join(", ")
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -471,6 +509,8 @@ struct SourceAuditResult {
     bytes: u64,
     is_claude_expiring: bool,
     sessions: HashSet<String>,
+    ruled_out: HashSet<String>,
+    unclear: HashSet<String>,
     events: usize,
     tool_errors: usize,
     file_had_secret: bool,
@@ -490,6 +530,8 @@ fn scan_single_source(
     let is_claude_expiring = expiry.is_near(src).unwrap_or(false);
 
     let mut sessions = HashSet::new();
+    let mut ruled_out = HashSet::new();
+    let mut unclear = HashSet::new();
     let mut events = 0usize;
     let mut tool_errors = 0usize;
     let mut secrets = HashSet::new();
@@ -503,6 +545,15 @@ fn scan_single_source(
             Err(_) if position.is_some() => break,
             Err(_) => return None,
         };
+        for s in &out.sessions {
+            let slug = s.repo_slug.as_deref();
+            if rule_file_and_folder(slug).is_some() {
+                ruled_out.insert(s.session_uid.clone());
+            } else if is_left_out(slug) {
+                unclear.insert(s.session_uid.clone());
+            }
+        }
+        out.hold_back(src, None);
         sessions.extend(out.sessions.iter().map(|s| s.session_uid.clone()));
         let marks = marks_before(&out.events);
         for ev in &mut out.events {
@@ -550,6 +601,8 @@ fn scan_single_source(
         bytes: src.size_bytes,
         is_claude_expiring,
         sessions,
+        ruled_out,
+        unclear,
         events,
         tool_errors,
         file_had_secret: !secrets.is_empty(),
@@ -589,12 +642,14 @@ pub fn run_local_audit_at(
         })
         .collect();
     let mut eligible: Vec<DiscoveredSource> = Vec::new();
+    let mut files_by_traceignore = 0usize;
     for src in report.sources {
         if src.tier == AdapterTier::Tier3UnsupportedPassive {
             unsupported_notes.push(format!("{}: {}", src.harness.as_str(), src.note));
             continue;
         }
         if global_ignore.is_ignored(&src.path.to_string_lossy()) {
+            files_by_traceignore += 1;
             continue;
         }
         eligible.push(src);
@@ -686,7 +741,17 @@ pub fn run_local_audit_at(
     let mut model_acc: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
     let mut failure_acc: BTreeMap<(String, String, String), (usize, String)> = BTreeMap::new();
 
+    let mut ruled_out: HashSet<String> = HashSet::new();
+    let mut unclear: HashSet<String> = HashSet::new();
+
     for (_, res) in per_source {
+        let is_left_out = !res.ruled_out.is_empty() || !res.unclear.is_empty();
+        ruled_out.extend(res.ruled_out);
+        unclear.extend(res.unclear);
+        // why: a log of which nothing is counted must not add its size or say that it expires
+        if is_left_out && res.events == 0 {
+            continue;
+        }
         sources_scanned += 1;
         total_bytes_on_disk += res.bytes;
         total_events += res.events;
@@ -814,6 +879,11 @@ pub fn run_local_audit_at(
         redactor_version: REDACTOR_VERSION.to_string(),
         ruleset_sha256: redactor.ruleset_sha256().to_string(),
         sources_scanned,
+        left_out: LeftOutSummary {
+            sessions_by_traceignore: ruled_out.len(),
+            sessions_with_unclear_folder: unclear.difference(&ruled_out).count(),
+            files_by_traceignore,
+        },
         total_sessions: all_sessions.len(),
         total_events,
         total_bytes_on_disk,
@@ -849,6 +919,11 @@ pub fn format_audit_report(r: &AuditReport) -> String {
     out.push_str(&format!("{}\n", "=".repeat(78)));
 
     if r.sources_scanned == 0 {
+        if let Some(left_out) = r.left_out.describe() {
+            out.push_str("No local sessions to report on.\n");
+            out.push_str(&left_out);
+            return out;
+        }
         out.push_str("No local coding-harness session files found.\n");
         out.push_str("Tip: run `tapekeep harnesses` to view standard paths or `tapekeep harnesses add` to add custom folders.\n");
         return out;
@@ -873,6 +948,9 @@ pub fn format_audit_report(r: &AuditReport) -> String {
         fmt_bytes(r.total_bytes_on_disk),
         r.sources_scanned
     ));
+    if let Some(left_out) = r.left_out.describe() {
+        out.push_str(&left_out);
+    }
     out.push_str(&format!(
         "Token Forensics   : {} in · {} out · {} cache-read ({:.1}% prompt cache hit)\n",
         fmt_num(r.total_input_tokens),
@@ -974,14 +1052,15 @@ pub fn format_audit_report(r: &AuditReport) -> String {
         crate::UP_CMD
     ));
     out.push_str("`tapekeep connect` for a shared team server, or `tapekeep audit --share` for a shareable card.\n");
-    out
+    // why: tool names, errors and paths come from the logs
+    for_reader(&out)
 }
 
 pub fn format_audit_share_card(r: &AuditReport) -> String {
     let inner = 62usize;
     let border = format!("+{}+\n", "-".repeat(inner));
     let row = |s: &str| -> String {
-        let clean: String = s
+        let spaced: String = s
             .chars()
             .map(|c| {
                 if c == '\n' || c == '\r' || c == '\t' {
@@ -991,6 +1070,7 @@ pub fn format_audit_share_card(r: &AuditReport) -> String {
                 }
             })
             .collect();
+        let clean = for_reader(&spaced);
         let max_w = inner - 4;
         let mut trunc: String = clean.chars().take(max_w).collect();
         if clean.chars().count() > max_w && max_w > 1 {
@@ -1153,7 +1233,7 @@ fn fmt_num(n: i64) -> String {
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
-    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = clean(s);
     let mut out: String = clean.chars().take(max_chars).collect();
     if clean.chars().count() > max_chars && max_chars > 1 {
         out.pop();
@@ -1271,6 +1351,63 @@ mod tests {
         assert!(card.contains("claude-code"));
         assert!(card.contains("anthropic_key="));
         assert!(card.contains("* List prices of 2026-12-22, not a billed invoice."));
+    }
+
+    #[test]
+    fn folders_that_traceignore_excludes_are_left_out_and_counted() {
+        let dir = tempdir().unwrap();
+        let logs = dir.path().join("projects/-code");
+        std::fs::create_dir_all(&logs).unwrap();
+        for (name, tool) in [("open", "Bash"), ("nda", "Secret\u{1b}[31mTool")] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let line = |uuid: &str, role: &str, content: Value| {
+                serde_json::json!({"type": role, "uuid": format!("{name}-{uuid}"), "sessionId": name,
+                    "timestamp": "2026-12-01T10:00:00Z", "cwd": folder,
+                    "message": {"id": format!("{name}-{uuid}"), "role": role, "content": content}})
+                .to_string()
+            };
+            let call =
+                serde_json::json!([{"type": "tool_use", "id": "t", "name": tool, "input": {}}]);
+            let result = serde_json::json!([{"type": "tool_result", "tool_use_id": "t", "is_error": true,
+                "content": "failed \u{1b}]52;c;eA==\u{7} here"}]);
+            let log = [
+                line("1", "user", "hello".into()),
+                line("2", "assistant", call),
+                line("3", "user", result),
+            ];
+            std::fs::write(logs.join(format!("{name}.jsonl")), log.join("\n") + "\n").unwrap();
+        }
+        let redactor = Redactor::compile(&RedactionPolicy::default(), [3u8; 32]).unwrap();
+        let cfg = only_claude_in(dir.path());
+        let audit = |ignore: &TraceIgnore| run_local_audit_at(&cfg, &redactor, ignore, 7, None, 0);
+
+        let all = audit(&TraceIgnore::empty());
+        assert_eq!((all.sources_scanned, all.total_sessions), (2, 2));
+        let shown = format_audit_report(&all);
+        assert!(!shown.contains("Left Out"), "{shown}");
+        assert!(!shown.contains(['\u{1b}', '\u{7}']), "{shown:?}");
+
+        std::fs::write(dir.path().join("nda/.traceignore"), "*\n").unwrap();
+        let some = audit(&TraceIgnore::empty());
+        assert_eq!((some.sources_scanned, some.total_sessions), (1, 1));
+        assert_eq!(some.left_out.sessions_by_traceignore, 1);
+        assert_eq!(some.left_out.sessions_with_unclear_folder, 0);
+        assert!(some.total_bytes_on_disk < all.total_bytes_on_disk);
+        let shown = format_audit_report(&some);
+        assert!(
+            shown.contains("Left Out          : 1 session by .traceignore"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Secret"), "{shown}");
+
+        let none = audit(&TraceIgnore::from_lines("*.jsonl\n").unwrap());
+        assert_eq!(none.left_out.files_by_traceignore, 2);
+        let shown = format_audit_report(&none);
+        assert!(
+            shown.contains("2 whole log files by .traceignore"),
+            "{shown}"
+        );
     }
 
     #[test]

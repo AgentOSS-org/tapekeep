@@ -12,6 +12,16 @@ use crate::onboarding::CliError;
 
 const DEFAULT_TOKEN_ENV: &str = "TAPEKEEP_TOKEN";
 const SERVER_NAME: &str = "tapekeep";
+const BACKUP: &str = ".before-tapekeep.bak";
+pub(crate) const WRITTEN_CONFIGS: &str = "mcp-configs.json";
+pub(crate) const CLIENTS: [McpClient; 6] = [
+    McpClient::ClaudeCode,
+    McpClient::Codex,
+    McpClient::Cursor,
+    McpClient::OpenCode,
+    McpClient::GeminiCli,
+    McpClient::Antigravity,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpClient {
@@ -37,6 +47,17 @@ impl McpClient {
                 format!("unsupported MCP client '{other}'"),
                 "Use one of: claude-code, codex, cursor, opencode, gemini-cli, antigravity.",
             )),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::OpenCode => "opencode",
+            Self::GeminiCli => "gemini-cli",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -272,13 +293,116 @@ impl McpEntry {
             .is_some()
             .then(|| back_up_once(target))
             .transpose()?;
-        let tmp = sibling(target, &format!(".tapekeep-{}.tmp", std::process::id()));
-        replace_file(&tmp, target, &merged).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            io_error("write", target, &e)
-        })?;
+        put_in_place(target, &merged).map_err(|e| io_error("write", target, &e))?;
         Ok(Written::Updated { backup })
     }
+}
+
+// why: `None` means that nothing in this file starts one of our programs
+pub(crate) fn without_entry(
+    client: McpClient,
+    current: &str,
+    is_ours: impl Fn(&str) -> bool,
+) -> Result<Option<String>, CliError> {
+    let target = Path::new("the file");
+    if current.trim().is_empty() {
+        return Ok(None);
+    }
+    if client == McpClient::Codex {
+        let mut doc: DocumentMut = current.parse().map_err(|_| not_editable(target))?;
+        let Some(servers) = doc
+            .get_mut(client.servers_key())
+            .and_then(Item::as_table_like_mut)
+        else {
+            return Ok(None);
+        };
+        let program = servers
+            .get(SERVER_NAME)
+            .and_then(Item::as_table_like)
+            .and_then(|entry| entry.get("command"))
+            .and_then(Item::as_str);
+        if !program.is_some_and(is_ours) {
+            return Ok(None);
+        }
+        servers.remove(SERVER_NAME);
+        return Ok(Some(doc.to_string()));
+    }
+    let mut root: Value = serde_json::from_str(current).map_err(|_| not_editable(target))?;
+    let Some(root) = root.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(servers) = root
+        .get_mut(client.servers_key())
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(None);
+    };
+    let command = servers
+        .get(SERVER_NAME)
+        .and_then(|entry| entry.get("command"));
+    let program = match command {
+        Some(Value::Array(words)) => words.first().and_then(Value::as_str),
+        Some(word) => word.as_str(),
+        None => None,
+    };
+    if !program.is_some_and(is_ours) {
+        return Ok(None);
+    }
+    servers.remove(SERVER_NAME);
+    if servers.is_empty() {
+        root.remove(client.servers_key());
+    }
+    if root.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    serde_json::to_string_pretty(root)
+        .map(|text| Some(text + "\n"))
+        .map_err(|_| not_editable(target))
+}
+
+pub(crate) fn names_tapekeep(text: &str) -> bool {
+    text.contains(SERVER_NAME)
+}
+
+pub(crate) fn backup_of(target: &Path) -> PathBuf {
+    sibling(target, BACKUP)
+}
+
+pub(crate) fn written_configs(state_dir: &Path) -> Vec<(McpClient, PathBuf)> {
+    let saved = fs::read_to_string(state_dir.join(WRITTEN_CONFIGS)).unwrap_or_default();
+    let saved: Vec<(String, PathBuf)> = serde_json::from_str(&saved).unwrap_or_default();
+    saved
+        .into_iter()
+        .filter_map(|(client, path)| Some((McpClient::parse(&client).ok()?, path)))
+        .collect()
+}
+
+// why: CODEX_HOME and its like can be unset by the time of the uninstall, which then could not find the file
+pub(crate) fn remember_config(
+    state_dir: &Path,
+    client: McpClient,
+    target: &Path,
+) -> std::io::Result<()> {
+    let target = std::path::absolute(target)?;
+    let mut known = written_configs(state_dir);
+    if known
+        .iter()
+        .any(|(c, path)| *c == client && *path == target)
+    {
+        return Ok(());
+    }
+    known.push((client, target));
+    let known: Vec<_> = known.iter().map(|(c, path)| (c.id(), path)).collect();
+    let text = serde_json::to_string(&known)?;
+    fs::create_dir_all(state_dir)?;
+    put_in_place(&state_dir.join(WRITTEN_CONFIGS), &text)
+}
+
+pub(crate) fn put_in_place(target: &Path, body: &str) -> std::io::Result<()> {
+    let tmp = sibling(target, &format!(".tapekeep-{}.tmp", std::process::id()));
+    replace_file(&tmp, target, body).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 fn toml_value(v: &Value) -> toml_edit::Value {
@@ -301,7 +425,7 @@ fn sibling(target: &Path, suffix: &str) -> PathBuf {
 }
 
 fn back_up_once(target: &Path) -> Result<PathBuf, CliError> {
-    let backup = sibling(target, ".before-tapekeep.bak");
+    let backup = backup_of(target);
     if !backup.exists() {
         fs::copy(target, &backup).map_err(|e| io_error("back up to", &backup, &e))?;
     }
@@ -346,14 +470,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    const ALL: [McpClient; 6] = [
-        McpClient::ClaudeCode,
-        McpClient::Codex,
-        McpClient::Cursor,
-        McpClient::OpenCode,
-        McpClient::GeminiCli,
-        McpClient::Antigravity,
-    ];
+    const ALL: [McpClient; 6] = CLIENTS;
 
     fn entry(client: McpClient, token: &TokenSource) -> McpEntry {
         McpEntry::new(client, "/bin/tapekeep", "https://t.example", None, token).unwrap()
@@ -544,6 +661,51 @@ mod tests {
             assert_eq!(fs::read_to_string(&target).unwrap(), body);
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn only_our_own_entry_is_taken_out() {
+        let ours = |program: &str| program == "/bin/tapekeep";
+        for client in ALL {
+            let written = entry(client, &TokenSource::Saved);
+            let alone = written.merge("", Path::new("c")).unwrap();
+            let rest = without_entry(client, &alone, ours).unwrap().unwrap();
+            assert_eq!(rest.trim(), "", "{client:?}");
+            let foreign = without_entry(client, &alone, |p| p == "/opt/tapekeep");
+            assert_eq!(foreign.unwrap(), None, "{client:?}");
+
+            let before = if client == McpClient::Codex {
+                "# mine\nmodel = \"o9\"\n\n[mcp_servers.docs]\ncommand = \"/bin/tapekeep\"\n"
+                    .to_string()
+            } else {
+                let docs = json!({ "docs": { "command": "/bin/tapekeep" } });
+                let text = json!({ client.servers_key(): docs, "mine": 1 });
+                serde_json::to_string_pretty(&text).unwrap() + "\n"
+            };
+            let both = written.merge(&before, Path::new("c")).unwrap();
+            let rest = without_entry(client, &both, ours).unwrap().unwrap();
+            assert_eq!(rest, before, "{client:?}");
+            assert_eq!(without_entry(client, &rest, ours).unwrap(), None);
+        }
+        assert!(without_entry(McpClient::Codex, "model = \n", ours).is_err());
+        assert!(without_entry(McpClient::OpenCode, "// note\n{}", ours).is_err());
+        assert_eq!(
+            without_entry(McpClient::Cursor, r#"{"mcpServers":[]}"#, ours).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn every_written_config_is_remembered_once() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("state");
+        assert!(written_configs(&state).is_empty());
+        let paths = ALL.map(|c| (c, c.config_path(dir.path(), |_| None)));
+        for (client, path) in paths.iter().chain(&paths) {
+            remember_config(&state, *client, path).unwrap();
+        }
+        assert_eq!(written_configs(&state), paths);
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

@@ -52,7 +52,7 @@ to `stderr` and never corrupt `stdout`.
 | Exit Code | Meaning | Common Codes and 1-Command Fixes |
 |---|---|---|
 | `0` | Success | Command completed cleanly. |
-| `1` | Runtime or server error | `E_INTERNAL`, `E_SERVER_UNREACHABLE`: run `tapekeep doctor` and verify `tapekeepd` `/readyz`. `E_DAMAGED_ENTRIES`: `tapekeep export` wrote the file, but some entries are damaged in the archive; the file names them. |
+| `1` | Runtime or server error | `E_INTERNAL`, `E_SERVER_UNREACHABLE`: run `tapekeep doctor` and verify `tapekeepd` `/readyz`. `E_SERVICE_UNAVAILABLE`: the background service cannot start here; keep `tapekeep up` open instead. `E_DAMAGED_ENTRIES`: `tapekeep export` wrote the file, but some entries are damaged in the archive; the file names them. |
 | `2` | Usage or validation error | `E_USAGE`, `E_INVALID_INPUT`, `E_PROTOCOL_MISMATCH`: upgrade matching `tapekeep` / `tapekeepd` major protocol version (`X-Tapekeep-Protocol: 1`). |
 | `3` | Auth or permission denied | Check local permissions. |
 | `4` | Resource not found | `E_NOT_FOUND`: run `tapekeep search --json` to list valid session UIDs. |
@@ -93,3 +93,5 @@ to `stderr` and never corrupt `stdout`.
   ```sh
   tapekeep uninstall
   ```
+  It also takes this install's `tapekeep` entry out of the MCP client configs
+  (`--dry-run` lists them) and leaves everything else in those files alone.
