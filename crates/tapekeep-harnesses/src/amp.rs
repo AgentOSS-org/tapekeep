@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use tapekeep_schema::{EventKind, HarnessKind, SessionUpsert, ToolStatus, derive_session_uid};
+use tapekeep_schema::{
+    EventKind, HarnessKind, SessionUpsert, ToolStatus, derive_session_uid, token_count,
+};
 use tapekeep_spool::SourceCheckpoint;
 
 use crate::aider::is_quiet;
@@ -206,7 +208,7 @@ impl<'a> ThreadReader<'a> {
         let mut sum = [0, 0];
         for entry in std::iter::once(first).chain(mine) {
             for (total, name) in sum.iter_mut().zip(["input", "output"]) {
-                *total += entry["tokens"][name].as_i64().unwrap_or(0).max(0);
+                *total += token_count(entry["tokens"][name].as_i64());
             }
         }
         Some(json!({

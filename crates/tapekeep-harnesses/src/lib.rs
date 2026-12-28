@@ -9,6 +9,7 @@ mod codex_old;
 mod copilot;
 mod copilot_events;
 mod cursor;
+mod database;
 mod gemini;
 mod goose;
 mod grok;

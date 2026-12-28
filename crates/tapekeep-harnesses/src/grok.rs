@@ -4,20 +4,22 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tapekeep_schema::{
     EventKind, EventRecord, HarnessKind, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
     UsageRecord, blake3_hex, derive_error_fingerprint, derive_event_uid, derive_session_uid,
+    token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
+use crate::database::open_database;
 use crate::grok_log::{chat_in_log, has_chat_log};
 use crate::opencode::{MAX_SOURCE_BYTES_PER_READ, bounded_json};
 use crate::parsers::{compact_preview, extract_file_touches, parse_timestamp, truncate_chars};
 use crate::proto::{ProtoValue, proto_values};
-use crate::safe_fs::{MAX_SAFE_FILE_BYTES, open_regular_path, resolve_repo_context};
+use crate::safe_fs::{FileIdentity, MAX_SAFE_FILE_BYTES, open_regular_path, resolve_repo_context};
 use crate::{DiscoveredSource, HarnessError, PollOutput, SQLITE_MICRO_BATCH_LIMIT};
 
 const HARNESS: HarnessKind = HarnessKind::Grok;
@@ -51,12 +53,9 @@ struct SentTurn {
 struct Store(Connection);
 
 impl Store {
-    fn open(path: &Path) -> Result<Self, HarnessError> {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 100; BEGIN;")?;
+    fn open(path: &Path, seen: &FileIdentity) -> Result<Self, HarnessError> {
+        let conn = open_database(path, seen)?;
+        conn.execute_batch("BEGIN;")?;
         Ok(Self(conn))
     }
 
@@ -204,10 +203,12 @@ pub(crate) fn read_json(path: &Path) -> Option<Value> {
 // why: a chat does not name the chat it came from; only the list beside all chats does
 fn read_origin(dir: &Path, id: &str) -> Result<Option<Origin>, HarnessError> {
     let list = dir.ancestors().nth(2).map(|p| p.join("data.sqlite"));
-    let Some(list) = list.filter(|p| open_regular_path(p, u64::MAX).is_ok()) else {
+    let Some((list, (_, ident))) =
+        list.and_then(|p| open_regular_path(&p, u64::MAX).ok().map(|f| (p, f)))
+    else {
         return Ok(None);
     };
-    let store = Store::open(&list)?;
+    let store = Store::open(&list, &ident)?;
     if !store.is_ready()? {
         return Ok(None);
     }
@@ -290,7 +291,7 @@ pub(crate) fn poll_grok_chat(
     let has_just_changed = crate::has_just_changed(changed_ns);
     let quiet_ns = Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX) - changed_ns;
     let is_quiet = quiet_ns / 1_000_000_000 >= PARTS_ARRIVE_WITHIN_SECS;
-    let store = Store::open(&source.path)?;
+    let store = Store::open(&source.path, &ident)?;
     let (true, Some(own)) = (store.is_ready()?, Chat::read(dir)?) else {
         return Ok(PollOutput::default());
     };
@@ -998,7 +999,7 @@ impl<'a> Reader<'a> {
         }
         if let Some(count) = ending.at(3) {
             let [input, output, cache_read, cache_write, reasoning] =
-                [1, 2, 3, 4, 5].map(|field| count.number(field));
+                [1, 2, 3, 4, 5].map(|field| token_count(Some(count.number(field))));
             let tokens = Tokens {
                 input,
                 output,
@@ -1165,7 +1166,7 @@ pub(crate) struct Tokens {
 
 impl Tokens {
     pub(crate) fn from_json(usage: &Value) -> Self {
-        let count = |key: &str| usage[key].as_i64().unwrap_or(0);
+        let count = |key: &str| token_count(usage[key].as_i64());
         Self {
             input: count("inputTokens"),
             output: count("outputTokens"),
@@ -1744,6 +1745,18 @@ mod tests {
         only_fork.read();
         assert_eq!(only_fork.in_order("old"), home.in_order("old"));
         assert_eq!(only_fork.in_order("new"), home.in_order("new"));
+    }
+
+    #[test]
+    fn token_counts_too_large_to_add_up_count_as_zero() {
+        let most = i64::MAX.unsigned_abs();
+        let mut home = Home::new();
+        let turn = Turn::new("t1", 1000).says("done");
+        home.write("a", 0, &[turn.ends([most, 50, most, most, 7])], 0);
+        home.read();
+        let usage = home.saved.values().find_map(|e| e.usage.as_ref()).unwrap();
+        assert_eq!([usage.input_tokens, usage.output_tokens], [0, 50]);
+        assert_eq!([usage.cache_read_tokens, usage.cache_write_tokens], [0, 0]);
     }
 
     #[test]

@@ -3,15 +3,17 @@ use std::io::Read;
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tapekeep_schema::{
     EventKind, EventRecord, HarnessKind, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
     UsageRecord, blake3_hex, derive_error_fingerprint, derive_event_uid, derive_session_uid,
+    token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
+use crate::database::open_database;
 use crate::opencode::{MAX_SOURCE_BYTES_PER_READ, bounded_json};
 use crate::parsers::{
     compact_preview, exit_code, extract_file_touches, parse_timestamp, truncate_chars,
@@ -94,11 +96,8 @@ pub(crate) fn poll_goose_db(
         return Ok(PollOutput::default());
     }
     let has_just_changed = crate::has_just_changed(changed_ns);
-    let conn = Connection::open_with_flags(
-        &source.path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 100; BEGIN;")?;
+    let conn = open_database(&source.path, &ident)?;
+    conn.execute_batch("BEGIN;")?;
     let messages = Columns::of(&conn, "messages")?;
     if !messages.has("content_json") && !messages.has("content") {
         return Ok(PollOutput::default());
@@ -547,18 +546,11 @@ pub(crate) fn poll_goose_jsonl(
 }
 
 fn is_in_database(db: &Path, id: &str) -> bool {
-    open_regular_path(db, u64::MAX).is_ok()
-        && Connection::open_with_flags(
-            db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-                [id],
-                |r| r.get(0),
-            )
-        })
+    let sql = "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)";
+    open_regular_path(db, u64::MAX)
+        .map_err(HarnessError::from)
+        .and_then(|(_, ident)| open_database(db, &ident))
+        .and_then(|conn| Ok(conn.query_row(sql, [id], |r| r.get(0))?))
         .unwrap_or(false)
 }
 
@@ -775,8 +767,9 @@ impl<'a> Collected<'a> {
         key: &str,
         (after, at): (i64, Option<DateTime<Utc>>),
         model: Option<String>,
-        [input, output, cache_read, cache_write]: Totals,
+        totals: Totals,
     ) {
+        let [input, output, cache_read, cache_write] = totals.map(|n| token_count(Some(n)));
         if [input, output, cache_read, cache_write] == [0; 4] {
             return;
         }
@@ -801,10 +794,7 @@ impl<'a> Collected<'a> {
             usage: Some(UsageRecord {
                 dedup_key: format!("goose:{session_uid}:{key}"),
                 // why: Goose counts cached tokens as part of the input
-                input_tokens: input
-                    .saturating_sub(cache_read)
-                    .saturating_sub(cache_write)
-                    .max(0),
+                input_tokens: (input - cache_read - cache_write).max(0),
                 output_tokens: output,
                 cache_read_tokens: cache_read,
                 cache_write_tokens: cache_write,
@@ -1311,14 +1301,22 @@ pub(crate) mod tests {
     #[test]
     fn token_counts_too_large_to_add_up_are_read() {
         let fx = Fixture::new();
-        fx.usage(1, [i64::MAX; 4], None);
-        fx.usage(2, [0, 0, i64::MAX, i64::MAX], None);
+        fx.usage(1, [i64::MAX, 5, i64::MAX, 7], None);
+        fx.usage(2, [i64::MAX; 4], None);
         let outputs = fx.read_all("sessions.db", &mut None);
         let read = outputs.iter().flat_map(|o| &o.events);
         let read: Vec<_> = read.filter_map(|e| e.usage.as_ref()).collect();
-        assert_eq!(read.len(), 2);
-        assert!(read.iter().all(|u| u.input_tokens == 0));
-        assert!(read.iter().all(|u| u.cache_read_tokens == i64::MAX));
+        assert_eq!(read.len(), 1);
+        let u = read[0];
+        assert_eq!(
+            [
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_tokens,
+                u.cache_write_tokens
+            ],
+            [0, 5, 0, 7]
+        );
     }
 
     #[test]

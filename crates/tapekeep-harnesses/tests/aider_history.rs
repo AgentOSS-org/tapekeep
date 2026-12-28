@@ -290,3 +290,32 @@ fn two_prompts_in_a_row_and_two_sessions_in_one_second_stay_apart() {
     let usage = p.told().iter().find_map(|e| e.usage.clone()).unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (12000, 1234));
 }
+
+#[test]
+fn token_counts_too_large_to_add_up_count_as_zero() {
+    for (told, wanted) in [
+        ("9223372036854775807k sent, 12 received", [0, 12, 0, 0]),
+        ("9223372036854775.9k sent, 12 received", [0, 12, 0, 0]),
+        (
+            "5k sent, 9223372036854775807 cache write, 9223372036854775807 cache hit, 12 received",
+            [5000, 12, 0, 0],
+        ),
+        (
+            "5k sent, 1k cache write, 1k cache hit, 12 received",
+            [2000, 12, 1000, 1000],
+        ),
+    ] {
+        let text = format!(
+            "\n# aider chat started at 2026-12-22 09:00:00\n\n\n#### Hi  \n\nHello\n\n> Tokens: {told}.  \n"
+        );
+        let p = read_once(&text);
+        let u = p.told().iter().find_map(|e| e.usage.clone()).unwrap();
+        let read = [
+            u.input_tokens,
+            u.output_tokens,
+            u.cache_read_tokens,
+            u.cache_write_tokens,
+        ];
+        assert_eq!(read, wanted, "{told}");
+    }
+}

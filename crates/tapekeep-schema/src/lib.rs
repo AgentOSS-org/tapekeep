@@ -452,6 +452,13 @@ pub struct UsageRecord {
     pub reasoning_tokens: i64,
 }
 
+const MOST_TOKENS: i64 = 10_000_000_000;
+
+// why: a damaged log can hold any number. No reply has this many tokens, and a few of the largest numbers do not fit in a sum
+pub fn token_count(told: Option<i64>) -> i64 {
+    told.filter(|n| (0..=MOST_TOKENS).contains(n)).unwrap_or(0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTouchRecord {
     pub path_rel: String,
@@ -783,6 +790,22 @@ pub fn zstd_decompress_with_dict_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_count_that_a_reply_can_have_counts() {
+        let most = MOST_TOKENS;
+        for (told, wanted) in [
+            (None, 0),
+            (Some(i64::MIN), 0),
+            (Some(-1), 0),
+            (Some(0), 0),
+            (Some(most), most),
+            (Some(most + 1), 0),
+            (Some(i64::MAX), 0),
+        ] {
+            assert_eq!(token_count(told), wanted);
+        }
+    }
 
     #[test]
     fn deterministic_ids_are_stable_and_order_independent() {
