@@ -6,6 +6,10 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Sign-in tries over IPv6 are counted per `/64` block, so rotating addresses within one block no longer gets past the per-address limit.
+
 ## [1.0.4] - 2026-12-28
 
 If you run a team server or share raw exports, please update.
