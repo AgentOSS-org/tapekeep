@@ -3598,6 +3598,138 @@ mod tests {
         assert!(store.readers.idle.lock().unwrap().len() <= MAX_READERS);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_readers_share_the_pool_while_uploads_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("pool.db")).unwrap();
+        let team = store
+            .ensure_team("eng", "Eng", Visibility::Team)
+            .await
+            .unwrap();
+        let op = store
+            .create_operator("alice", "x", OperatorRole::Owner, &team.team_id)
+            .await
+            .unwrap();
+        let owner = CallerContext {
+            workspace_id: tapekeep_schema::DEFAULT_WORKSPACE_ID.into(),
+            actor_type: "operator".into(),
+            actor_id: op.operator_id.clone(),
+            actor_handle: "alice".into(),
+            role: OperatorRole::Owner,
+            team_ids: vec![team.team_id.clone()],
+            token_id: None,
+            token_scope: None,
+            allowed_repos: None,
+        };
+        let ing = mint_scoped_token(TokenScope::Ingest);
+        store
+            .insert_token(
+                crate::NewTokenParams {
+                    token_id: &ing.token_id,
+                    token_hash: &ing.token_hash,
+                    token_prefix: &ing.prefix,
+                    owner_operator_id: &op.operator_id,
+                    team_id: &team.team_id,
+                    actor_handle: "alice",
+                    scope: TokenScope::Ingest,
+                    allowed_repos: None,
+                    expires_at: None,
+                },
+                &owner,
+            )
+            .await
+            .unwrap();
+        let batch_for = |n: usize| BatchEnvelope {
+            schema_version: WIRE_SCHEMA_VERSION,
+            client_id: "cli_pool".into(),
+            host_label: "box".into(),
+            redaction_proof: RedactionProof {
+                checked: true,
+                redactor_version: "1.0".into(),
+                ruleset_sha256: "a".repeat(64),
+                counts: BTreeMap::new(),
+            },
+            sessions: vec![SessionUpsert {
+                session_uid: format!("ses_pool_{n}"),
+                harness: HarnessKind::ClaudeCode,
+                external_session_id: format!("ext_{n}"),
+                parent_session_uid: None,
+                parent_link: None,
+                parent_call_id: None,
+                title: Some(format!("session {n}")),
+                title_from_tool: false,
+                repo_slug: Some("github.com/acme/pool".into()),
+                git_branch: None,
+                cwd_hash: None,
+                primary_model: Some("test-model".into()),
+                visibility: Some(Visibility::Team),
+                started_at: Utc::now(),
+            }],
+            events: vec![EventRecord {
+                event_uid: format!("ev_pool_{n}"),
+                session_uid: format!("ses_pool_{n}"),
+                seq_num: 1,
+                parent_event_uid: None,
+                event_kind: EventKind::AssistantMsg,
+                role: Some("assistant".into()),
+                model: None,
+                occurred_at: Utc::now(),
+                raw_verbatim_json: r#"{"text":"hello"}"#.into(),
+                text_body: format!("hello {n}"),
+                tool_call: None,
+                usage: None,
+                files_touched: Vec::new(),
+                redaction_count: 0,
+            }],
+        };
+        store
+            .ingest_batch(&ing.token_hash, "seed", &batch_for(0))
+            .await
+            .unwrap();
+
+        let writer_store = store.clone();
+        let writer_hash = ing.token_hash.clone();
+        let writer = tokio::spawn(async move {
+            for n in 1..=8 {
+                writer_store
+                    .ingest_batch(&writer_hash, &format!("idem_{n}"), &batch_for(n))
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut readers = Vec::new();
+        for _ in 0..(MAX_READERS * 2) {
+            let store = store.clone();
+            let owner = owner.clone();
+            let hash = ing.token_hash.clone();
+            readers.push(tokio::spawn(async move {
+                let filter = SessionFilter::default();
+                for _ in 0..4 {
+                    assert!(
+                        !store
+                            .list_sessions(&owner, &filter)
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                    assert!(store.archive_stats(&owner).await.unwrap().session_count >= 1);
+                    let detail = store
+                        .get_session_detail(&owner, "ses_pool_0", false, 10, 0)
+                        .await
+                        .unwrap();
+                    assert_eq!(detail.session.session_uid, "ses_pool_0");
+                    assert!(store.verify_bearer_token(&hash).await.unwrap().is_some());
+                }
+            }));
+        }
+        writer.await.unwrap();
+        for reader in readers {
+            reader.await.unwrap();
+        }
+        assert_eq!(store.archive_stats(&owner).await.unwrap().session_count, 9);
+        assert!(store.readers.idle.lock().unwrap().len() <= MAX_READERS);
+    }
+
     #[tokio::test]
     async fn private_session_isolated_from_other_team_member() {
         let store = SqliteStore::open_in_memory().unwrap();
