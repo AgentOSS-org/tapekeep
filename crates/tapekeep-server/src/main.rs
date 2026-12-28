@@ -391,7 +391,18 @@ async fn main() -> Result<()> {
         );
     }
 
+    let is_local_server = cli.postgres_url.is_none() && matches!(cli.cmd, Command::Serve { .. });
+    // why: an archive opened before the lock could be the old one that a restore is just replacing
+    let mut only = if is_local_server && cli.db.exists() {
+        Some(OnlyServer::of(&cli.db).await?)
+    } else {
+        None
+    };
     let (store, backend_label) = open_store(&cli.db, cli.postgres_url.as_deref()).await?;
+    // why: the lock lies beside the archive, so a new archive has to be made first
+    if is_local_server && only.is_none() {
+        only = Some(OnlyServer::of(&cli.db).await?);
+    }
 
     match cli.cmd {
         Command::Serve {
@@ -400,10 +411,6 @@ async fn main() -> Result<()> {
             trusted_proxies,
             public_url,
         } => {
-            let mut only = match &cli.postgres_url {
-                Some(_) => None,
-                None => Some(OnlyServer::of(&cli.db).await?),
-            };
             let stopped = store.revoke_tokens_made_in_other_names().await?;
             if !stopped.is_empty() {
                 eprintln!(

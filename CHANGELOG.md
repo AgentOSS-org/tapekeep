@@ -15,7 +15,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - Repeated OpenTelemetry messages and reused tool-call IDs are indexed instead of rescanned linearly, keeping large sessions fast.
 - `tapekeepd restore` can be undone. Every restore keeps the archive it replaces in a new file, `<archive>.pre-restore-<time>.bak`, and never overwrites an earlier one. Before, restoring from that safety copy destroyed it.
 - The safety copy that `tapekeepd restore` makes also has the newest chats after a crash. If the copy cannot be made, nothing is restored.
-- `tapekeepd restore` refuses while a server runs on that archive. Before, chats uploaded afterwards were lost.
+- `tapekeepd restore` refuses while a server runs on that archive, and a server that starts during a restore waits a moment or refuses. Before, chats uploaded afterwards were lost.
 - `tapekeepd restore` refuses an empty file, a database that is not a Tapekeep backup, and a backup from a newer Tapekeep. Before, it replaced the archive with them.
 - `tapekeepd backup` refuses to write over the archive itself. Before, this could damage the archive of a running server.
 - Opening an archive no longer makes a folder private that was there before. Only a folder that Tapekeep creates gets mode `0700`.

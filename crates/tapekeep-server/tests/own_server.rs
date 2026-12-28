@@ -13,7 +13,7 @@ mod own_server {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use tapekeep_schema::own_server::ServerFile;
+    use tapekeep_schema::own_server::{ServerFile, lock};
 
     fn tapekeepd(db: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tapekeepd"));
@@ -96,6 +96,28 @@ mod own_server {
         assert!(next.is_proven_by(&given, "abc") && !file.is_proven_by(&given, "abc"));
         end(child.unwrap(), "-TERM");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_server_opens_the_archive_only_with_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("archive.db");
+        // why: opening this file fails, so the message tells which of the two came first
+        fs::write(&db, "not a database").unwrap();
+        let held = lock(&db).unwrap().unwrap();
+        let serve = || {
+            let made = tapekeepd(&db)
+                .args(["serve", "--listen", "127.0.0.1:0"])
+                .output()
+                .unwrap();
+            assert!(!made.status.success());
+            String::from_utf8_lossy(&made.stderr).into_owned()
+        };
+        let said = serve();
+        assert!(said.contains("already has a running server"), "{said}");
+        drop(held);
+        let said = serve();
+        assert!(said.contains("not a database"), "{said}");
     }
 
     #[test]

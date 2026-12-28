@@ -29,6 +29,7 @@ const STOP_LIMIT: Duration = Duration::from_secs(10);
 const STOP_WAIT: Duration = Duration::from_millis(100);
 const LAST_MOMENT: Duration = Duration::from_secs(2);
 const HEALTH_WAIT: Duration = Duration::from_secs(3);
+const UPGRADING: &str = "The archive is being upgraded, this can take a few minutes. The server answers when that is finished.";
 
 pub(crate) struct Places<'a> {
     pub config_dir: &'a Path,
@@ -165,11 +166,20 @@ impl Places<'_> {
     }
 
     async fn settled(&self, http: &Client) -> Result<Option<OwnServer>, CliError> {
-        let end = Instant::now() + STOP_LIMIT;
+        let mut end = Instant::now() + STOP_LIMIT;
+        let mut upgrading = false;
         while life(self.db_path) == Life::Running {
             let own = self.running(http).await;
             if own.is_some() {
                 return Ok(own);
+            }
+            // why: a server holds the archive during its upgrade too, and that can take minutes
+            if is_upgrading(self.db_path) {
+                if !upgrading {
+                    first_run::say(UPGRADING);
+                    upgrading = true;
+                }
+                end = Instant::now() + STOP_LIMIT;
             }
             if Instant::now() > end {
                 return Err(match ServerFile::read(self.db_path) {
@@ -415,9 +425,7 @@ pub(crate) async fn service_starts(
             asked = Instant::now();
         }
         if !upgrading && is_upgrading(db) {
-            first_run::say(
-                "The archive is being upgraded, this can take a few minutes. The server answers when that is finished.",
-            );
+            first_run::say(UPGRADING);
             upgrading = true;
         }
         if !upgrading && patience.is_over(http, db, port).await {
