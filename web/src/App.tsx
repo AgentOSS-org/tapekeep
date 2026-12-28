@@ -3213,8 +3213,8 @@ function AdminView() {
             >
               <option value="ingest">ingest</option>
               <option value="read">read</option>
-              <option value="mcp_read">mcp_read</option>
-              <option value="export">export</option>
+              <option value="mcp_read">mcp_read (same as read)</option>
+              <option value="export">export (same as read)</option>
               <option value="admin">admin</option>
             </select>
             <button type="submit" className="btn btn-primary">

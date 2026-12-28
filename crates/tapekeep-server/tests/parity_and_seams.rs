@@ -151,6 +151,47 @@ async fn parity_across_http_mcp_openapi_readyz_metrics_and_protocol_skew() {
         }
     }
 
+    for (scope, may_read) in [
+        ("ingest", false),
+        ("read", true),
+        ("mcp_read", true),
+        ("export", true),
+        ("admin", true),
+    ] {
+        let made: Value = http
+            .post(format!("{base}/v1/admin/tokens"))
+            .bearer_auth(&token)
+            .json(&json!({"actor_handle": "demo", "scope": scope}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let own = made["plaintext"].as_str().unwrap();
+        for path in ["/v1/sessions", "/v1/export?format=raw-bundle&limit=1"] {
+            let answer = http.get(format!("{base}{path}")).bearer_auth(own);
+            let status = answer.send().await.unwrap().status().as_u16();
+            assert_eq!(status, if may_read { 200 } else { 401 }, "{scope} {path}");
+        }
+        let answer = http
+            .post(format!("{base}/mcp"))
+            .bearer_auth(own)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        let status = answer.status().as_u16();
+        assert_eq!(status, if may_read { 200 } else { 403 }, "{scope}");
+        let answer: Value = answer.json().await.unwrap();
+        if may_read {
+            assert!(answer["result"]["tools"].is_array(), "{scope}: {answer}");
+        } else {
+            let hint = answer["error"]["hint"].as_str().unwrap();
+            assert!(hint.contains("--scope read"), "{hint}");
+        }
+    }
+
     let mcp_init = http
         .post(format!("{base}/mcp"))
         .bearer_auth(&token)
