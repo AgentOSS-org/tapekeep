@@ -8,12 +8,21 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ### Privacy
 
-- Passwords passed after `--password`, `--passwd`, `--passphrase`, or `sshpass -p` (with or without quotes) are hidden before anything is stored or sent.
 - On Unix, `tapekeep export --out`, `tapekeepd doctor --out` and local status files are written owner-only (`0600`), and `tapekeepd backup --help` notes that backups contain operator password hashes and token hashes.
+
+## [1.0.5] - 2026-12-28
+
+### Privacy
+
+- Passwords passed after `--password`, `--passwd`, `--passphrase`, or `sshpass -p` (with or without quotes) are hidden before anything is stored or sent.
 
 ### Fixed
 
 - Sign-in tries over IPv6 are counted per `/64` block, so rotating addresses within one block no longer gets past the per-address limit.
+
+### Thanks
+
+@Pierre-Gronau-ndaal suggested the ThreadSanitizer concurrency CI job added alongside the Loom models (#42).
 
 ## [1.0.4] - 2026-12-28
 
