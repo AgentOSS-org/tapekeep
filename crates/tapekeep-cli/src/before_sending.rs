@@ -152,6 +152,15 @@ impl Unsent {
         ignore: &TraceIgnore,
         state_dir: &Path,
     ) -> anyhow::Result<Self> {
+        Self::count_sources(limit, cfg, readable_logs(cfg, ignore), state_dir)
+    }
+
+    fn count_sources(
+        limit: Duration,
+        cfg: &ClientConfig,
+        sources: Vec<DiscoveredSource>,
+        state_dir: &Path,
+    ) -> anyhow::Result<Self> {
         let end = Instant::now() + limit;
         let mut logs: Vec<(DiscoveredSource, Position)> = Vec::new();
         let queue = match state_dir.join("client.db").exists() {
@@ -162,7 +171,7 @@ impl Unsent {
             Some(queue) => queue.imported_session_ids()?,
             None => Vec::new(),
         };
-        for log in readable_logs(cfg, ignore) {
+        for log in sources {
             if imported.iter().any(|id| log.is_log_of(id)) {
                 continue;
             }
@@ -681,5 +690,49 @@ mod tests {
             ("sent before", Some("a/c".to_string())),
         ]);
         assert_eq!(main_chats(&found), expected);
+    }
+
+    #[test]
+    fn count_sources_reads_several_logs_across_worker_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("projects/-code-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        for n in 0..8 {
+            let line = serde_json::json!({
+                "type": "user",
+                "uuid": format!("u-{n}"),
+                "timestamp": "2026-12-28T10:00:00Z",
+                "sessionId": format!("sess-{n}"),
+                "message": {"role": "user", "content": format!("hello {n}")}
+            });
+            std::fs::write(proj.join(format!("s{n}.jsonl")), format!("{line}\n")).unwrap();
+        }
+        let places = tapekeep_harnesses::DiscoveryConfig {
+            home_dir: dir.path().to_path_buf(),
+            claude_config_dir: Some(dir.path().to_path_buf()),
+            codex_home: None,
+            cursor_user_dir: None,
+            vscode_user_dir: None,
+            cline_sessions_dir: None,
+            opencode_data_dir: None,
+            kilo_data_dir: None,
+            gemini_dir: None,
+            pi_agent_dir: None,
+            amp_data_dir: None,
+            goose_data_dir: None,
+            windsurf_dir: None,
+            workspace_roots: Vec::new(),
+            extra_harness_dirs: BTreeMap::new(),
+        };
+        let sources = crate::collect::logs_to_read(&places, &TraceIgnore::empty());
+        assert_eq!(sources.len(), 8);
+        let cfg = ClientConfig {
+            capture_all_repos: true,
+            ..ClientConfig::default()
+        };
+        let found =
+            Unsent::count_sources(Duration::from_secs(10), &cfg, sources, dir.path()).unwrap();
+        assert_eq!(found.total(), 8);
+        assert!(!found.is_partial);
     }
 }
