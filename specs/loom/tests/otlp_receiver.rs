@@ -12,12 +12,15 @@ enum Code {
     AsItIs,
     MemoryLockedDuringTheTurn,
     MemoryLetGoInTheMiddle,
+    TakeOverWithoutMemoryLock,
 }
 
 #[derive(Default)]
 struct Memory {
     waiting: Vec<u32>,
     saved: Vec<u32>,
+    // why: remembers which server was active when each waiting message arrived
+    arrived_for: Vec<(&'static str, u32)>,
 }
 
 #[derive(Default)]
@@ -119,21 +122,32 @@ impl Receiver {
     }
 
     fn store_waiting(&self) -> Result<(), ()> {
-        if !locked(&self.memory).waiting.is_empty() {
-            self.store_what(Request::Nothing, true)?;
+        let mut memory = locked(&self.memory);
+        if !memory.waiting.is_empty() {
+            self.store_what_locked(&mut memory, Request::Nothing, true, None)?;
         }
         Ok(())
     }
 
     fn store_what(&self, request: Request, add_waiting: bool) -> Result<(), ()> {
         let mut memory = locked(&self.memory);
-        let server = self.settings();
         let mut too_early = None;
         if self.code == Code::MemoryLetGoInTheMiddle {
             too_early = Some(memory.waiting.clone());
             drop(memory);
             memory = locked(&self.memory);
         }
+        self.store_what_locked(&mut memory, request, add_waiting, too_early)
+    }
+
+    fn store_what_locked(
+        &self,
+        memory: &mut MutexGuard<'_, Memory>,
+        request: Request,
+        add_waiting: bool,
+        too_early: Option<Vec<u32>>,
+    ) -> Result<(), ()> {
+        let server = self.settings();
         let turn = self.turn();
         let taken = std::mem::take(&mut memory.waiting);
         let mut lines = too_early.unwrap_or(taken);
@@ -144,8 +158,12 @@ impl Receiver {
             Request::Whole(message) => {
                 self.log_check(message);
                 events.push(message);
+                memory.arrived_for.push((server, message));
             }
-            Request::Cut(message) => lines.push(message),
+            Request::Cut(message) => {
+                lines.push(message);
+                memory.arrived_for.push((server, message));
+            }
             Request::Nothing => {}
         }
         if add_waiting {
@@ -165,8 +183,16 @@ impl Receiver {
     }
 
     fn take_over(&self, server: &'static str) {
-        if self.settings() != server {
-            let _ = self.store_waiting();
+        if self.code == Code::TakeOverWithoutMemoryLock {
+            if self.settings() != server {
+                let _ = self.store_waiting();
+            }
+            *locked(&self.settings) = server;
+            return;
+        }
+        let mut memory = locked(&self.memory);
+        if self.settings() != server && !memory.waiting.is_empty() {
+            let _ = self.store_what_locked(&mut memory, Request::Nothing, true, None);
         }
         *locked(&self.settings) = server;
     }
@@ -272,6 +298,47 @@ fn what_waited_before_new_settings_goes_to_the_old_server() {
 }
 
 #[test]
+fn a_cut_message_racing_with_new_settings_goes_to_the_server_it_saw() {
+    let before: Task = |r| r.store_what(Request::Cut(1), false).unwrap();
+    let tasks: &[Task] = &[
+        |r| r.take_over(NEW),
+        |r| r.store_what(Request::Cut(2), false).unwrap(),
+    ];
+    check(AS_IT_IS, before, tasks, |r| {
+        let mut stored = locked(&r.queue).stored.clone();
+        let mut arrived = locked(&r.memory).arrived_for.clone();
+        stored.sort_unstable();
+        arrived.sort_unstable();
+        assert_eq!(stored, arrived, "a message crossed the server change");
+    });
+}
+
+#[test]
+fn the_model_notices_a_cut_message_crossing_a_server_change() {
+    fails_with(
+        "broken_by_take_over_without_memory_lock",
+        "a message crossed the server change",
+    );
+}
+
+#[test]
+#[ignore = "fails on purpose, and the test above expects that"]
+fn broken_by_take_over_without_memory_lock() {
+    let before: Task = |r| r.store_what(Request::Cut(1), false).unwrap();
+    let tasks: &[Task] = &[
+        |r| r.take_over(NEW),
+        |r| r.store_what(Request::Cut(2), false).unwrap(),
+    ];
+    check((Code::TakeOverWithoutMemoryLock, 0), before, tasks, |r| {
+        let mut stored = locked(&r.queue).stored.clone();
+        let mut arrived = locked(&r.memory).arrived_for.clone();
+        stored.sort_unstable();
+        arrived.sort_unstable();
+        assert_eq!(stored, arrived, "a message crossed the server change");
+    });
+}
+
+#[test]
 fn what_waits_is_kept_when_the_queue_refuses_it() {
     let before: Task = |r| r.store_what(Request::Cut(1), false).unwrap();
     let tasks: &[Task] = &[
@@ -346,13 +413,18 @@ fn the_code_is_still_the_one_this_model_stands_for() {
             "pub type SharedSettings = Arc<Mutex<CaptureSettings>>;",
             "logged: Arc<Mutex<HashSet<String>>>,",
             "pub(crate) fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {",
+            "let mut memory = locked(&self.memory);",
             "let now = self.settings();",
+            "self.store_what_locked(&mut memory, |lines| lines.add_waiting(Duration::ZERO))",
             "*locked(&self.settings) = settings;",
             "locked(&self.settings).clone()",
             "let settings = self.settings();",
             "self.tell_what_stays_here(&mut locked(&self.memory), &outcome);",
-            "if locked(&self.memory).lines.is_waiting(age) {",
             "let mut memory = locked(&self.memory);",
+            "self.store_what_locked(&mut memory, |lines| lines.add_waiting(age))?;",
+            "let mut memory = locked(&self.memory);",
+            "self.store_what_locked(&mut memory, add)",
+            "fn store_what_locked(",
             "let settings = self.settings();",
             "let _turn = target.turn()?;",
             "lines.otlp = std::mem::take(&mut memory.lines);",

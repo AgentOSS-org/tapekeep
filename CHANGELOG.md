@@ -17,6 +17,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 ### Fixed
 
 - Repeated OpenTelemetry messages and reused tool-call IDs are indexed instead of rescanned linearly, keeping large sessions fast.
+- Switching OpenTelemetry receiver settings holds the waiting-message lock across the flush and swap, so messages arriving during a change cannot land on the wrong server.
 - `tapekeep uninstall` takes this install's `tapekeep` entry out of the config of every MCP client that `tapekeep mcp config --write` changed, and `--dry-run` lists it. Other entries and your later edits stay, and the backup from before Tapekeep is named.
 - `tapekeep up --background` and `tapekeep service install --enable` report `E_SERVICE_UNAVAILABLE` and exit with 1 if the background service cannot start. Before, it was `E_INVALID_INPUT` with exit code 2.
 - `tapekeep ingest` skips a JSON object without any message field, such as `{}`, and names its line. Skipped lines now end in `E_INVALID_INPUT` with exit code 2 and a hint about one JSON object per line, instead of `E_INTERNAL` with exit code 1.
