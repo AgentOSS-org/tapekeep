@@ -68,4 +68,5 @@ platforms = ["linux/amd64", "linux/arm64"]
 server_name = "dev.tapekeep/tapekeep"
 transport = "stdio"
 args = ["mcp"]
+remote_url = "https://mcp.tapekeep.dev/mcp"
 description = "Search your AI coding sessions from Claude Code, Codex, Cursor and more in an archive you host."
