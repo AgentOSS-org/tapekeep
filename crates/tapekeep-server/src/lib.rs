@@ -340,7 +340,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/session-counts": { "get": { "summary": "Count main sessions and sub-agents by developer, harness and repository. Pass q to count what a search finds" } },
             "/v1/export": { "get": { "summary": "Export slices as jsonl, parquet, chat-openai, chat-anthropic, eval-cases, or raw-bundle" } },
             "/v1/admin/overview": { "get": { "summary": "People, tokens and the audit log. Needs an owner or admin" } },
-            "/v1/admin/tokens": { "post": { "summary": "Make a token for `actor_handle` with one `scope`: ingest, read, mcp_read, export or admin. The answer shows it once" } },
+            "/v1/admin/tokens": { "post": { "summary": "Make a token for `actor_handle` with one `scope`: ingest, read, mcp_read, export or admin. read, mcp_read and export allow the same reading. The answer shows it once" } },
             "/v1/admin/tokens/{id}/revoke": { "post": { "summary": "Atomically revoke a scoped bearer token" } },
             "/mcp": { "post": { "summary": "Read-only 5-tool Streamable HTTP MCP endpoint" } }
         }
@@ -1594,8 +1594,8 @@ async fn mcp_endpoint(
         return api_error(
             StatusCode::FORBIDDEN,
             E_FORBIDDEN,
-            "token lacks read/mcp_read scope",
-            "Mint a token with `--scope mcp_read` or `--scope read`.",
+            "a token with the scope `ingest` can only send sessions, not read them",
+            "Mint a token with `--scope read`. `mcp_read` and `export` allow the same.",
         );
     }
     let req = match req {
