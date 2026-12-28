@@ -1277,15 +1277,26 @@ const LEFT_OUT_FILE: &str = "traceignore-left-out.json";
 
 pub(crate) fn save_for_status<T: Serialize>(state_dir: &Path, file: &str, items: &[T]) {
     let path = state_dir.join(file);
-    if let Ok(raw) = serde_json::to_string_pretty(items)
-        && fs::write(&path, raw).is_ok()
+    let Ok(raw) = serde_json::to_string_pretty(items) else {
+        return;
+    };
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
     {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let Ok(mut out) = options.open(&path) else {
+        return;
+    };
+    // why: mode() only sets permissions on creation, so tighten an existing regular file too
+    #[cfg(unix)]
+    if out.metadata().is_ok_and(|m| m.is_file()) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = out.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    let _ = std::io::Write::write_all(&mut out, raw.as_bytes());
 }
 
 pub(crate) fn load_for_status<T: serde::de::DeserializeOwned>(

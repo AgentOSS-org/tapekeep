@@ -9,6 +9,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 ### Privacy
 
 - Passwords passed after `--password`, `--passwd`, `--passphrase`, or `sshpass -p` (with or without quotes) are hidden before anything is stored or sent.
+- On Unix, `tapekeep export --out`, `tapekeepd doctor --out` and local status files are written owner-only (`0600`), and `tapekeepd backup --help` notes that backups contain operator password hashes and token hashes.
 
 ### Fixed
 
