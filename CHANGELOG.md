@@ -20,6 +20,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - `tapekeepd backup` refuses to write over the archive itself. Before, this could damage the archive of a running server.
 - Opening an archive no longer makes a folder private that was there before. Only a folder that Tapekeep creates gets mode `0700`.
 - `tapekeepd compact` stops with an error when another program holds the archive, and shows how much space it really saved.
+- Switching OpenTelemetry receiver settings holds the waiting-message lock across the flush and swap, so messages arriving during a change cannot land on the wrong server.
 
 ## [1.0.5] - 2026-12-28
 

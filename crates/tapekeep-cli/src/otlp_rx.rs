@@ -303,12 +303,17 @@ impl OtlpReceiver {
         }
     }
 
-    // why: what waits was said before the change, and belongs where the messages went until now
+    // why: holding memory across the flush and swap keeps waiting messages from landing on the wrong server
     fn take_over(&self, settings: CaptureSettings) {
+        let mut memory = locked(&self.memory);
         let now = self.settings();
         let goes_elsewhere = (&now.server, &now.namespace, now.send_from)
             != (&settings.server, &settings.namespace, settings.send_from);
-        if goes_elsewhere && let Err(e) = self.store_waiting(Duration::ZERO) {
+        if goes_elsewhere
+            && memory.lines.is_waiting(Duration::ZERO)
+            && let Err(e) =
+                self.store_what_locked(&mut memory, |lines| lines.add_waiting(Duration::ZERO))
+        {
             eprintln!("tapekeep: the last telemetry messages could not be stored: {e:#}");
         }
         *locked(&self.settings) = settings;
@@ -346,14 +351,23 @@ impl OtlpReceiver {
     }
 
     pub fn store_waiting(&self, age: Duration) -> Result<()> {
-        if locked(&self.memory).lines.is_waiting(age) {
-            self.store_what(|lines| lines.add_waiting(age))?;
+        let mut memory = locked(&self.memory);
+        if memory.lines.is_waiting(age) {
+            self.store_what_locked(&mut memory, |lines| lines.add_waiting(age))?;
         }
         Ok(())
     }
 
     fn store_what(&self, add: impl FnOnce(&mut JsonLines)) -> Result<Outcome> {
         let mut memory = locked(&self.memory);
+        self.store_what_locked(&mut memory, add)
+    }
+
+    fn store_what_locked(
+        &self,
+        memory: &mut Memory,
+        add: impl FnOnce(&mut JsonLines),
+    ) -> Result<Outcome> {
         let logged = Arc::clone(&memory.logged);
         // why: all of one request goes to one server, also when the settings change in the middle
         let settings = self.settings();
@@ -397,7 +411,7 @@ impl OtlpReceiver {
             outcome.notes.push((*note).to_string());
         }
         self.count_older(lines.older_chats, &settings);
-        self.tell_what_stays_here(&mut memory, &outcome);
+        self.tell_what_stays_here(memory, &outcome);
         Ok(outcome)
     }
 
