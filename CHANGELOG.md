@@ -6,6 +6,10 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Privacy
+
+- Passwords passed after `--password`, `--passwd`, `--passphrase`, or `sshpass -p` (with or without quotes) are hidden before anything is stored or sent.
+
 ## [1.0.4] - 2026-12-28
 
 If you run a team server or share raw exports, please update.
