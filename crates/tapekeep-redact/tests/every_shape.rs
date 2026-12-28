@@ -12,7 +12,7 @@ const PLAIN: &str = "made-up-value-0001";
 const RANDOM: &str = "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zC";
 
 // why: written out here a second time, so that a name lost from the rules is noticed
-const NAMES: [&str; 28] = [
+const NAMES: [&str; 29] = [
     "api_key",
     "api-key",
     "apikey",
@@ -40,6 +40,7 @@ const NAMES: [&str; 28] = [
     "postgres_url",
     "redis_url",
     "dsn",
+    "account_key",
     "my_password",
 ];
 
@@ -413,5 +414,199 @@ fn a_private_key_is_hidden_with_every_header_and_line_end() {
             "{out}"
         );
         assert!(!out.contains("odd") && !out.contains("of a key"), "{out}");
+    }
+}
+
+#[test]
+fn a_secret_after_a_space_or_a_short_option_is_hidden() {
+    for shape in [
+        "tool --token {}",
+        "tool --token={}",
+        "tool --token \\\n  {}",
+        "tool --auth-token {}",
+        "tool --access-token '{}'",
+        "tool --secret {}",
+        "tool --secret-key \"{}\"",
+        "[\"tool\",\"--token\",\"{}\"]",
+        "docker login -u bob -p {} registry.example",
+        "docker login -u bob -p '{}' registry.example",
+        "docker login \\\n  -u bob \\\n  -p {} registry.example",
+        "podman login -p={}",
+        "redis-cli -h cache.example -a {} ping",
+        "redis-cli -a \"{}\" ping",
+        "http -a bob:{} x.example",
+        "https POST x.example -a 'bob:{}'",
+        "openssl rsa -passin pass:{}",
+    ] {
+        assert_hidden(shape, PLAIN);
+    }
+    for (shape, value) in [
+        ("tool --api-key {}", "aB3dE5gH7jK9"),
+        ("tool --api-key={}", "aB3dE5"),
+        ("tool --password={}", "hunt3r"),
+        ("tool --password='{}'", "s3cr3t!"),
+        ("{\"password\":\"{}\"}", "hunt3r"),
+        ("{\"db_password\": \"{}\"}", "hunter7"),
+        ("Authorization: Bearer {}", "aB3dE5g"),
+    ] {
+        assert_hidden(shape, value);
+    }
+}
+
+#[test]
+fn a_password_named_pass_or_pwd_is_hidden() {
+    for shape in [
+        "DB_PASS={}",
+        "export DB_PASS='{}'",
+        "a\\nDB_PASS={}",
+        "PASS={} ./run",
+        "MYSQL_PWD={} mysql",
+        "db_pass: {}",
+        "db_pass = \"{}\"",
+        "pass: \"{}\"",
+        "Server=x;Uid=sa;Pwd={};",
+        "{\"pass\":\"{}\"}",
+        "{\"pwd\": \"{}\"}",
+        "{'pass': '{}'}",
+        "{\"smtp_pass\":\"{}\"}",
+        "AccountName=a;AccountKey={};EndpointSuffix=x",
+    ] {
+        assert_hidden(shape, PLAIN);
+        assert_hidden(shape, RANDOM);
+    }
+}
+
+#[test]
+fn a_secret_in_any_header_or_address_is_hidden() {
+    for shape in [
+        "Authorization: {}",
+        "curl -H 'Authorization: {}' https://a.example",
+        "Authorization: ApiKey {}",
+        "Authorization: Digest response={}",
+        "{\"Authorization\": \"{}\"}",
+        "PRIVATE-TOKEN: {}",
+        "curl -H 'PRIVATE-TOKEN: {}' https://a.example",
+        "X-Vault-Token: hvs.{}",
+        "X-Webhook-Secret: {}",
+        "{\"X-Vault-Token\": \"hvs.{}\"}",
+        "git clone https://{}@git.example/x.git",
+        "git clone https://{}:x-oauth-basic@git.example/x.git",
+        "otpauth://totp/x?secret={}",
+        "otpauth://totp/x:bob?issuer=x&secret={}&digits=6",
+        "postgres://app:Qx/{}@db.example/x",
+        "postgres://app:Qx#{}@db.example/x",
+        "redis://:Qx?{}@cache.example:6379",
+    ] {
+        assert_hidden(shape, RANDOM);
+    }
+}
+
+#[test]
+fn a_secret_in_a_file_or_a_query_is_hidden() {
+    for shape in [
+        "machine h.example login bob password {}",
+        "machine h.example\n  login bob\n  password {}\n",
+        "default login bob password {}",
+        "password: |\n  {}\n",
+        "a:\n  db_password: >-\n    {}\n  next: 1",
+        "{\"out\": \"password: |\\n  {}\\n\"}",
+        "CREATE USER x IDENTIFIED BY '{}'",
+        "create user 'x'@'h' identified by '{}';",
+        "ALTER USER x WITH PASSWORD '{}'",
+        "alter role x with encrypted password '{}'",
+    ] {
+        assert_hidden(shape, PLAIN);
+    }
+    let text = "db:\n  password: |\n    first-0001\n\n    second-0002\n  user: bob";
+    let out = REDACTOR.scrub_text(text, false).text;
+    assert!(!out.contains("0001") && !out.contains("0002"), "{out}");
+    assert!(out.ends_with("]\n  user: bob"), "{out}");
+}
+
+#[test]
+fn an_age_key_and_a_telegram_token_are_hidden() {
+    let age = ["AGE-SECRET-", "KEY-1", &RANDOM.repeat(2)[..58]].concat();
+    let bot = ["123456789", ":AA", &RANDOM.repeat(2)[..33]].concat();
+    for value in [&age, &bot] {
+        for shape in ["{}", "the key is {} ok", "{\"a\":\"done\\n{}\"}"] {
+            assert_hidden(shape, value);
+        }
+    }
+    assert_hidden("https://api.telegram.example/bot{}/getMe", &bot);
+}
+
+#[test]
+fn text_that_only_looks_like_one_of_these_secrets_stays() {
+    for text in [
+        "PWD=/home/alice/project",
+        "PWD=/home/alice/project2 OLDPWD=/home/alice/old1",
+        "PWD=\"/home/alice/my project2\"",
+        "export PWD=$(pwd)",
+        "PWD=${PWD%/*}/build2",
+        "PWD=C:/Users/alice1",
+        "{\"pwd\":\"/home/alice/project1\"}",
+        "{\"pwd\": \"~/project1\", \"pass\": \"12 tests\"}",
+        "def f():\n    pass  # todo: handle case2",
+        "except ValueError: pass",
+        "pass: 12, fail: 0, skip: 3",
+        "PASS: gdb.base/watchpoint2.exp: continue to watchpoint hit2",
+        "{\"pass\": \"succeeded\", \"pwd\": \"projects/app2\"}",
+        "let first_pass = RenderPass2::new(&device);",
+        "fn login(user: &str, pass: &str, pwd: String2)",
+        "macro_rules! m { (pass=$pass:tt) => {} }",
+        "BYPASS=enabled-for-admins2",
+        "DB_PASS=$OTHER_PASS2",
+        "DB_PASS=<password>",
+        "db_pass: ${{ secrets.DB_PASS2 }}",
+        "tool --token <TOKEN>",
+        "tool --token $TOKEN",
+        "tool --token $TOKEN2 --secret ${SECRET2} --secret-key \"$SECRET_KEY2\"",
+        "tool --token [TOKEN2] --auth-token --verbose2",
+        "tool --token {{token2}} --token \"{{ vault_token2 }}\"",
+        "tool --token $(gh auth token2)",
+        "use --token to authenticate and --secret for the second factor",
+        "tool --token YOUR_TOKEN_HERE --secret your-client-secret",
+        "docker build --secret id=npmrc2,src=.npmrc2 .",
+        "kubectl get pods --token /var/run/secrets/token2",
+        "let cmd = \"tool --token \" + token2_value;",
+        "args([\"--token\", config2.token_value])",
+        "tool --max-tokens 4096 --token-file /etc/app/token2",
+        "tool --api-key --http2-only",
+        "docker login -u bob -p $REGISTRY_PASS",
+        "docker login -u bob -p \"$(cat pw.txt)\"",
+        "docker login -u bob -p <password> registry2.example",
+        "docker login -u bob --password-stdin && docker run -p 8080:80 image",
+        "docker login -u bob; docker run -p 8080:8080 image",
+        "redis-cli -h cache.example ping && ls -a /var/lib",
+        "sent over http by rsync -a host1:/srv/data2 .",
+        "Authorization: Bearer <token>",
+        "Authorization: Bearer token",
+        "Authorization: Basic base64(user1:pass2)",
+        "Authorization: ApiKey <your-api-key2>",
+        "\"Authorization\": f\"Bearer {token2}\"",
+        "const authorization = headers2.get(\"authorization\");",
+        "use Security::Authorization::{GetNamedSecurityInfo2};",
+        "PRIVATE-TOKEN: <your_access_token>",
+        "X-Vault-Token: $VAULT_TOKEN2",
+        "github-token: ${{ secrets.GITHUB_TOKEN2 }}",
+        "http://localhost:5173/@vite/client2",
+        "https://my-long-organization-name@dev.azure.example/my-org/repo2",
+        "https://unpkg.example/@scope/package-name@1.2.3/dist/index.js",
+        "redis://localhost:6379/0?client=me@host2",
+        "mongodb://a.example:27017,b.example:27017/db?appName=x@y",
+        "password: |\n  <your password>\n",
+        "password: |\nnext_key2: value",
+        "default login password policy2",
+        "CREATE USER x IDENTIFIED BY '<password>'",
+        "rows are identified by 'user_id' in this table2",
+        "ratio 1234567890:AAPL",
+        "{\"password\":\"string\"}",
+        "{\"password\":\"******\"}",
+        "tool --password=true --passphrase=prompt --password=$PW2",
+        "tool --api-key none, --token null, --password=none",
+    ] {
+        assert_eq!(REDACTOR.scrub_text(text, false).text, text);
+        let json = serde_json::json!({ "a": text, "b": "it's here" }).to_string();
+        assert_eq!(REDACTOR.scrub_json_str(&json, false).unwrap().text, json);
     }
 }

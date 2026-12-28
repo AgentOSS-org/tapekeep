@@ -85,6 +85,9 @@ fn a_policy_file_changes_what_it_names_and_nothing_else() {
         "enable_pii = ",
         "enable_pii = 3",
         "[[custom_rules]]\nid = \"x\"",
+        "[[custom_rule]]\nid = \"x\"\npattern = \"x\"",
+        "[[custom_rules]]\nid = \"x\"\npattern = \"x\"\nreplace_grup = 1",
+        "scrub_email = true",
     ] {
         let err = RedactionPolicy::from_toml_str(broken).unwrap_err();
         assert!(matches!(err, RedactError::PolicyParse(_)), "{err}");
@@ -104,6 +107,10 @@ fn a_rule_of_your_own_needs_a_plain_name_and_a_group_that_exists() {
     for id in ["", " ", "a b", "a.b", "a:b", "a]", "ä"] {
         let err = with_rule(id, "x", None).err().unwrap();
         assert!(err.to_string().contains("non-empty"), "{id:?}: {err}");
+    }
+    for pattern in ["", "  "] {
+        let err = with_rule("badge", pattern, None).err().unwrap();
+        assert!(err.to_string().contains("must not be empty"), "{err}");
     }
     let err = with_rule("badge", "badge-([0-9]+)", Some(2)).err().unwrap();
     assert!(err.to_string().contains("out of range"), "{err}");
@@ -497,6 +504,18 @@ fn ignore_rules_are_counted_without_comments() {
     assert_eq!(TraceIgnore::empty().pattern_count(), 0);
     let rules = TraceIgnore::from_lines("# a comment\nsecret\n\n!open\n/a/b\n*.env # why\n");
     assert_eq!(rules.unwrap().pattern_count(), 3);
+}
+
+#[test]
+fn an_accent_matches_however_it_is_written() {
+    let (one, two) = ("caf\u{e9}", "cafe\u{301}");
+    for rule in [one, two] {
+        let rules = TraceIgnore::from_lines(rule).unwrap();
+        for folder in [one, two] {
+            assert!(rules.is_ignored(&format!("a/{folder}/b")), "{rule:?}");
+        }
+        assert!(!rules.is_ignored("a/cafe/b"));
+    }
 }
 
 #[cfg(unix)]
