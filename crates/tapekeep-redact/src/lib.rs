@@ -576,12 +576,6 @@ impl Redactor {
                 RuleValidator::FlagKey,
             ),
             (
-                "auth_header".into(),
-                r#"(?-u:\\[nrt]|\b)((?i-u:(?:[a-z0-9]+-)+(?:token|secret))\\*['"]?[ \t]*:[ \t]*\\*['"]?)([^\s'"`\\,;]{8,})"#.into(),
-                Some(2),
-                RuleValidator::FlagKey,
-            ),
-            (
                 "bearer_token".into(),
                 r"(?i-u)(?:\\[nrt]|\b)(bearer[ \t]+)([A-Za-z0-9._~+/=-]{20,})".into(),
                 Some(2),
@@ -592,6 +586,13 @@ impl Redactor {
                 format!("{HEADER_NAMES}{HEADER_VALUE}"),
                 Some(2),
                 RuleValidator::Always,
+            ),
+            // why: X-Auth-Token belongs to the rule above, which hides its whole line
+            (
+                "auth_header".into(),
+                r#"(?-u:\\[nrt]|\b)((?i-u:(?:[a-z0-9]+-)+(?:token|secret))\\*['"]?[ \t]*:[ \t]*\\*['"]?)([^\s'"`\\,;]{8,})"#.into(),
+                Some(2),
+                RuleValidator::FlagKey,
             ),
             key("vendor_token", r"(?:AIza[A-Za-z0-9_-]{35}|GOCSPX-[A-Za-z0-9_-]{28}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{50,}|whsec_[A-Za-z0-9+/=]{24,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}|do[opr]_v1_[a-f0-9]{64})", RuleValidator::Always),
             key("vendor_token", r"AGE-SECRET-KEY-(?:PQ-)?1[A-Za-z0-9]{50,}", RuleValidator::Always),
