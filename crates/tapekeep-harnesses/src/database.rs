@@ -270,14 +270,15 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = database(&dir.path().join("tool/chats"), "mine");
+        let home = dir.path().join("home");
+        let path = database(&home.join("tool/chats"), "mine");
         let seen = identity(&path);
         let is_over = AtomicBool::new(false);
         std::thread::scope(|threads| {
             threads.spawn(|| {
                 while !is_over.load(Ordering::Relaxed) {
-                    std::fs::write(dir.path().join("other"), "x").unwrap();
-                    std::fs::remove_file(dir.path().join("other")).unwrap();
+                    std::fs::write(home.join("other"), "x").unwrap();
+                    std::fs::remove_file(home.join("other")).unwrap();
                 }
             });
             let opened = open_database(&path, &seen).map(|conn| says(&conn));
