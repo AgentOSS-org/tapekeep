@@ -424,6 +424,7 @@ struct CompiledRule {
 #[derive(Debug, Clone, Copy)]
 enum RuleValidator {
     Always,
+    NotReference,
     JwtHeaderJson,
     LuhnCard,
     ContextualEntropy,
@@ -585,6 +586,18 @@ impl Redactor {
                 RuleValidator::InQuotes { at_least: 4 },
             ),
             (
+                "cli_password".into(),
+                r#"(?-u:\b)(sshpass(?-u:\b)[^\r\n]*?[ \t]-p[ \t]*)(\\*['"])"#.into(),
+                Some(2),
+                RuleValidator::InQuotes { at_least: 4 },
+            ),
+            (
+                "cli_password".into(),
+                r#"((?i-u:--(?:password|passwd|passphrase))(?:"[ \t]*,[ \t]*|'[ \t]*,[ \t]*|[ \t]+(?:\\\r?\n[ \t]*)?))(\\*['"])"#.into(),
+                Some(2),
+                RuleValidator::InQuotes { at_least: 4 },
+            ),
+            (
                 "shell_secret".into(),
                 format!(r#"(?-u:\\[nrt]|\b)((?:set(?:[ \t]+--?[A-Za-z-]+)+|setx(?:[ \t]+/[mM])?)[ \t]+(?i-u:[A-Z0-9_]*(?:{SECRET_NAMES}|TOKEN|SECRET))[ \t]+\\*['"]?)([^\s'"\\;$%<]{{16,}})"#),
                 Some(2),
@@ -607,6 +620,18 @@ impl Redactor {
                 r#"(?-u:\b)((?:mysql|mysqldump|mysqladmin|mariadb)(?-u:\b)[^\r\n]*?[ \t]-p)([^\s'"\\]{4,})"#.into(),
                 Some(2),
                 RuleValidator::Always,
+            ),
+            (
+                "cli_password".into(),
+                r#"(?-u:\b)(sshpass(?-u:\b)[^\r\n]*?[ \t]-p[ \t]*)([^\s'"\\<\[\-][^\s'"\\]{3,})"#.into(),
+                Some(2),
+                RuleValidator::NotReference,
+            ),
+            (
+                "cli_password".into(),
+                r#"((?i-u:--(?:password|passwd|passphrase))[ \t]+(?:\\\r?\n[ \t]*)?)([^\s'"\\<\[\-][^\s'"\\]{3,})"#.into(),
+                Some(2),
+                RuleValidator::NotReference,
             ),
             (
                 "env_secret".into(),
@@ -1659,6 +1684,7 @@ fn value_of(
 fn validate_match(validator: RuleValidator, s: &str) -> bool {
     match validator {
         RuleValidator::Always => true,
+        RuleValidator::NotReference => !named_value::is_reference(s),
         RuleValidator::InQuotes { at_least } => {
             s.trim().chars().count() >= at_least && !named_value::is_reference(s)
         }
@@ -1839,7 +1865,18 @@ fn build_rule_prefilter(rule_id: &str, words: &mut Words) -> RulePrefilter {
             regex(r"(?-u)(?i:access|refresh|id_?token|kilocodeToken|clientToken|OpenAiKey)\\*['\x22]|SECRET|TOKEN")
                 .map_or(Also::ColonOrEquals, Also::ColonOrEqualsAndRegex),
         ),
-        "cli_password" => (words.any(&["curl", "mysql", "mariadb"]), Also::Nothing),
+        "cli_password" => (
+            words.any_case(&[
+                "curl",
+                "mysql",
+                "mariadb",
+                "sshpass",
+                "--password",
+                "--passwd",
+                "--passphrase",
+            ]),
+            Also::Nothing,
+        ),
         "env_secret" => (
             words.any_case(&[
                 "key", "secret", "token", "passw", "passphrase", "database", "postgres", "redis",
