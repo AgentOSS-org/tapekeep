@@ -95,6 +95,17 @@ With few random cases, a mistake counts as noticed only if a fixed test notices 
 
 The property tests save a case that failed in a `.regressions` file next to the test. Commit it, so that later runs try it again. For a longer search: `PROPTEST_CASES=20000 cargo test -p tapekeep-redact --test proptest_redact`.
 
+### ThreadSanitizer over the concurrency tests
+
+This builds and runs the threaded tests (SQLite reader pool, sign-in rate limiter, OTLP receiver, and CLI fan-outs) under ThreadSanitizer with `-Zbuild-std`, alongside the Loom models in [`specs/loom`](specs/loom/README.md):
+
+```sh
+rustup toolchain install nightly --profile minimal --component rust-src
+bash tests/tsan-check.sh
+```
+
+Suppressions for uninstrumented C (`sqlite3.c`) and Linux `epoll` edges live in [`tests/tsan.supp`](tests/tsan.supp). Pass `TSAN_TOOLCHAIN=nightly-YYYY-MM-DD` to test a specific nightly build.
+
 ### Commit and pull request format
 
 Commits and pull requests have the same form. `tests/change-form.py` checks it, and a commit in any other form is not merged.

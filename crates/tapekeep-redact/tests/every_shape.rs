@@ -136,6 +136,13 @@ fn a_secret_in_quotes_is_hidden_up_to_the_closing_quote() {
         concat!("curl --", "user=\"bob:{}\""),
         "mysql -u root -p'{}' db",
         "mysqldump -p\"{}\"",
+        "sshpass -p \"{}\" ssh user@host",
+        "sshpass -p'{}' ssh user@host",
+        "tool --password \"{}\"",
+        "tool --passwd '{}'",
+        "tool --passphrase \"{}\"",
+        "tool --password \\\n  \"{}\"",
+        "[\"tool\",\"--password\",\"{}\"]",
         "cut before its end: DB_PASSWORD=\"{}",
     ] {
         for value in [
@@ -229,6 +236,14 @@ fn text_beside_the_name_of_a_secret_stays() {
         "x['password'] = ask('Password: ')\nwhile not x['confirm']:\n    x['confirm'] = ask('Again: ')",
         "fn from(key: &str, password: Ref<'_>) -> Result<Self>",
         "the password: it is not \"in this line\"",
+        "tapekeepd init --handle ops --password <password>",
+        "tool --password [PASSWORD]",
+        "tool --password --help",
+        "tool --password $DB_PASS",
+        "tool --password \"$(op read op://vault/db/password)\"",
+        "sshpass -p \"$SSH_PASS\" ssh user@host",
+        "sshpass -p $SSH_PASS ssh user@host",
+        "let cmd = \"tool --password \" + pw;",
     ] {
         assert_eq!(REDACTOR.scrub_text(text, false).text, text);
         let json = serde_json::json!({ "a": text, "b": "it's here" }).to_string();
@@ -301,6 +316,12 @@ fn every_option_with_a_secret_is_hidden() {
         "mysqldump -u root -p{} db",
         "mysqladmin -p{} status",
         "mariadb -h a -p{}",
+        "sshpass -p {} ssh user@host",
+        "sshpass -p{} ssh user@host",
+        "tool --password {}",
+        "tool --passwd {}",
+        "tool --passphrase {}",
+        "tool --password \\\n  {}",
     ] {
         assert_hidden(shape, PLAIN);
     }
