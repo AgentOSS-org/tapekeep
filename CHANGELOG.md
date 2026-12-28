@@ -9,6 +9,9 @@ All notable changes to Tapekeep are documented in this file. Format follows
 ### Privacy
 
 - On Unix, `tapekeep export --out`, `tapekeepd doctor --out` and local status files are written owner-only (`0600`), and `tapekeepd backup --help` notes that backups contain operator password hashes and token hashes.
+- More ways to write a secret are hidden: `--token X`, `--secret X`, `docker login -p`, `redis-cli -a`, `http -a`, `DB_PASS`, `MYSQL_PWD`, `pass` and `pwd` in JSON, any `Authorization` value, `PRIVATE-TOKEN`, `X-Vault-Token` and other `*-Token` or `*-Secret` headers, tokens and unescaped passwords in URLs, `.netrc`, Azure `AccountKey`, YAML blocks, SQL passwords, age keys, Telegram bot tokens, `otpauth://` links and some passwords and keys under 8 characters. Working folders such as `PWD=/home/me` and placeholders such as `--token <TOKEN>` stay readable. Chats that are already in the archive stay as they are.
+- An unknown name in `redact.toml`, such as `[[custom_rule]]` for `[[custom_rules]]`, or an empty `pattern` stops with an error. Before, the rule was silently left out.
+- A `.traceignore` rule with an accent matches a folder however its name stores the accent.
 
 ### Security
 

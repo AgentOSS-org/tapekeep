@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tapekeep_schema::{BatchEnvelope, EventRecord, RedactionProof, SessionUpsert};
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroize;
 
 mod named_value;
@@ -21,7 +22,15 @@ pub const REDACTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REGEX_SIZE_LIMIT: usize = 10 * 1024 * 1024;
 // why: "\n", "\u0022", "%22" and colour codes end like a word, so \b alone misses the key that follows
 const CODE_END: &str = r"(?-u:\\[bfnrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|\[[0-9;]{0,48}[A-Za-z])";
-const SECRET_NAMES: &str = "API[_-]?KEY|SECRET_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CLIENT_?SECRET|WEBHOOK_?SECRET|JWT_?SECRET|APP_?SECRET|SIGNING_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|REFRESH_?TOKEN|BEARER_?TOKEN(?:_BEDROCK)?|SESSION_?TOKEN|PASSWORD|PASSWD|PASSPHRASE|DATABASE_?URL|POSTGRES_?URL|REDIS_?URL|DSN";
+const SECRET_NAMES: &str = "API[_-]?KEY|SECRET_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CLIENT_?SECRET|WEBHOOK_?SECRET|JWT_?SECRET|APP_?SECRET|SIGNING_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|REFRESH_?TOKEN|BEARER_?TOKEN(?:_BEDROCK)?|SESSION_?TOKEN|PASSWORD|PASSWD|PASSPHRASE|DATABASE_?URL|POSTGRES_?URL|REDIS_?URL|DSN|ACCOUNT_?KEY";
+
+// why: PWD is also the working folder and "pass" a test result, so these two names have rules of their own
+const PASS_NAME: &str = "(?:[A-Z0-9]+_)*(?:PASS|PWD)";
+const FLAG_GAP: &str = r#"(?:\\*['"][ \t]*,\s*\\*['"]|[ \t]+(?:\\\r?\n[ \t]*)?\\*['"]?|=\\*['"]?)"#;
+const REGISTRY_OR_REDIS: &str = r#"(?-u:\b)(?:(?:docker|podman|nerdctl|buildah|skopeo|helm[ \t]+registry)[ \t]+login(?:[^\r\n;&|\\]|\\+['"]|\\\r?\n)*? -p|(?:redis|valkey)-cli(?:[^\r\n;&|\\]|\\+['"]|\\\r?\n)*? (?:-a|--pass))(?:[ \t]+|=)"#;
+// why: "http" is also a word, so only options, methods and addresses may stand before -a
+const HTTPIE: &str = r"(?-u:\b)(?:https?|httpie|xhs?)(?:[ \t]+(?:-[^\s]*|[A-Z]+|[^\s-][^\s]*[./:=][^\s]*))*? (?:-a|--auth)(?:[ \t]+|=)";
+const SQL_PASSWORD: &str = r"(?-u:\b)(?:(?:IDENTIFIED|(?i-u:create|alter|grant)(?-u:\b)[^\r\n;]*?(?i-u:\bidentified))(?i-u:[ \t]+(?:with[ \t]+[!-~]+[ \t]+)?(?:by|as)[ \t]+(?:password[ \t]+)?)|(?:WITH|(?i-u:create|alter)[ \t]+(?i-u:user|role)(?-u:\b)[^\r\n;]*?)[ \t]+(?i-u:(?:encrypted[ \t]+)?password)[ \t]+)";
 
 const HEADER_NAMES: &str =
     r"(?-u:\\[nrt]|\b)((?i-u:x-api-key|x-auth-token|cookie|set-cookie)[ \t]*:[ \t]*)";
@@ -43,6 +52,7 @@ pub enum RedactError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomRuleSpec {
     pub id: String,
     pub pattern: String,
@@ -51,6 +61,7 @@ pub struct CustomRuleSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedactionPolicy {
     #[serde(default = "default_true")]
     pub enable_pii: bool,
@@ -431,6 +442,13 @@ enum RuleValidator {
     KeyLike,
     InQuotes { at_least: usize },
     Named { can_be_variable: bool },
+    Pass { is_variable: bool },
+    Block,
+    NotWord,
+    ShortKey,
+    FlagKey,
+    UrlPassword,
+    UrlToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,6 +509,19 @@ impl Redactor {
                 Some(2),
                 RuleValidator::Always,
             ),
+            // why: an address of a web page can hold a port and an "@" further on, one of a database does not
+            (
+                "url_credentials".into(),
+                r#"((?-u:\b)(?i-u:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|valkeys?|amqps?|mssql|sqlserver|clickhouse|cockroachdb|nats|s?ftp|smtps?|ldaps?)(?:\+[a-z0-9]+)?://[^/\s:@"'?#\\\[]*:)([^\s"'\\@]*[/?#][^\s"'\\@]*)@"#.into(),
+                Some(2),
+                RuleValidator::UrlPassword,
+            ),
+            (
+                "url_credentials".into(),
+                r#"((?-u:\b)(?i-u:https?)://)([A-Za-z0-9_~+%-]{20,})(?::[^/\s@"'?#\\]*)?@"#.into(),
+                Some(2),
+                RuleValidator::UrlToken,
+            ),
             (
                 "pem_private_key".into(),
                 private_key_pattern("PRIVATE KEY"),
@@ -528,9 +559,21 @@ impl Redactor {
             key("copilot_token", r#"tid=[A-Za-z0-9-]{8,};(?:(?u:[^\s'"\\;])+;){0,40}exp=[0-9]{9,}(?u:[^\s'"\\])*"#, RuleValidator::Always),
             (
                 "auth_header".into(),
-                r#"(?i-u)(?:\\[nrt]|\b)(authorization\\*['"]?\s*[:=]\s*\\*['"]?(?:bearer|basic|token)\s+)([A-Za-z0-9._~+/=-]{8,})"#.into(),
+                r#"(?i-u)(?:\\[nrt]|\b)(authorization\\*['"]?\s*[:=]\s*\\*['"]?(?:bearer|basic|token)\s+)([A-Za-z0-9._~+/=-]{6,})"#.into(),
                 Some(2),
-                RuleValidator::Always,
+                RuleValidator::ShortKey,
+            ),
+            (
+                "auth_header".into(),
+                r#"(?-u:\\[nrt]|\b)((?i-u:authorization)\\*['"]?[ \t]*(?:[:=][ \t]*\\*['"]|:[ \t]*))([^\s'"`\\,;]{12,})"#.into(),
+                Some(2),
+                RuleValidator::FlagKey,
+            ),
+            (
+                "auth_header".into(),
+                r#"(?-u:\\[nrt]|\b)((?i-u:authorization)\\*['"]?[ \t]*(?:[:=][ \t]*\\*['"]|:[ \t]*)[A-Za-z][A-Za-z0-9_-]{1,31}[ \t]+)([^\s'"`\\,;]{8,})"#.into(),
+                Some(2),
+                RuleValidator::FlagKey,
             ),
             (
                 "bearer_token".into(),
@@ -544,7 +587,27 @@ impl Redactor {
                 Some(2),
                 RuleValidator::Always,
             ),
+            // why: X-Auth-Token belongs to the rule above, which hides its whole line
+            (
+                "auth_header".into(),
+                r#"(?-u:\\[nrt]|\b)((?i-u:(?:[a-z0-9]+-)+(?:token|secret))\\*['"]?[ \t]*:[ \t]*\\*['"]?)([^\s'"`\\,;]{8,})"#.into(),
+                Some(2),
+                RuleValidator::FlagKey,
+            ),
             key("vendor_token", r"(?:AIza[A-Za-z0-9_-]{35}|GOCSPX-[A-Za-z0-9_-]{28}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{50,}|whsec_[A-Za-z0-9+/=]{24,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}|do[opr]_v1_[a-f0-9]{64})", RuleValidator::Always),
+            key("vendor_token", r"AGE-SECRET-KEY-(?:PQ-)?1[A-Za-z0-9]{50,}", RuleValidator::Always),
+            (
+                "vendor_token".into(),
+                format!(r"(?:{CODE_END}|(?-u:\b)|bot)([0-9]{{8,10}}:AA[A-Za-z0-9_-]{{33}})"),
+                Some(1),
+                RuleValidator::Always,
+            ),
+            (
+                "vendor_token".into(),
+                r#"((?i-u:otpauth(?:-migration)?)://(?:[^\s"'\\]|\\u0026)*?(?:[?&]|\\u0026)(?i-u:secret|data)=)([A-Za-z0-9=%+/_-]{8,})"#.into(),
+                Some(2),
+                RuleValidator::Always,
+            ),
             key("cursor_key", r"key_[0-9a-f]{64}", RuleValidator::Always),
             key("tool_key", r"sgamp_[A-Za-z0-9_-]{16,}|crsr_[A-Za-z0-9_-]{32,}|kilo_(?:pat|bot)_[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9._-]{20,}|AQ\.[A-Za-z0-9_-]{30,}|1//0[A-Za-z0-9_-]{30,}|dapi[0-9a-f]{32}|ABSK[A-Za-z0-9+/]{100,}={0,2}", RuleValidator::KeyLike),
             key("tool_key", r"xai-[A-Za-z0-9_-]{40,}", RuleValidator::ContextualEntropy),
@@ -556,9 +619,15 @@ impl Redactor {
             ),
             (
                 "cli_key".into(),
-                r#"((?:(?i-u:--api-?key)|(?-u:\b)cline[ \t]+auth[ \t][^\r\n]*?-k)\\*['"]?(?:[ \t]*,\s*|[ \t]+(?:\\\r?\n[ \t]*)?|=)\\*['"]?(?:[a-z_-]+=)?)([A-Za-z0-9._~+/=-]{16,})"#.into(),
+                r#"((?:(?i-u:--api-?key)|(?-u:\b)cline[ \t]+auth[ \t][^\r\n]*?-k)\\*['"]?(?:[ \t]*,\s*|[ \t]+(?:\\\r?\n[ \t]*)?|=)\\*['"]?(?:[a-z_-]+=)?)([A-Za-z0-9._~+/=-]{6,})"#.into(),
                 Some(2),
-                RuleValidator::KeyLike,
+                RuleValidator::FlagKey,
+            ),
+            (
+                "cli_key".into(),
+                format!(r#"((?i-u:--(?:(?:auth|access|api|bearer|refresh|session)-?)?token|--secret(?:-?(?:access-?)?key)?|--account-key){FLAG_GAP})([^\s'"`\\<\[$%{{(\-.,;:)\]}}|&*][^\s'"`\\]{{7,}})"#),
+                Some(2),
+                RuleValidator::FlagKey,
             ),
             (
                 "cli_key".into(),
@@ -594,6 +663,24 @@ impl Redactor {
             (
                 "cli_password".into(),
                 r#"((?i-u:--(?:password|passwd|passphrase))(?:"[ \t]*,[ \t]*|'[ \t]*,[ \t]*|[ \t]+(?:\\\r?\n[ \t]*)?))(\\*['"])"#.into(),
+                Some(2),
+                RuleValidator::InQuotes { at_least: 4 },
+            ),
+            (
+                "cli_password".into(),
+                format!(r#"({REGISTRY_OR_REDIS})(\\*['"])"#),
+                Some(2),
+                RuleValidator::InQuotes { at_least: 4 },
+            ),
+            (
+                "cli_password".into(),
+                format!(r#"({HTTPIE})(\\*['"])[^\s:'"\\]+:"#),
+                Some(2),
+                RuleValidator::InQuotes { at_least: 4 },
+            ),
+            (
+                "cli_password".into(),
+                format!(r#"({SQL_PASSWORD})(\\*['"])"#),
                 Some(2),
                 RuleValidator::InQuotes { at_least: 4 },
             ),
@@ -634,10 +721,65 @@ impl Redactor {
                 RuleValidator::NotReference,
             ),
             (
+                "cli_password".into(),
+                format!(r#"({REGISTRY_OR_REDIS})([^\s'"`\\<\[\-][^\s'"`\\]{{3,}})"#),
+                Some(2),
+                RuleValidator::NotWord,
+            ),
+            (
+                "cli_password".into(),
+                format!(r#"({HTTPIE}[^\s:'"\\]+:)([^\s'"`\\<\[][^\s'"`\\]{{3,}})"#),
+                Some(2),
+                RuleValidator::NotWord,
+            ),
+            (
+                "cli_password".into(),
+                r#"((?-u:\b)(?:machine(?:\s|\\+[nrt])+[^\s'"\\]+|default)(?:\s|\\+[nrt])+login(?:\s|\\+[nrt])+[^\s'"\\]+(?:\s|\\+[nrt])+(?:account(?:\s|\\+[nrt])+[^\s'"\\]+(?:\s|\\+[nrt])+)?password(?:\s|\\+[nrt])+)([^\s'"\\]{4,})"#.into(),
+                Some(2),
+                RuleValidator::NotWord,
+            ),
+            (
+                "cli_password".into(),
+                r#"([ \t]-pass(?:in|out)?[ \t]+pass:)([^\s'"`\\]{4,})"#.into(),
+                Some(2),
+                RuleValidator::NotWord,
+            ),
+            (
                 "env_secret".into(),
                 format!(r#"(?-u:\b)((?i-u:[A-Z0-9_]*?(?:{SECRET_NAMES}))[ \t]*[:=][ \t]*)(\\*['"]|[^\s'",;`\\]+)"#),
                 Some(2),
                 RuleValidator::Named { can_be_variable: false },
+            ),
+            (
+                "env_secret".into(),
+                format!(r#"(?-u:\b|\\[nrt])((?-u:{PASS_NAME})=)(\\*['"]|[^\s'",;`\\]+)"#),
+                Some(2),
+                RuleValidator::Pass { is_variable: true },
+            ),
+            // why: "PASS: a_test_2" is the result of a test, so without quotes a short name needs an equals sign
+            (
+                "env_secret".into(),
+                r#"(?-u:\b|\\[nrt])((?i-u:(?:[A-Z0-9]+_)+(?:PASS|PWD)(?:=|:[ \t]*)|(?:PASS|PWD)=))([^\s'",;`\\]+)"#.into(),
+                Some(2),
+                RuleValidator::Pass { is_variable: false },
+            ),
+            (
+                "env_secret".into(),
+                format!(r#"(?-u:\b|\\[nrt])((?i-u:{PASS_NAME})[ \t]*[:=][ \t]*)(\\*['"])"#),
+                Some(2),
+                RuleValidator::Pass { is_variable: false },
+            ),
+            (
+                "env_secret".into(),
+                format!(r#"((?-u:\b|\\[nrt])(?i-u:[A-Z0-9_-]*?(?:{SECRET_NAMES}|{PASS_NAME}))\\*['"]?[ \t]*:[ \t]+[|>][0-9+-]{{0,2}}[ \t]*(?:\r?\n|(?:\\+r)?\\+n)[ \t]+)([^\s"\\])"#),
+                Some(2),
+                RuleValidator::Block,
+            ),
+            (
+                "cli_password".into(),
+                r#"((?i-u:--(?:password|passwd|passphrase))=\\*['"]?)([A-Za-z0-9_@#!^~/+][^\s'"`\\]{5,})"#.into(),
+                Some(2),
+                RuleValidator::NotWord,
             ),
             (
                 "env_token".into(),
@@ -668,6 +810,24 @@ impl Redactor {
                 format!(r#"('(?i-u:[A-Z0-9_-]*?(?:{SECRET_NAMES}))'\s*[:=]\s*')((?:[^'"\\]|\\[^'"]){{8,}})"#),
                 Some(2),
                 RuleValidator::Always,
+            ),
+            (
+                "env_secret".into(),
+                r#"("(?i-u:[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE))\\*"\s*[:=]\s*\\*")([^"\\]{6,7})\\*""#.into(),
+                Some(2),
+                RuleValidator::NotWord,
+            ),
+            (
+                "env_secret".into(),
+                format!(r#"("(?i-u:{PASS_NAME})\\*"\s*[:=]\s*\\*")((?:[^"\\\s]|\\[^"\s]){{6,}})\\*""#),
+                Some(2),
+                RuleValidator::Pass { is_variable: false },
+            ),
+            (
+                "env_secret".into(),
+                format!(r#"('(?i-u:{PASS_NAME})\\*'\s*[:=]\s*\\*')((?:[^'"\\\s]|\\[^'"\s]){{6,}})\\*'"#),
+                Some(2),
+                RuleValidator::Pass { is_variable: false },
             ),
         ];
 
@@ -735,6 +895,12 @@ impl Redactor {
                 return Err(RedactError::RuleCompile {
                     rule_id: custom.id.clone(),
                     detail: "custom rule id must be non-empty [A-Za-z0-9_-]+".into(),
+                });
+            }
+            if custom.pattern.trim().is_empty() {
+                return Err(RedactError::RuleCompile {
+                    rule_id: custom.id.clone(),
+                    detail: "custom rule pattern must not be empty".into(),
                 });
             }
             raw_specs.push((
@@ -1431,6 +1597,7 @@ const SECRET_STARTS: &[&str] = &[
     "1//1",
     "1%2F%2F",
     "rt_",
+    "AGE-SECRET-KEY-1",
 ];
 const SECRET_STARTS_ANYWHERE: &[&str] = &["sk-ant-", "github_pat_"];
 
@@ -1571,7 +1738,9 @@ impl TraceIgnore {
         let mut builder = GlobSetBuilder::new();
         let mut count = 0usize;
         for raw in content.trim_start_matches('\u{feff}').lines() {
-            let line = raw.trim();
+            // why: a Mac takes both ways to write an accent for one folder, and too much left out is no leak
+            let line: String = raw.trim().nfc().collect();
+            let line = line.as_str();
             if line.is_empty() || line.starts_with(['#', '!']) {
                 continue;
             }
@@ -1614,9 +1783,14 @@ impl TraceIgnore {
         }
         // why: a rule such as `secret/*` leaves out all that is in a folder, whatever its name
         const ANY_FILE: &str = "\u{1}.\u{1}";
+        let composed: Cow<'_, str> = if candidate.is_ascii() {
+            Cow::Borrowed(candidate)
+        } else {
+            Cow::Owned(candidate.nfc().collect())
+        };
         let is_divider = |c: char| c == '/' || (cfg!(windows) && c == '\\');
         let mut path = String::new();
-        let mut parts = candidate
+        let mut parts = composed
             .split(is_divider)
             .filter(|part| !matches!(*part, "" | "."));
         loop {
@@ -1677,6 +1851,11 @@ fn value_of(
         RuleValidator::Named { .. } => {
             named_value::find(text, caps.get(1)?.range(), found, is_json)
         }
+        // why: in a JSON entry the rule finds the whole value, elsewhere only its first part or its quote
+        RuleValidator::Pass { .. } if caps.get(0)?.end() == found.end => {
+            named_value::find(text, caps.get(1)?.range(), found, is_json)
+        }
+        RuleValidator::Block => Some(named_value::block(text, found.start)),
         _ => Some(found),
     }
 }
@@ -1686,11 +1865,43 @@ fn validate_match(validator: RuleValidator, s: &str) -> bool {
         RuleValidator::Always => true,
         RuleValidator::NotReference => !named_value::is_reference(s),
         RuleValidator::InQuotes { at_least } => {
-            s.trim().chars().count() >= at_least && !named_value::is_reference(s)
+            s.trim().chars().count() >= at_least
+                && !named_value::is_reference(s)
+                && !named_value::is_slot(s)
         }
         RuleValidator::Named { can_be_variable } => {
             !can_be_variable || !named_value::is_reference(s)
         }
+        RuleValidator::Pass { is_variable } => {
+            named_value::is_no_place(s) && (is_variable || named_value::is_like_a_password(s))
+        }
+        RuleValidator::Block => s.trim().chars().count() >= 6 && is_no_word(s),
+        RuleValidator::NotWord => is_no_word(s),
+        RuleValidator::ShortKey => {
+            let has = |kind: fn(&u8) -> bool| s.as_bytes().iter().any(kind);
+            let is_mixed = has(u8::is_ascii_digit)
+                || has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase);
+            s.len() >= 8 || is_mixed && !s.eq_ignore_ascii_case("base64")
+        }
+        RuleValidator::FlagKey => {
+            named_value::is_like_a_key(s)
+                && (s.bytes().any(|b| b.is_ascii_digit())
+                    && s.bytes().any(|b| b.is_ascii_alphabetic())
+                    || shannon_entropy(s) >= 4.2)
+        }
+        RuleValidator::UrlPassword => {
+            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+            let is_port = (1..=5).contains(&digits)
+                && s.as_bytes()
+                    .get(digits)
+                    .is_some_and(|b| b"/?#,".contains(b));
+            !is_port && !s.starts_with(['/', '[', '{', '<']) && !named_value::is_variable(s)
+        }
+        RuleValidator::UrlToken => s.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+            run.len() >= 16
+                && run.bytes().any(|b| b.is_ascii_digit())
+                && run.bytes().any(|b| b.is_ascii_alphabetic())
+        }),
         RuleValidator::JwtHeaderJson => {
             let Some(header_b64) = s.split('.').next() else {
                 return false;
@@ -1733,6 +1944,13 @@ fn validate_match(validator: RuleValidator, s: &str) -> bool {
                 || entropy >= 3.0 && has(u8::is_ascii_digit) && has(u8::is_ascii_alphabetic)
         }
     }
+}
+
+fn is_no_word(s: &str) -> bool {
+    !named_value::is_reference(s)
+        && !named_value::is_variable(s)
+        && !named_value::is_slot(s)
+        && !named_value::is_placeholder_word(s)
 }
 
 fn has_known_card_iin(digits: &[u32]) -> bool {
@@ -1818,14 +2036,19 @@ fn build_rule_prefilter(rule_id: &str, words: &mut Words) -> RulePrefilter {
         "hf_token" => (words.any(&["hf_"]), Also::Nothing),
         "tapekeep_token" => (words.any(&["tk_"]), Also::Nothing),
         "jwt" => (words.any(&["eyJ"]), Also::Nothing),
-        "auth_header" => (words.any_case(&["authorization"]), Also::ColonOrEquals),
+        "auth_header" => (
+            words.any_case(&["authorization", "-token", "-secret"]),
+            Also::ColonOrEquals,
+        ),
         "api_key_header" => (
             words.any_case(&["x-api-key", "x-auth-token", "cookie"]),
             Also::ColonOrEquals,
         ),
         "url_credentials" => (words.any(&["://"]), Also::Byte(b'@')),
         "vendor_token" => (
-            words.any(&["AIza", "GOCSPX-", "npm_", "pypi-", "whsec_", "SG.", "_v1_"]),
+            words.any(&[
+                "AIza", "GOCSPX-", "npm_", "pypi-", "whsec_", "SG.", "_v1_", "AGE-SECRET-KEY-", ":AA",
+            ]) | words.any_case(&["otpauth"]),
             Also::Nothing,
         ),
         "tool_key" => (
@@ -1848,7 +2071,7 @@ fn build_rule_prefilter(rule_id: &str, words: &mut Words) -> RulePrefilter {
         "copilot_token" => (words.any(&["tid="]), Also::Nothing),
         "bearer_token" => (words.any(&["earer", "EARER"]), Also::Nothing),
         "cli_key" => (
-            words.any_case(&["api-key", "apikey", "cline", "client-secret"]),
+            words.any_case(&["api-key", "apikey", "cline", "-token", "-secret", "account-key"]),
             Also::Nothing,
         ),
         "shell_secret" => (words.any(&["set -", "setx"]), Also::Nothing),
@@ -1871,18 +2094,23 @@ fn build_rule_prefilter(rule_id: &str, words: &mut Words) -> RulePrefilter {
                 "mysql",
                 "mariadb",
                 "sshpass",
-                "--password",
-                "--passwd",
-                "--passphrase",
+                "password",
+                "identified",
+                "--pass",
+                "--auth",
+                " -p",
+                " -a",
+                "-pass",
             ]),
             Also::Nothing,
         ),
         "env_secret" => (
             words.any_case(&[
-                "key", "secret", "token", "passw", "passphrase", "database", "postgres", "redis",
-                "dsn",
+                "key", "secret", "token", "pass", "pwd", "database", "postgres", "redis", "dsn",
             ]),
-            regex(&format!("(?i-u){SECRET_NAMES}"))
+            regex(&format!(
+                r#"(?i-u){SECRET_NAMES}|(?:PASS|PWD)\\*['"]?[ \t]*[:=]"#
+            ))
                 .map_or(Also::ColonOrEquals, Also::ColonOrEqualsAndRegex),
         ),
         "env_token" => (

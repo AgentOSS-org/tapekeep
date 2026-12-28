@@ -2316,6 +2316,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "unicode-normalization",
  "zeroize",
 ]
 

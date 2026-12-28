@@ -143,6 +143,159 @@ pub(crate) fn is_reference(value: &str) -> bool {
         || value.ends_with("}}") && (value.starts_with("{{") || value.starts_with("${{"))
 }
 
+pub(crate) fn is_variable(value: &str) -> bool {
+    let mut signs = value.trim_start().bytes();
+    match signs.next() {
+        Some(b'$') => signs
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase() || b"_{(".contains(&b)),
+        Some(b'%') => value.trim_end().len() > 2 && value.trim_end().ends_with('%'),
+        _ => false,
+    }
+}
+
+// why: in "<your password>" or "****" there is nothing to hide
+pub(crate) fn is_slot(value: &str) -> bool {
+    let value = value.trim();
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b" _-.".contains(&b);
+    let inside = value.strip_prefix('<').and_then(|v| v.strip_suffix('>'));
+    let mut signs = value.chars();
+    let first = signs.next();
+    inside.is_some_and(|name| name.bytes().all(is_name))
+        || first.is_some_and(|c| "*•.xX".contains(c)) && signs.all(|c| Some(c) == first)
+}
+
+pub(crate) fn is_placeholder_word(value: &str) -> bool {
+    const WORDS: [&str; 36] = [
+        "true",
+        "false",
+        "none",
+        "null",
+        "undefined",
+        "string",
+        "text",
+        "number",
+        "boolean",
+        "object",
+        "prompt",
+        "secret",
+        "secrets",
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "tokens",
+        "hidden",
+        "masked",
+        "redacted",
+        "required",
+        "optional",
+        "missing",
+        "invalid",
+        "unknown",
+        "example",
+        "changeme",
+        "unset",
+        "empty",
+        "default",
+        "value",
+        "stdin",
+        "file",
+        "your-password",
+        "your_password",
+    ];
+    WORDS
+        .iter()
+        .any(|word| value.trim().eq_ignore_ascii_case(word))
+}
+
+// why: PWD=/home/me/project is the working folder, and $(pwd) the command that prints it
+pub(crate) fn is_no_place(value: &str) -> bool {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    let has_drive = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'/' | b'\\'));
+    let is_path = has_drive
+        || ["/", "~", "./", "../", "\\"]
+            .iter()
+            .any(|s| value.starts_with(s));
+    let is_shell_name =
+        bytes.first() == Some(&b'$') && bytes.get(1).is_some_and(u8::is_ascii_alphabetic);
+    !is_path
+        && !is_shell_name
+        && !is_reference(value)
+        && !is_variable(value)
+        && !is_slot(value)
+        && !is_placeholder_word(value)
+}
+
+// why: "pass" and "pwd" are names in much code too, so there only what no word or expression looks like is a password
+pub(crate) fn is_like_a_password(value: &str) -> bool {
+    let has = |kind: fn(u8) -> bool| value.bytes().any(kind);
+    let is_folder = value.contains('/')
+        && !has(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-./".contains(&b)));
+    has(|b| b.is_ascii_alphabetic())
+        && has(|b| b.is_ascii_digit() || b"!@#$%^".contains(&b))
+        && !has(|b| b.is_ascii_whitespace() || b"()[]{}<>".contains(&b))
+        && !["::", "//"].iter().any(|sign| value.contains(sign))
+        && !value.starts_with([':', '='])
+        && !is_folder
+}
+
+pub(crate) fn is_like_a_key(value: &str) -> bool {
+    let is_short_option = value.starts_with('-') && value.len() < 16;
+    let is_path = ["./", "../", "~/"].iter().any(|s| value.starts_with(s))
+        || value.strip_prefix('/').is_some_and(|path| {
+            path.split_once('/').is_some_and(|(folder, _)| {
+                folder.len() > 1 && folder.bytes().all(|b| b.is_ascii_lowercase())
+            })
+        });
+    let is_call = value.split_once('(').is_some_and(|(name, _)| {
+        name.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:".contains(&b))
+    });
+    !is_short_option
+        && !is_path
+        && !is_call
+        && !["--", "$", "{", "[", "<", "%", ":", "&", "id=", "AWS4-HMAC-"]
+            .iter()
+            .any(|s| value.starts_with(s))
+        && !is_slot(value)
+}
+
+// why: all lines of a YAML block that stand as far to the right as its first line belong to the value
+pub(crate) fn block(text: &str, start: usize) -> Range<usize> {
+    const BLANK: [char; 2] = [' ', '\t'];
+    let before = text[..start].trim_end_matches(BLANK);
+    let indent = start - before.len();
+    let is_escaped = !before.ends_with('\n');
+    let sign = before.len().saturating_sub(1);
+    let line_break = &before[sign - backslashes_before(before.as_bytes(), sign)..];
+    let (mut end, mut from) = (start, start);
+    loop {
+        let rest = &text[from..];
+        let stop = rest.find(line_break).unwrap_or(rest.len());
+        let quote = rest[..stop].find('"').filter(|_| is_escaped);
+        let line = rest[..quote.unwrap_or(stop)].trim_end_matches([' ', '\t', '\r', '\\']);
+        if !line.is_empty() {
+            end = from + line.len();
+        }
+        if quote.is_some() || stop == rest.len() {
+            break;
+        }
+        let next = &rest[stop + line_break.len()..];
+        let shown = next.trim_start_matches(BLANK);
+        let is_blank =
+            shown.is_empty() || shown.starts_with(['\n', '\r']) || shown.starts_with(line_break);
+        if next.len() - shown.len() < indent && !is_blank {
+            break;
+        }
+        from = text.len() - next.len();
+    }
+    start..end
+}
+
 fn is_plain(b: u8) -> bool {
     !b.is_ascii_whitespace() && !b"'\",;`\\".contains(&b)
 }
