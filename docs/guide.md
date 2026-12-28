@@ -45,7 +45,7 @@ tapekeep export --format parquet --out ./traces.parquet
 
 You can search full prompts and replies. For tool output, search and Parquet include the first 512 characters for Claude Code and Codex and the first 2,048 for Cline. To see the rest, open the console or run `tapekeep show --raw`. JSONL and `raw-bundle` exports include the full saved output.
 
-Tapekeep redacts recognized secrets locally. Review exports before sharing. Prompts, paths, code and unrecognized credentials can still be private.
+Tapekeep redacts recognized secrets locally. On Unix, `tapekeep export --out` writes owner-only (`0600`) files. Review exports before sharing. Prompts, paths, code and unrecognized credentials can still be private.
 
 ### Connect an agent
 

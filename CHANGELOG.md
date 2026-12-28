@@ -6,6 +6,10 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Privacy
+
+- On Unix, `tapekeep export --out`, `tapekeepd doctor --out` and local status files are written owner-only (`0600`), and `tapekeepd backup --help` notes that backups contain operator password hashes and token hashes.
+
 ### Fixed
 
 - Repeated OpenTelemetry messages and reused tool-call IDs are indexed instead of rescanned linearly, keeping large sessions fast.

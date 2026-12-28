@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -129,7 +130,10 @@ enum Command {
         #[arg(long, help = "Write diagnostics report to a file instead of stdout")]
         out: Option<PathBuf>,
     },
-    #[command(about = "Create a WAL-consistent mode-0600 SQLite backup snapshot")]
+    #[command(
+        about = "Create a WAL-consistent mode-0600 SQLite backup snapshot",
+        long_about = "Create a WAL-consistent mode-0600 SQLite backup snapshot.\n\nA backup copies the entire archive database, including operator password hashes and token hashes and prefixes. Store it like a private database dump."
+    )]
     Backup {
         #[arg(help = "Destination backup file path")]
         dest: PathBuf,
@@ -654,7 +658,7 @@ async fn main() -> Result<()> {
                 )
             };
             if let Some(path) = out {
-                std::fs::write(&path, &report)?;
+                write_private_file(&path, report.as_bytes())?;
                 println!("Wrote redacted diagnostics to {}", path.display());
             } else {
                 print!("{report}");
@@ -725,5 +729,63 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = term => {},
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // why: mode() only sets permissions on creation, so tighten an existing regular file too
+    #[cfg(unix)]
+    if file.metadata()?.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn write_private_file_sets_and_tightens_owner_only_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("doctor.json");
+        write_private_file(&fresh, br#"{"ok":true}"#).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), br#"{"ok":true}"#);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let wider = dir.path().join("existing.json");
+            std::fs::write(&wider, b"old").unwrap();
+            std::fs::set_permissions(&wider, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_private_file(&wider, b"new").unwrap();
+            let tightened = std::fs::metadata(&wider).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600);
+            assert_eq!(std::fs::read(&wider).unwrap(), b"new");
+
+            write_private_file(Path::new("/dev/null"), b"ignored").unwrap();
+        }
+    }
+
+    #[test]
+    fn backup_help_notes_password_and_token_hashes() {
+        let mut cmd = Cli::command();
+        let backup = cmd.find_subcommand_mut("backup").unwrap();
+        let help = backup.render_long_help().to_string();
+        assert!(help.contains("password hashes"));
+        assert!(help.contains("token hashes"));
     }
 }

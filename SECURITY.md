@@ -46,3 +46,8 @@ Target acknowledgement time is 48 hours.
 - **VPC operator auth:** Argon2id hashing runs on bounded blocking threads off
   Tokio workers with per-IP/handle lockouts, `HttpOnly` session cookies,
   transaction-bound token revocation, and append-only audit logging.
+- **Private exports, diagnostics and backups:** on Unix, `tapekeep export --out`,
+  `tapekeepd doctor --out` and `tapekeepd backup` create owner-only (`0600`)
+  files and tighten pre-existing regular files before writing. `tapekeepd backup`
+  copies the full SQLite archive, including operator password hashes and token
+  hashes and prefixes, so treat backups like private database dumps.
