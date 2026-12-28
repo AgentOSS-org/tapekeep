@@ -62,6 +62,31 @@ proptest! {
     #![proptest_config(config())]
 
     #[test]
+    fn whatever_stands_in_quotes_after_the_name_of_a_secret_is_hidden(
+        value in r"[ -\[\]-~é→]{8,60}",
+        quote in prop::sample::select(vec!['"', '\'']),
+        is_in_json in any::<bool>(),
+    ) {
+        let value = value.replace(quote, "_");
+        prop_assume!(value.trim().chars().count() >= 8);
+        prop_assume!(!value.trim().starts_with(['$', '`', '{']));
+        let line = format!("export DB_PASSWORD={quote}{value}{quote} && ./run");
+        let hidden = |text: &str| {
+            text.starts_with(&format!("export DB_PASSWORD={quote}[REDACTED:env_secret:"))
+                && text.ends_with(&format!("]{quote} && ./run"))
+        };
+        let out = if is_in_json {
+            let json = serde_json::json!({ "output": line }).to_string();
+            let out = REDACTOR.scrub_json_str(&json, false).unwrap().text;
+            let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+            out["output"].as_str().unwrap().to_owned()
+        } else {
+            REDACTOR.scrub_text(&line, false).text
+        };
+        prop_assert!(hidden(&out), "{line} -> {out}");
+    }
+
+    #[test]
     fn valid_json_stays_valid(value in json(), indented in any::<bool>()) {
         let raw = if indented { format!("{value:#}") } else { value.to_string() };
         let out = REDACTOR.scrub_json_str(&raw, false).unwrap().text;

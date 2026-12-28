@@ -1459,6 +1459,164 @@ async fn a_token_report_that_comes_twice_counts_once() {
     }
 }
 
+const NO_NUMBER: [i64; 3] = [i64::MAX, i64::MIN, -5];
+
+fn with_false_numbers(b: &Bench, s: &str) -> Vec<EventRecord> {
+    let mut events = Vec::new();
+    for (n, number) in (0i64..).zip(NO_NUMBER.into_iter().cycle().take(9)) {
+        let mut ev = reply(b.event(s, n, "x"), &b.uid(&format!("{s}-{n}")), number);
+        if let Some(usage) = &mut ev.usage {
+            usage.input_tokens = number;
+            usage.cache_read_tokens = number;
+            usage.cache_write_tokens = number;
+            usage.reasoning_tokens = number;
+        }
+        ev.redaction_count = u64::MAX - u64::try_from(n).unwrap();
+        ev.seq_num = number.saturating_add(n);
+        events.push(ev);
+    }
+    events
+}
+
+async fn read_everything(b: &Bench) -> Vec<SessionSummary> {
+    let filter = SessionFilter {
+        limit: 99,
+        ..SessionFilter::default()
+    };
+    let sessions = b.store.list_sessions(&b.caller, &filter).await.unwrap();
+    let stats = b.store.archive_stats(&b.caller).await.unwrap();
+    let total: i64 = sessions.iter().map(|s| s.input_tokens).sum();
+    assert_eq!(stats.total_input_tokens, total, "{}", b.name);
+    for s in &sessions {
+        let detail = b
+            .store
+            .get_session_detail(&b.caller, &s.session_uid, true, 100, 0)
+            .await
+            .unwrap();
+        let hidden = detail.events.iter().map(|e| e.redaction_count);
+        assert!(hidden.min() >= Some(0), "{}", b.name);
+        load_family(b.store.as_ref(), &b.caller, &s.session_uid, 9)
+            .await
+            .unwrap();
+        for number in [
+            s.input_tokens,
+            s.output_tokens,
+            s.cache_read_tokens,
+            s.cache_write_tokens,
+            s.reasoning_tokens,
+        ] {
+            assert!((0..1_000_000_000_000).contains(&number), "{}", b.name);
+        }
+    }
+    sessions
+}
+
+#[tokio::test]
+async fn false_numbers_in_an_upload_leave_the_archive_readable() {
+    for b in stores().await {
+        b.ingest(
+            vec![b.session("honest", "", 1)],
+            vec![reply(b.event("honest", 1, "x"), &b.uid("honest"), 40)],
+        )
+        .await;
+        for ev in with_false_numbers(&b, "false") {
+            b.ingest(vec![b.session("false", "", 2)], vec![ev]).await;
+        }
+        // why: the same reply can come again with a larger number
+        for key in ["false-2", "honest"] {
+            let more = reply(b.event("false", 50, "x"), &b.uid(key), i64::MAX);
+            b.ingest(vec![b.session("false", "", 2)], vec![more]).await;
+        }
+        assert_eq!(read_everything(&b).await.len(), 2, "{}", b.name);
+    }
+}
+
+async fn upload_before_false_numbers(b: &Bench) {
+    for s in ["old", "honest"] {
+        let events = (1i64..=3)
+            .map(|n| reply(b.event(s, n, "x"), &b.uid(&format!("{s}-{n}")), 40))
+            .collect();
+        b.ingest(vec![b.session(s, "", 1)], events).await;
+    }
+}
+
+const FALSE_NUMBERS: &str = "UPDATE usage_tokens SET input_tokens = 9223372036854775807,
+        cache_read_tokens = -9223372036854775807
+     WHERE event_uid LIKE '%-old-1' OR event_uid LIKE '%-old-2';";
+
+async fn check_numbers_repaired(b: &Bench) {
+    let sessions = read_everything(b).await;
+    let counts = |short: &str| {
+        let uid = b.uid(short);
+        let s = sessions.iter().find(|s| s.session_uid == uid).unwrap();
+        (s.input_tokens, s.output_tokens, s.cache_read_tokens)
+    };
+    assert_eq!(counts("old"), (100, 120, 7), "{}", b.name);
+    assert_eq!(counts("honest"), (300, 120, 21), "{}", b.name);
+    let more = reply(b.event("old", 9, "x"), &b.uid("old-9"), 1);
+    b.ingest(vec![b.session("old", "", 1)], vec![more]).await;
+    read_everything(b).await;
+}
+
+#[tokio::test]
+async fn opening_an_archive_repairs_false_numbers_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let mut b = Bench::new("sqlite", Arc::new(SqliteStore::open(&path).unwrap())).await;
+    upload_before_false_numbers(&b).await;
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!(
+            "{FALSE_NUMBERS}
+             UPDATE sessions SET (input_tokens, cache_read_tokens) =
+                 (9223372036854775807 + 9223372036854775807, -9223372036854775807)
+             WHERE session_uid LIKE '%-old';"
+        ))
+        .unwrap();
+    let filter = SessionFilter::default();
+    assert!(b.store.list_sessions(&b.caller, &filter).await.is_err());
+    b.store = Arc::new(SqliteStore::open(&path).unwrap());
+    check_numbers_repaired(&b).await;
+}
+
+#[tokio::test]
+async fn opening_a_postgres_archive_repairs_false_numbers_in_it() {
+    let Ok(url) = std::env::var("TAPEKEEP_TEST_POSTGRES_URL") else {
+        eprintln!("NOT CHECKED on PostgreSQL: TAPEKEEP_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let (admin, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    for sql in [
+        "DROP DATABASE IF EXISTS numbers_test",
+        "CREATE DATABASE numbers_test",
+    ] {
+        admin.batch_execute(sql).await.unwrap();
+    }
+    let own = url.replace("/postgres", "/numbers_test");
+    assert_ne!(own, url, "the address must end in /postgres");
+    let store = PostgresStore::connect(&own).await.unwrap();
+    let mut b = Bench::new("postgres", Arc::new(store)).await;
+    upload_before_false_numbers(&b).await;
+    let (old, connection) = tokio_postgres::connect(&own, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    old.batch_execute(&format!(
+        "{FALSE_NUMBERS}
+         UPDATE sessions SET input_tokens = 9223372036854775807,
+             cache_read_tokens = -9223372036854775807
+         WHERE session_uid LIKE '%-old';"
+    ))
+    .await
+    .unwrap();
+    assert!(b.store.archive_stats(&b.caller).await.is_err());
+    b.store = Arc::new(PostgresStore::connect(&own).await.unwrap());
+    check_numbers_repaired(&b).await;
+}
+
 fn growing_copies(b: &Bench, s: &str) -> Vec<EventRecord> {
     use EventKind::{AssistantMsg, Error, ToolCall};
     let key = b.uid(&format!("{s}-usage"));

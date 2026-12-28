@@ -329,6 +329,18 @@ fn ensure_sqlite_migrations(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn repair_false_tokens(conn: &Connection) -> Result<(), StoreError> {
+    let is_false = crate::has_false_tokens_sql();
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM sessions WHERE {is_false})");
+    if !conn.query_row(&sql, [], |r| r.get(0))? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute_batch(&crate::repair_false_tokens_sql())?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn create_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(SQLITE_SETTINGS)?;
     if table_has_column(conn, "teams", "team_id")? {
@@ -548,6 +560,7 @@ impl SqliteStore {
         let upgrade = Upgrade::begin(&conn, path)?;
         create_schema(&conn)?;
         ensure_sqlite_migrations(&conn)?;
+        repair_false_tokens(&conn)?;
         drop(upgrade);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -2045,7 +2058,7 @@ impl ArchiveStore for SqliteStore {
                         raw_sha,
                         raw_uncomp,
                         dict_id,
-                        ev.redaction_count as i64,
+                        crate::hidden_in(ev),
                         stored_key,
                     ],
                 )?;

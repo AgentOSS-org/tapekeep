@@ -972,7 +972,8 @@ fn write_eval_cases<W: Write>(
             .iter()
             .map(|(path, op)| json!({ "path": path, "op": op }))
             .collect();
-        let total_redactions: i64 = d.events.iter().map(|e| e.redaction_count).sum();
+        let hidden = d.events.iter().map(|e| e.redaction_count);
+        let total_redactions = hidden.fold(0, i64::saturating_add);
         let session_metrics = json!({
             "event_count": d.session.event_count,
             "tool_call_count": d.session.tool_call_count,
@@ -1104,6 +1105,19 @@ fn write_eval_cases<W: Write>(
     Ok(cases)
 }
 
+// why: the uploader chooses this id, and as a file name it must not lead out of the folder or be cut to the name of another
+fn name_in_bundle(d: &SessionDetail) -> String {
+    let uid = d.session.session_uid.as_str();
+    let is_plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
+    let harness = &d.session.harness;
+    if uid.starts_with("ses") && uid.len() <= 64 && uid.bytes().all(is_plain) {
+        format!("{harness}/{uid}.jsonl")
+    } else {
+        let hash = tapekeep_schema::blake3_hex(uid.as_bytes());
+        format!("{harness}/id-{}.jsonl", &hash[..32])
+    }
+}
+
 fn write_raw_tar_zst<W: Write>(
     details: &[SessionDetail],
     writer: &mut W,
@@ -1115,7 +1129,7 @@ fn write_raw_tar_zst<W: Write>(
             json!({
                 "session_uid": d.session.session_uid,
                 "external_session_id": d.session.external_session_id,
-                "path": format!("{}/{}.jsonl", d.session.harness, d.session.session_uid),
+                "path": name_in_bundle(d),
                 "title": d.session.title,
                 "actor_handle": d.session.actor_handle,
                 "harness": d.session.harness,
@@ -1159,8 +1173,7 @@ fn write_raw_tar_zst<W: Write>(
                 content.push('\n');
             }
         }
-        let path = format!("{}/{}.jsonl", d.session.harness, d.session.session_uid);
-        write_ustar_entry(&mut encoder, &path, content.as_bytes())?;
+        write_ustar_entry(&mut encoder, &name_in_bundle(d), content.as_bytes())?;
         files_written += 1;
     }
     encoder.write_all(&[0u8; 1024])?;
@@ -1442,6 +1455,76 @@ mod tests {
         assert!(tar_str.contains("manifest.json"));
         assert!(tar_str.contains("tapekeep.raw_bundle.v1"));
         assert!(tar_str.contains("claude-code/ses_abc.jsonl"));
+    }
+
+    fn names_in_bundle(uids: &[&str]) -> (Vec<String>, Value) {
+        let details: Vec<_> = uids
+            .iter()
+            .map(|uid| {
+                let mut d = fixture_detail();
+                d.session.session_uid = (*uid).into();
+                d
+            })
+            .collect();
+        let mut bundle = Vec::new();
+        export_sessions(&details, ExportFormat::RawBundle, &mut bundle).unwrap();
+        let tar = zstd::bulk::decompress(&bundle, 1024 * 1024).unwrap();
+        let mut names = Vec::new();
+        let mut manifest = Value::Null;
+        let mut at = 0;
+        while tar[at] != 0 {
+            let text = |from: usize, len: usize| {
+                let field = &tar[at + from..at + from + len];
+                let end = field.iter().position(|b| *b == 0).unwrap_or(len);
+                String::from_utf8(field[..end].to_vec()).unwrap()
+            };
+            let size = usize::from_str_radix(&text(124, 12), 8).unwrap();
+            if text(0, 100) == "manifest.json" {
+                manifest = serde_json::from_slice(&tar[at + 512..at + 512 + size]).unwrap();
+            } else {
+                names.push(text(0, 100));
+            }
+            at += 512 + size.next_multiple_of(512);
+        }
+        (names, manifest)
+    }
+
+    #[test]
+    fn every_session_in_a_bundle_has_a_plain_file_name_of_its_own() {
+        let long = "ses_".to_string() + &"a".repeat(100);
+        let longer = long.clone() + "b";
+        let own = "ses_0123456789abcdef0123456789abcdef";
+        let odd = [
+            "../../../../tmp/x",
+            "/etc/x",
+            "ses_/../../x",
+            r"ses_\..\x",
+            "C:x",
+            "..",
+            "",
+            "ses_a\nb",
+            "ses_é",
+            "ses_A",
+            "con",
+            &long,
+            &longer,
+        ];
+        let uids = [&[own][..], &odd].concat();
+        let (names, manifest) = names_in_bundle(&uids);
+        assert_eq!(names[0], format!("claude-code/{own}.jsonl"));
+        assert_eq!(names.len(), uids.len());
+        let different: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(different.len(), uids.len(), "{names:?}");
+        for (n, name) in names.iter().enumerate() {
+            let own_part = name.strip_prefix("claude-code/").unwrap();
+            let own_part = own_part.strip_suffix(".jsonl").unwrap();
+            assert!(!own_part.is_empty(), "{name}");
+            let is_plain =
+                |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
+            assert!(own_part.bytes().all(is_plain), "{name}");
+            assert_eq!(manifest["sessions"][n]["path"], name.as_str());
+            assert_eq!(manifest["sessions"][n]["session_uid"], uids[n]);
+        }
     }
 
     const REAL_CLAUDE_CODE_SESSION: &str =

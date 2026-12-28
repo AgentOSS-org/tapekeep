@@ -452,11 +452,12 @@ pub struct UsageRecord {
     pub reasoning_tokens: i64,
 }
 
-const MOST_TOKENS: i64 = 10_000_000_000;
+pub const MOST_TOKENS_OF_A_REPLY: i64 = 10_000_000_000;
 
 // why: a damaged log can hold any number. No reply has this many tokens, and a few of the largest numbers do not fit in a sum
 pub fn token_count(told: Option<i64>) -> i64 {
-    told.filter(|n| (0..=MOST_TOKENS).contains(n)).unwrap_or(0)
+    told.filter(|n| (0..=MOST_TOKENS_OF_A_REPLY).contains(n))
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,6 +517,13 @@ pub struct BatchEnvelope {
     pub events: Vec<EventRecord>,
 }
 
+const MAX_ID_BYTES: usize = 200;
+
+fn is_id(id: &str) -> bool {
+    let is_divider = |c: char| c == '/' || c == '\\' || c.is_control() || c.is_whitespace();
+    (1..=MAX_ID_BYTES).contains(&id.len()) && !id.contains(is_divider)
+}
+
 impl BatchEnvelope {
     pub fn validate(&self) -> Result<(), SchemaError> {
         if self.schema_version != WIRE_SCHEMA_VERSION {
@@ -542,6 +550,14 @@ impl BatchEnvelope {
         }
         if self.client_id.trim().is_empty() {
             return Err(SchemaError::InvalidBatch("client_id is empty".into()));
+        }
+        let of_sessions = self.sessions.iter().map(|s| &s.session_uid);
+        let of_events = self.events.iter().map(|e| &e.session_uid);
+        if !of_sessions.chain(of_events).all(|uid| is_id(uid)) {
+            return Err(SchemaError::InvalidBatch(format!(
+                "a session_uid must have 1 to {MAX_ID_BYTES} characters, \
+                 without spaces, slashes, backslashes or control characters"
+            )));
         }
         for ev in &self.events {
             if ev.raw_verbatim_json.len() > MAX_SINGLE_EVENT_RAW_BYTES {
@@ -793,7 +809,7 @@ mod tests {
 
     #[test]
     fn only_a_count_that_a_reply_can_have_counts() {
-        let most = MOST_TOKENS;
+        let most = MOST_TOKENS_OF_A_REPLY;
         for (told, wanted) in [
             (None, 0),
             (Some(i64::MIN), 0),
