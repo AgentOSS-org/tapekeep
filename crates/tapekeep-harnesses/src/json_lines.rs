@@ -658,7 +658,7 @@ fn read_usage(usage: &Value, dedup_key: &str) -> Option<UsageRecord> {
     )
     .min(out.input_tokens);
     out.input_tokens -= cached;
-    out.cache_read_tokens = out.cache_read_tokens + cached;
+    out.cache_read_tokens += cached;
     if out.reasoning_tokens == 0 {
         out.reasoning_tokens = inside(
             ["completion_tokens_details", "output_tokens_details"],
