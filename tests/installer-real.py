@@ -250,7 +250,7 @@ def journey(pc):
         check(serving(), "up started the archive")
     else:
         # why: this machine deliberately makes systemctl fail, but the archive must still work
-        out = pc.run(up, want=2)
+        out = pc.run(up, want=1)
         check("NOT recorded in the background" in out, "up reports the unavailable service")
         check("tapekeep up" in out and "keep it open" in out, "up explains how to record in the foreground")
         check(serving(), "the archive started without a background service")
