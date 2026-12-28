@@ -13,6 +13,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 ### Fixed
 
 - Repeated OpenTelemetry messages and reused tool-call IDs are indexed instead of rescanned linearly, keeping large sessions fast.
+- Switching OpenTelemetry receiver settings holds the waiting-message lock across the flush and swap, so messages arriving during a change cannot land on the wrong server.
 
 ## [1.0.5] - 2026-12-28
 
