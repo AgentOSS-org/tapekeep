@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use tapekeep_schema::{
 };
 use tapekeep_spool::SourceCheckpoint;
 
+use crate::database::open_database;
 use crate::opencode::{MAX_RAW_EVENT_BYTES, MAX_SOURCE_BYTES_PER_READ, bounded_json};
 use crate::parsers::{compact_preview, exit_code, extract_file_touches, truncate_chars};
 use crate::safe_fs::{open_regular_path, resolve_repo_context};
@@ -112,7 +113,7 @@ pub(crate) fn poll_cursor_db(
             ..PollOutput::default()
         });
     }
-    let conn = open(&source.path)?;
+    let conn = open_database(&source.path, &ident)?;
     conn.execute_batch("BEGIN;")?;
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cursorDiskKV')",
@@ -186,15 +187,6 @@ pub(crate) fn poll_cursor_db(
         ..PollOutput::default()
     }
     .mark_retelling())
-}
-
-fn open(path: &Path) -> Result<Connection, HarnessError> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 100;")?;
-    Ok(conn)
 }
 
 fn with_value<T>(
@@ -1244,8 +1236,8 @@ fn workspace_folder(dir: &Path) -> Option<String> {
 }
 
 fn workspace_chats(db: &Path) -> Result<HashSet<String>, HarnessError> {
-    open_regular_path(db, u64::MAX)?;
-    let conn = open(db)?;
+    let (_, ident) = open_regular_path(db, u64::MAX)?;
+    let conn = open_database(db, &ident)?;
     let mut chats = HashSet::new();
     chat_list(&conn, &["composer.composerData", HEADER_LIST], |id, _| {
         chats.insert(id);

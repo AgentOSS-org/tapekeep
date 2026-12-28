@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
 use tapekeep_schema::{
     EventKind, HarnessKind, SessionLink, SessionUpsert, ToolStatus, UsageRecord, blake3_hex,
@@ -12,9 +12,11 @@ use tapekeep_schema::{
 use tapekeep_spool::SourceCheckpoint;
 
 use crate::cline::{Body, Message, MessageReader, only_new, read_json_beside, text_at};
+use crate::database::open_database;
 use crate::parsers::{exit_code_in, parse_timestamp, truncate_chars};
 use crate::safe_fs::{
-    MAX_SAFE_FILE_BYTES, normalize_git_remote_url, open_regular_path, resolve_repo_context,
+    FileIdentity, MAX_SAFE_FILE_BYTES, normalize_git_remote_url, open_regular_path,
+    resolve_repo_context,
 };
 use crate::{DiscoveredSource, HarnessError, PollOutput};
 
@@ -167,10 +169,10 @@ fn listed_task(path: &Path) -> Listed {
     let Some(name) = extension.file_name().and_then(|n| n.to_str()) else {
         return Listed::Nowhere;
     };
-    if open_regular_path(&db, u64::MAX).is_err() {
+    let Ok((_, ident)) = open_regular_path(&db, u64::MAX) else {
         return Listed::Nowhere;
-    }
-    let Ok(stored) = stored_state(&db, name) else {
+    };
+    let Ok(stored) = stored_state(&db, &ident, name) else {
         return Listed::NotYet;
     };
     let stored: Value = stored
@@ -191,18 +193,14 @@ fn finished_subtask(result: &str) -> Option<&str> {
     Some(id).filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
 }
 
-fn stored_state(db: &Path, extension: &str) -> rusqlite::Result<Option<String>> {
-    let conn = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 100;")?;
-    conn.query_row(
-        "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?1 COLLATE NOCASE",
-        [extension],
-        |r| r.get(0),
-    )
-    .optional()
+fn stored_state(
+    db: &Path,
+    seen: &FileIdentity,
+    extension: &str,
+) -> Result<Option<String>, HarnessError> {
+    let sql = "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?1 COLLATE NOCASE";
+    let conn = open_database(db, seen)?;
+    Ok(conn.query_row(sql, [extension], |r| r.get(0)).optional()?)
 }
 
 fn is_new(started_at: DateTime<Utc>) -> bool {

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::path::Path;
 
 use chrono::{DateTime, TimeZone, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tapekeep_schema::{
@@ -12,6 +12,7 @@ use tapekeep_schema::{
 };
 use tapekeep_spool::SourceCheckpoint;
 
+use crate::database::open_database;
 use crate::parsers::{compact_preview, exit_code, extract_file_touches, truncate_chars};
 use crate::safe_fs::{open_regular_path, resolve_repo_context};
 use crate::undated::is_well_before;
@@ -85,11 +86,8 @@ pub(crate) fn poll_opencode_db(
     harness: HarnessKind,
 ) -> Result<PollOutput, HarnessError> {
     let (_, ident) = open_regular_path(&source.path, u64::MAX)?;
-    let conn = Connection::open_with_flags(
-        &source.path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 100; BEGIN;")?;
+    let conn = open_database(&source.path, &ident)?;
+    conn.execute_batch("BEGIN;")?;
 
     let tables: HashSet<String> = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?

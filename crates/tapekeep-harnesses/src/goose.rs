@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tapekeep_schema::{
@@ -13,6 +13,7 @@ use tapekeep_schema::{
 };
 use tapekeep_spool::SourceCheckpoint;
 
+use crate::database::open_database;
 use crate::opencode::{MAX_SOURCE_BYTES_PER_READ, bounded_json};
 use crate::parsers::{
     compact_preview, exit_code, extract_file_touches, parse_timestamp, truncate_chars,
@@ -95,11 +96,8 @@ pub(crate) fn poll_goose_db(
         return Ok(PollOutput::default());
     }
     let has_just_changed = crate::has_just_changed(changed_ns);
-    let conn = Connection::open_with_flags(
-        &source.path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 100; BEGIN;")?;
+    let conn = open_database(&source.path, &ident)?;
+    conn.execute_batch("BEGIN;")?;
     let messages = Columns::of(&conn, "messages")?;
     if !messages.has("content_json") && !messages.has("content") {
         return Ok(PollOutput::default());
@@ -548,18 +546,11 @@ pub(crate) fn poll_goose_jsonl(
 }
 
 fn is_in_database(db: &Path, id: &str) -> bool {
-    open_regular_path(db, u64::MAX).is_ok()
-        && Connection::open_with_flags(
-            db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-                [id],
-                |r| r.get(0),
-            )
-        })
+    let sql = "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)";
+    open_regular_path(db, u64::MAX)
+        .map_err(HarnessError::from)
+        .and_then(|(_, ident)| open_database(db, &ident))
+        .and_then(|conn| Ok(conn.query_row(sql, [id], |r| r.get(0))?))
         .unwrap_or(false)
 }
 

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tapekeep_schema::{
@@ -14,13 +14,14 @@ use tapekeep_schema::{
 use tapekeep_spool::SourceCheckpoint;
 
 use crate::copilot::{bounded_json, describe_failure};
+use crate::database::open_database;
 use crate::line_log::{Line, RepoLookup, tail_jsonl_file};
 use crate::parsers::{
     ParsedBatchFragment, compact_preview, exit_code, extract_file_touches, parse_timestamp,
     truncate_chars,
 };
 use crate::proto::proto_fields;
-use crate::safe_fs::is_left_out;
+use crate::safe_fs::{is_left_out, open_regular_path};
 use crate::{
     AdapterTier, AntigravityAdapter, DiscoveredSource, DiscoveryConfig, HarnessAdapter,
     HarnessError, PollOutput, canonical_or_clone, closed, decode_file_uri_to_path, dedup_paths,
@@ -236,16 +237,11 @@ fn folder_in(uri: &str) -> Option<String> {
 }
 
 fn open_store(path: &Path) -> Option<Connection> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    let (_, ident) = open_regular_path(path, u64::MAX).ok()?;
     // why: an empty file is a store about to be created, and opening it could get in the way
-    if !meta.file_type().is_file() || meta.len() == 0 {
-        return None;
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags).ok()?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 100;")
-        .ok()?;
-    Some(conn)
+    (ident.size_bytes > 0)
+        .then(|| open_database(path, &ident).ok())
+        .flatten()
 }
 
 fn read_metadata(store: &Path) -> Option<Vec<u8>> {
