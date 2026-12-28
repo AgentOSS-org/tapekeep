@@ -561,7 +561,8 @@ impl AuthRateLimiter {
             return Err(tracker.refusals.refuse(until - now));
         }
 
-        let from_ip = guard.ip_hits.entry(ip.to_string()).or_default();
+        let bucket = rate_limit_key(ip);
+        let from_ip = guard.ip_hits.entry(bucket).or_default();
         while let Some(&front) = from_ip.hits.front() {
             if now.duration_since(front) > self.window {
                 from_ip.hits.pop_front();
@@ -586,6 +587,30 @@ impl AuthRateLimiter {
     pub fn record_success(&self, handle: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.handle_failures.remove(handle);
+    }
+}
+
+// why: an IPv6 user controls a whole /64 block, so counting one address at a time lets them rotate past the limit
+fn rate_limit_key(ip: &str) -> String {
+    let trimmed = ip.trim();
+    let parsed = trimmed
+        .parse::<std::net::IpAddr>()
+        .or_else(|_| {
+            trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or(())
+                .and_then(|s| s.parse::<std::net::IpAddr>().map_err(|_| ()))
+        })
+        .ok();
+    match parsed.map(|ip| ip.to_canonical()) {
+        Some(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Some(std::net::IpAddr::V6(v6)) if v6.is_loopback() => v6.to_string(),
+        Some(std::net::IpAddr::V6(v6)) => {
+            let masked = std::net::Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX));
+            format!("{masked}/64")
+        }
+        None => trimmed.to_string(),
     }
 }
 
@@ -823,5 +848,23 @@ mod tests {
             let end = signer.verify_for_token(&valid[cut + 1..], "tok_alpha");
             assert!(end.is_err(), "without the first {} bytes", cut + 1);
         }
+    }
+
+    #[test]
+    fn ipv6_tries_are_counted_per_64_block() {
+        let rl = AuthRateLimiter::new(Duration::from_secs(60), 3, Duration::from_secs(10));
+        rl.start_attempt("2001:db8:abcd:1::1", None).unwrap();
+        rl.start_attempt("2001:db8:abcd:1:1111:2222:3333:4444", None)
+            .unwrap();
+        rl.start_attempt("[2001:db8:abcd:1::ffff]", None).unwrap();
+        assert!(is_refused(&rl.start_attempt("2001:db8:abcd:1::9999", None)));
+        assert!(rl.start_attempt("2001:db8:abcd:2::1", None).is_ok());
+
+        for _ in 0..2 {
+            rl.start_attempt("::ffff:192.0.2.5", None).unwrap();
+        }
+        rl.start_attempt("192.0.2.5", None).unwrap();
+        assert!(is_refused(&rl.start_attempt("192.0.2.5", None)));
+        assert!(rl.start_attempt("192.0.2.6", None).is_ok());
     }
 }
