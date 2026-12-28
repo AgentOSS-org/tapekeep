@@ -1211,6 +1211,24 @@ fn saved_config(config_dir: &Path) -> Result<Option<ClientConfig>> {
     Ok(Some(config))
 }
 
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // why: mode() only sets permissions on creation, so tighten an existing regular file too
+    #[cfg(unix)]
+    if file.metadata()?.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
 fn save_config(config_dir: &Path, cfg: &ClientConfig) -> Result<PathBuf> {
     fs::create_dir_all(config_dir)?;
     #[cfg(unix)]
@@ -2988,9 +3006,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             {
                 fs::create_dir_all(parent).map_err(|e| export_file_error(&out, &e))?;
             }
-            let mut f = fs::File::create(&out).map_err(|e| export_file_error(&out, &e))?;
-            f.write_all(&bytes)
-                .map_err(|e| export_file_error(&out, &e))?;
+            write_private_file(&out, &bytes).map_err(|e| export_file_error(&out, &e))?;
             if json_mode {
                 println!(
                     "{}",
@@ -6072,5 +6088,30 @@ allowed_repos = []
         let rendered = format_stats_report(&stats);
         assert!(rendered.contains("8.0x"));
         assert!(rendered.contains("claude-code"));
+    }
+
+    #[test]
+    fn write_private_file_sets_and_tightens_owner_only_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("export.jsonl");
+        write_private_file(&fresh, b"{\"ok\":true}\n").unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"{\"ok\":true}\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let wider = dir.path().join("existing.jsonl");
+            fs::write(&wider, b"old").unwrap();
+            fs::set_permissions(&wider, fs::Permissions::from_mode(0o644)).unwrap();
+            write_private_file(&wider, b"new").unwrap();
+            let tightened = fs::metadata(&wider).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600);
+            assert_eq!(fs::read(&wider).unwrap(), b"new");
+
+            write_private_file(Path::new("/dev/null"), b"ignored").unwrap();
+        }
     }
 }
