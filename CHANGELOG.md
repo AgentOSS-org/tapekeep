@@ -13,6 +13,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - On Windows, the installer stops with a message after 30 seconds without an answer. Before, it could wait forever.
 - `/v1/openapi.json` lists `/v1/me`, `/v1/admin/overview` and `/v1/admin/tokens` too.
 - An upload, a new token or an MCP request that the server cannot read gets an error with a code, a message and a hint, like every other error. Before, it was plain text.
+- The guide, the console and `tapekeepd token mint --help` say what each kind of token can do. `read`, `mcp_read` and `export` always allowed the same reading; now the texts say so.
 
 ## [1.0.3] - 2026-12-24
 

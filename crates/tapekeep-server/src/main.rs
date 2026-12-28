@@ -209,7 +209,7 @@ enum TokenAction {
         #[arg(
             long,
             default_value = "ingest",
-            help = "Token scope: ingest, read, mcp_read, export, or admin"
+            help = "What the token may do. ingest: only send sessions. read: read all sessions the person may see; mcp_read and export allow the same and only say what the token is for. admin: read, and for an owner or admin also make and revoke tokens"
         )]
         scope: String,
         #[arg(long, default_value = "engineering", help = "Team slug")]

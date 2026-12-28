@@ -133,6 +133,7 @@ impl TokenScope {
         }
     }
 
+    // why: each of the three can get every session, over MCP or as an export, so limiting them would protect nothing
     pub fn allows_read(&self) -> bool {
         matches!(
             self,
