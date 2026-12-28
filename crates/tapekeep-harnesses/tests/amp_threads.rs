@@ -269,6 +269,23 @@ fn older_threads_keep_model_time_and_tokens_in_the_usage_ledger() {
 }
 
 #[test]
+fn token_counts_too_large_to_add_up_count_as_zero() {
+    let mut doc = thread(&[
+        json!({"role": "user", "messageId": 0, "content": "hi"}),
+        json!({"role": "assistant", "messageId": 1, "content": "hello"}),
+    ]);
+    let entry = |id: &str| {
+        json!({"id": id, "timestamp": iso(3), "model": "gpt-5", "toMessageId": 1,
+               "tokens": {"input": i64::MAX, "output": 340}})
+    };
+    doc["usageLedger"] = json!({"events": [entry("e1"), entry("e2")]});
+    let mut t = Threads::new();
+    t.read_text(&doc.to_string(), 0);
+    let u = t.told()[1].usage.as_ref().unwrap();
+    assert_eq!([u.input_tokens, u.output_tokens], [0, 680]);
+}
+
+#[test]
 fn an_exported_thread_says_when_a_tool_had_finished() {
     let mut all = whole_thread();
     all[2]["createdAt"] = json!(iso(8));

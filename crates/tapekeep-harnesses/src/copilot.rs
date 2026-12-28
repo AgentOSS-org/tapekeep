@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tapekeep_schema::{
     EventKind, EventRecord, FileOp, FileTouchRecord, HarnessKind, SessionLink, SessionUpsert,
     ToolCallRecord, ToolStatus, UsageRecord, blake3_hex, derive_error_fingerprint,
-    derive_event_uid, derive_session_uid,
+    derive_event_uid, derive_session_uid, token_count,
 };
 use tapekeep_spool::SourceCheckpoint;
 
@@ -935,11 +935,7 @@ impl<'a> RequestEvents<'a> {
         let request = self.request;
         let metadata = &request["result"]["metadata"];
         let count = |own: &str, older: &str| {
-            request[own]
-                .as_i64()
-                .or_else(|| metadata[older].as_i64())
-                .unwrap_or(0)
-                .max(0)
+            token_count(request[own].as_i64().or_else(|| metadata[older].as_i64()))
         };
         let usage = UsageRecord {
             dedup_key: format!("copilot:{}:{}", self.session.external_session_id, self.id),

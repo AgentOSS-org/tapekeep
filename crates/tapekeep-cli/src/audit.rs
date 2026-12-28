@@ -11,7 +11,7 @@ use tapekeep_harnesses::{
     AdapterTier, DiscoveredSource, DiscoveryConfig, adapter_for, discover_all,
 };
 use tapekeep_redact::{REDACTOR_VERSION, Redactor, TraceIgnore};
-use tapekeep_schema::{EventRecord, HarnessKind, ToolStatus, UsageRecord};
+use tapekeep_schema::{EventRecord, HarnessKind, ToolStatus, UsageRecord, token_count};
 
 use crate::prices::{self, LeftOut, PRICES_AS_OF, Request};
 
@@ -178,8 +178,8 @@ impl UsageEntry {
                 u.cache_write_tokens,
                 u.reasoning_tokens,
             ],
-            write_5m: writes["ephemeral_5m_input_tokens"].as_i64().unwrap_or(0),
-            write_1h: writes["ephemeral_1h_input_tokens"].as_i64().unwrap_or(0),
+            write_5m: token_count(writes["ephemeral_5m_input_tokens"].as_i64()),
+            write_1h: token_count(writes["ephemeral_1h_input_tokens"].as_i64()),
             is_fast: logged["speed"] == "fast",
             is_us_only: logged["inference_geo"] == "us",
             may_be_several: !has_calls_apart,

@@ -447,7 +447,10 @@ fn a_half_secret_is_judged_by_what_it_grows_into() {
         // why: the secret begins before the cut or stands elsewhere, so this text is no start of one
         ("DB_PASSWORD=hunter2", "hunter2", false),
         ("DB_PASSWORD=hunter2hunter2 and ", "then", false),
-        ("DB_PASSWORD=", "hunter2,", false),
+        ("DB_PASSWORD=", "hunter2,", true),
+        ("DB_PASSWORD=\"", "my long pa", true),
+        ("DB_PASSWORD=", "hunter2, then", false),
+        ("DB_PASSWORD=\"hunter2\" and ", "then", false),
     ] {
         assert_eq!(is_start_of_secret(before, tail), wanted, "{before}|{tail}");
     }

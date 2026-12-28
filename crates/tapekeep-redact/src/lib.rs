@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -13,6 +14,8 @@ use sha2::{Digest, Sha256};
 use tapekeep_schema::{BatchEnvelope, EventRecord, RedactionProof, SessionUpsert};
 use thiserror::Error;
 use zeroize::Zeroize;
+
+mod named_value;
 
 pub const REDACTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REGEX_SIZE_LIMIT: usize = 10 * 1024 * 1024;
@@ -425,7 +428,8 @@ enum RuleValidator {
     LuhnCard,
     ContextualEntropy,
     KeyLike,
-    NotShellVariable,
+    InQuotes { at_least: usize },
+    Named { can_be_variable: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +565,25 @@ impl Redactor {
                 Some(2),
                 RuleValidator::KeyLike,
             ),
+            // why: a value in quotes can hold spaces, so these come before the rules that stop at one
+            (
+                "shell_secret".into(),
+                format!(r#"(?-u:\\[nrt]|\b)((?:set(?:[ \t]+--?[A-Za-z-]+)+|setx(?:[ \t]+/[mM])?)[ \t]+(?i-u:[A-Z0-9_]*(?:{SECRET_NAMES}|TOKEN|SECRET))[ \t]+)(\\*['"])"#),
+                Some(2),
+                RuleValidator::InQuotes { at_least: 8 },
+            ),
+            (
+                "cli_password".into(),
+                r#"(?-u:\b)(curl(?-u:\b)[^\r\n]*?[ \t](?:-u|--user)[ \t=]*)(\\*['"])[^\s:'"\\]+:"#.into(),
+                Some(2),
+                RuleValidator::InQuotes { at_least: 4 },
+            ),
+            (
+                "cli_password".into(),
+                r#"(?-u:\b)((?:mysql|mysqldump|mysqladmin|mariadb)(?-u:\b)[^\r\n]*?[ \t]-p)(\\*['"])"#.into(),
+                Some(2),
+                RuleValidator::InQuotes { at_least: 4 },
+            ),
             (
                 "shell_secret".into(),
                 format!(r#"(?-u:\\[nrt]|\b)((?:set(?:[ \t]+--?[A-Za-z-]+)+|setx(?:[ \t]+/[mM])?)[ \t]+(?i-u:[A-Z0-9_]*(?:{SECRET_NAMES}|TOKEN|SECRET))[ \t]+\\*['"]?)([^\s'"\\;$%<]{{16,}})"#),
@@ -569,9 +592,9 @@ impl Redactor {
             ),
             (
                 "env_lookup".into(),
-                format!(r#"(\[\\*['"](?i-u:[A-Z0-9_]*(?:{SECRET_NAMES}|TOKEN|SECRET))\\*['"]\][ \t]*=[ \t]*\\*['"])([^\s'"\\]{{8,}})"#),
+                format!(r#"(\[\\*['"](?i-u:[A-Z0-9_]*(?:{SECRET_NAMES}|TOKEN|SECRET))\\*['"]\][ \t]*=[ \t]*)(\\*['"])"#),
                 Some(2),
-                RuleValidator::Always,
+                RuleValidator::Named { can_be_variable: false },
             ),
             (
                 "cli_password".into(),
@@ -587,15 +610,15 @@ impl Redactor {
             ),
             (
                 "env_secret".into(),
-                format!(r#"(?-u:\b)((?i-u:[A-Z0-9_]*?(?:{SECRET_NAMES}))[ \t]*[:=][ \t]*(?:\\*['"])?)([^\s'",;`\\]{{8,}})"#),
+                format!(r#"(?-u:\b)((?i-u:[A-Z0-9_]*?(?:{SECRET_NAMES}))[ \t]*[:=][ \t]*)(\\*['"]|[^\s'",;`\\]+)"#),
                 Some(2),
-                RuleValidator::Always,
+                RuleValidator::Named { can_be_variable: false },
             ),
             (
                 "env_token".into(),
-                r#"(?-u:\b|\\[nrt])((?-u:[A-Z0-9_]*(?:SECRET|TOKEN))[ \t]*=[ \t]*(?:\\*['"])?)([^\s'",;`\\]{8,})"#.into(),
+                r#"(?-u:\b|\\[nrt])((?-u:[A-Z0-9_]*(?:SECRET|TOKEN))[ \t]*=[ \t]*)(\\*['"]|[^\s'",;`\\]+)"#.into(),
                 Some(2),
-                RuleValidator::NotShellVariable,
+                RuleValidator::Named { can_be_variable: true },
             ),
             (
                 "jwk_private".into(),
@@ -807,7 +830,10 @@ impl Redactor {
             let mut last_end = 0usize;
 
             let mut apply_span = |start: usize, end: usize, matched_str: &str| {
-                if is_only_placeholder(matched_str) || inside_placeholder(&current, start) {
+                if start < last_end
+                    || is_only_placeholder(matched_str)
+                    || inside_placeholder(&current, start)
+                {
                     return;
                 }
                 if !validate_match(rule.validator, matched_str)
@@ -840,8 +866,9 @@ impl Redactor {
                 }
                 Some(g) => {
                     for caps in regex.captures_iter(current.as_ref()) {
-                        if let Some(m) = caps.get(g) {
-                            apply_span(m.start(), m.end(), m.as_str());
+                        if let Some(span) = value_of(rule.validator, &current, &caps, g, is_json) {
+                            let (start, end) = (span.start, span.end);
+                            apply_span(start, end, &current[span]);
                         }
                     }
                 }
@@ -873,10 +900,10 @@ impl Redactor {
                 .filter_map(|rule| Some((rule, rule.replace_group?)))
                 .any(|(rule, group)| {
                     rule.regex.captures_iter(&text).any(|caps| {
-                        caps.get(group).is_some_and(|m| {
-                            m.start() == before.len()
-                                && m.end() > before.len() + tail.len()
-                                && validate_match(rule.validator, m.as_str())
+                        value_of(rule.validator, &text, &caps, group, false).is_some_and(|m| {
+                            m.start == before.len()
+                                && m.end > before.len() + tail.len()
+                                && validate_match(rule.validator, &text[m])
                         })
                     })
                 })
@@ -1400,7 +1427,7 @@ pub fn is_start_of_secret(before: &str, tail: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'-');
     }
-    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_graphic()) {
+    if tail.is_empty() || tail.contains(char::is_control) {
         return false;
     }
     let key_like = tail
@@ -1610,9 +1637,34 @@ fn glob_of(rule: &str) -> Result<Glob, String> {
         .map_err(|e| e.to_string())
 }
 
+fn value_of(
+    validator: RuleValidator,
+    text: &str,
+    caps: &regex::Captures<'_>,
+    group: usize,
+    is_json: bool,
+) -> Option<Range<usize>> {
+    let found = caps.get(group)?.range();
+    match validator {
+        RuleValidator::InQuotes { .. } => {
+            named_value::in_quotes(text, found, caps.get(0)?.end(), is_json)
+        }
+        RuleValidator::Named { .. } => {
+            named_value::find(text, caps.get(1)?.range(), found, is_json)
+        }
+        _ => Some(found),
+    }
+}
+
 fn validate_match(validator: RuleValidator, s: &str) -> bool {
     match validator {
         RuleValidator::Always => true,
+        RuleValidator::InQuotes { at_least } => {
+            s.trim().chars().count() >= at_least && !named_value::is_reference(s)
+        }
+        RuleValidator::Named { can_be_variable } => {
+            !can_be_variable || !named_value::is_reference(s)
+        }
         RuleValidator::JwtHeaderJson => {
             let Some(header_b64) = s.split('.').next() else {
                 return false;
@@ -1641,10 +1693,6 @@ fn validate_match(validator: RuleValidator, s: &str) -> bool {
                 }
             }
             sum.is_multiple_of(10)
-        }
-        RuleValidator::NotShellVariable => {
-            let name = s.strip_prefix('$').map(|v| v.trim_matches(['{', '}']));
-            !name.is_some_and(|n| n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         }
         RuleValidator::ContextualEntropy => {
             if is_exempt_hash_or_uuid(s) || s.contains(".env") {

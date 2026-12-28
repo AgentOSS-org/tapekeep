@@ -151,4 +151,58 @@ if tk_pid_alive "$PID_RB"; then
   exit 1
 fi
 
+echo "[deploy-gate] starting the container image the way docker-compose.yml does..."
+BASE_IMAGE="$(sed -n 's/^FROM \([^ ]*\)$/\1/p' Dockerfile | tail -n 1)"
+if ! timeout 20 docker info >/dev/null 2>&1; then
+  echo "[deploy-gate] NOT CHECKED: Docker is not available here, so the container was not started"
+elif ! timeout 120 docker pull -q "$BASE_IMAGE" >/dev/null 2>&1; then
+  echo "[deploy-gate] NOT CHECKED: ${BASE_IMAGE} could not be downloaded, so the container was not started"
+else
+  # why: the compile step is swapped for the server built above, and every other line of the Dockerfile runs as written
+  IMAGE_DIR="$TMP_DIR/image"
+  mkdir -p "$IMAGE_DIR/target/release"
+  cp target/release/tapekeepd "$IMAGE_DIR/target/release/tapekeepd"
+  cp target/release/tapekeepd "$IMAGE_DIR/target/release/tapekeep"
+  sed -e 's/^FROM rust:.* AS builder$/FROM busybox:stable AS builder/' -e '/^COPY [^-]/d' \
+    -e 's|^RUN cargo build .*|COPY target/release ./target/release|' Dockerfile >"$IMAGE_DIR/Dockerfile"
+  if grep -Eq 'cargo|rust:' "$IMAGE_DIR/Dockerfile"; then
+    echo "FAIL: the container check no longer recognises the compile step in Dockerfile" >&2
+    exit 1
+  fi
+  image_runs() {
+    timeout 180 docker build -q -t "$IMAGE_NAME" "$IMAGE_DIR" >"$TMP_DIR/image-build.txt" 2>&1 || { cat "$TMP_DIR/image-build.txt" >&2; exit 1; }
+    timeout 30 docker run --rm "$IMAGE_NAME" --version >"$TMP_DIR/image-version.txt" 2>&1 || ! grep -q GLIBC "$TMP_DIR/image-version.txt"
+  }
+  runs=1
+  if ! image_runs; then
+    # why: a server built on a newer Linux needs the same image with a newer C library
+    sed -i 's/cc-debian12/cc-debian13/' "$IMAGE_DIR/Dockerfile"
+    image_runs || runs=0
+  fi
+  if [[ "$runs" == 0 ]]; then
+    echo "[deploy-gate] NOT CHECKED: this machine's C library is newer than the image's, so its build cannot run there"
+  else
+    timeout 30 docker run -d --name "$IMAGE_NAME" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+      -v "$IMAGE_NAME:/var/lib/tapekeep" "$IMAGE_NAME" >/dev/null
+    for round in first second; do
+      ready=0
+      for _ in $(seq 40); do
+        if timeout 10 docker exec "$IMAGE_NAME" /usr/local/bin/tapekeepd --db /var/lib/tapekeep/archive.db check >"$TMP_DIR/image-check.txt" 2>&1; then
+          ready=1
+          break
+        fi
+        sleep 0.25
+      done
+      timeout 10 docker logs "$IMAGE_NAME" >"$TMP_DIR/image-log.txt" 2>&1
+      if [[ "$ready" != 1 ]] || ! grep -q "listening on" "$TMP_DIR/image-log.txt"; then
+        echo "FAIL: the container did not start (${round} start)" >&2
+        tail -n 20 "$TMP_DIR/image-log.txt" "$TMP_DIR/image-check.txt" >&2
+        exit 1
+      fi
+      if [[ "$round" == first ]]; then timeout 30 docker restart -t 5 "$IMAGE_NAME" >/dev/null; fi
+    done
+    echo "[deploy-gate] the container starts, opens its database and starts again"
+  fi
+fi
+
 echo "[deploy-gate] PASS"

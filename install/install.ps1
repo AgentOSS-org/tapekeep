@@ -278,12 +278,16 @@ function Stop-Look {
   try { [Console]::CursorVisible = $true } catch { return }
 }
 
+# why: without a limit a dead connection stops the install without a word
+$Limits = @{ TimeoutSec = 30 }
+if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey("OperationTimeoutSeconds")) { $Limits.OperationTimeoutSeconds = 30 }
+
 # why: the download runs beside the script, because PowerShell can't draw while Invoke-WebRequest works
 function Get-File([string]$Uri, [string]$OutFile, [string]$Doing) {
   if (-not $Look.On) {
     # why: Windows PowerShell 5.1 redraws its progress bar for every small piece, which makes the download take seconds longer
     $ProgressPreference = "SilentlyContinue"
-    try { Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile } catch {
+    try { Invoke-WebRequest @Limits -UseBasicParsing -Uri $Uri -OutFile $OutFile } catch {
       throw "$Uri could not be downloaded; nothing was installed. $($_.Exception.Message)"
     }
     return
@@ -294,19 +298,19 @@ function Get-File([string]$Uri, [string]$OutFile, [string]$Doing) {
   $worker = [PowerShell]::Create()
   try {
     [void]$worker.AddScript({
-      param($Uri, $OutFile, $State)
+      param($Uri, $OutFile, $State, $Limits)
       $ErrorActionPreference = "Stop"
       $ProgressPreference = "SilentlyContinue"
       try {
         if ($OutFile -like "*.zip") {
           try {
-            $head = Invoke-WebRequest -UseBasicParsing -Method Head -Uri $Uri
+            $head = Invoke-WebRequest @Limits -UseBasicParsing -Method Head -Uri $Uri
             $State.Total = [long]("$($head.Headers['Content-Length'])")
           } catch { $State.Total = 0 }
         }
-        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
+        Invoke-WebRequest @Limits -UseBasicParsing -Uri $Uri -OutFile $OutFile
       } catch { $State.Error = $_.Exception.Message }
-    }).AddArgument($Uri).AddArgument($OutFile).AddArgument($state)
+    }).AddArgument($Uri).AddArgument($OutFile).AddArgument($state).AddArgument($Limits)
     $running = $worker.BeginInvoke()
     $turn = 0
     $filled = 0

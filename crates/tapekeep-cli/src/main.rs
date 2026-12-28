@@ -2623,12 +2623,16 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 eprintln!("{}", service_manager::GOES_ON);
                 eprintln!("{}", when_they_start_again(&unreached));
             }
+            let cfg = load_config(&config_dir).unwrap_or_default();
+            let goes_on = unreached.is_empty()
+                && background::goes_on_in_a_window(&cfg, &state_dir, &stopped_services);
             if json_mode {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "stopped_services": stopped_services,
                         "stopped_local_daemon_pid": stopped_pid,
+                        "recording_in_another_window": goes_on,
                     }))
                     .unwrap_or_default()
                 );
@@ -2645,6 +2649,11 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 if let Some(pid) = stopped_pid {
                     println!("Stopped local tapekeepd daemon (pid {pid}).");
                 }
+            }
+            if goes_on && !json_mode {
+                println!(
+                    "`tapekeep up` is still open in another window. It keeps reading new chats, and they reach the archive when it runs again. To stop that too, press Ctrl+C there."
+                );
             }
             Ok(())
         }

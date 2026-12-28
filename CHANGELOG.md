@@ -6,6 +6,31 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-28
+
+If you run a team server or share raw exports, please update.
+
+### Security
+
+- A token that may upload can no longer make a team server's archive unreadable with false token counts (GHSA-7fjg-g47v-8r45). When 1.0.4 opens an archive that has such counts, it repairs it.
+- A password or pass phrase in quotes is hidden up to its closing quote, also when it holds spaces, commas or semicolons (GHSA-77hg-j5q3-hgcv). Before, the part after the first such character stayed readable. Chats that are already in the archive stay as they are.
+- In a raw export, every session has a plain file name of its own (GHSA-v939-jp95-6g4m). Before, a made-up session id could name a place outside the folder you unpack into. The server also refuses new uploads with such ids.
+
+### Fixed
+
+- `cargo install tapekeep-cli` and `cargo install tapekeep-server` get the newest version again. 1.0.3 of these two is missing on crates.io, because the command-line program could not be built from its package there. If you run a team server that you installed with cargo, please update it, because it misses the sign-in fix of 1.0.3. Each version now also takes only its own parts, so a half-finished release no longer breaks `cargo install` of the version before.
+- `tapekeep down` says so if `tapekeep up` is still open in another window.
+- On Windows, the installer stops with a message after 30 seconds without an answer. Before, it could wait forever.
+- `/v1/openapi.json` lists `/v1/me`, `/v1/admin/overview` and `/v1/admin/tokens` too.
+- An upload, a new token or an MCP request that the server cannot read gets an error with a code, a message and a hint, like every other error. Before, it was plain text.
+- The guide, the console and `tapekeepd token mint --help` say what each kind of token can do. `read`, `mcp_read` and `export` always allowed the same reading; now the texts say so.
+- A damaged log with an impossible number of tokens no longer adds a wrong count. Such a number counts as zero.
+- The databases of Cursor, Goose, OpenCode, Grok, Cline and Antigravity get the protection that log files got in 1.0.3: a folder swapped for a link while Tapekeep opens a file no longer leads it to another file.
+
+### Thanks
+
+@Pierre-Gronau-ndaal reported the crates.io, API, error format, token scope, overflow and database opening issues fixed here.
+
 ## [1.0.3] - 2026-12-24
 
 If people outside your network can reach your team server, please update it.

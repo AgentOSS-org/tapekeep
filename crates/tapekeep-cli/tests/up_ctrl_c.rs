@@ -18,6 +18,41 @@ mod up_ctrl_c {
             .is_ok_and(|s| s.success())
     }
 
+    // why: the archive was gone and the open window went on, and nothing said so
+    #[test]
+    fn down_names_the_window_that_goes_on() {
+        let home = tempfile::tempdir().unwrap();
+        let daemon = home.path().join("tapekeepd");
+        fs::write(&daemon, include_str!("fake_tapekeepd.py")).unwrap();
+        fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
+        let (port, _held) = super::ports::reserve();
+        let tapekeep = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tapekeep"));
+            command.args(args).env_clear();
+            command.env("HOME", home.path()).env("USER", "tester");
+            command.env("PATH", "/usr/bin:/bin");
+            command
+        };
+        let mut up = tapekeep(&["up", "--port", &port.to_string(), "--tapekeepd"])
+            .arg(&daemon)
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut shown = BufReader::new(up.stdout.take().unwrap()).lines();
+        assert!(shown.any(|line| line.unwrap().contains("Ctrl+C")));
+
+        let first = tapekeep(&["down"]).output().unwrap();
+        signal(&["-INT", "--", &format!("-{}", up.id())]);
+        up.wait().unwrap();
+        let second = tapekeep(&["down"]).output().unwrap();
+
+        let [first, second] = [first, second].map(|out| String::from_utf8(out.stdout).unwrap());
+        assert!(first.contains("Stopped local tapekeepd"), "{first}");
+        assert!(first.contains("still open in another window"), "{first}");
+        assert!(!second.contains("another window"), "{second}");
+    }
+
     #[test]
     fn ctrl_c_stops_the_watcher_and_leaves_the_server_running() {
         let home = tempfile::tempdir().unwrap();

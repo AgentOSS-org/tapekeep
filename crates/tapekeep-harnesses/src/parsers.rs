@@ -8,7 +8,7 @@ use tapekeep_redact::{RedactionPolicy, Redactor};
 use tapekeep_schema::{
     EventKind, EventRecord, FileOp, FileTouchRecord, HarnessKind, SessionLink, SessionUpsert,
     ToolCallRecord, ToolStatus, UsageRecord, blake3_hex, derive_error_fingerprint,
-    derive_event_uid, derive_session_uid,
+    derive_event_uid, derive_session_uid, token_count,
 };
 
 pub(crate) use crate::codex_exit::codex_exit_code;
@@ -201,16 +201,10 @@ pub fn parse_claude_code_line(
         let request = m_str(Some(&val), "requestId").or_else(|| m_str(Some(&val), "requestRef"));
         UsageRecord {
             dedup_key: format!("claude-code:{}:{msg_id}", request.unwrap_or(ext_session)),
-            input_tokens: u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0),
-            output_tokens: u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0),
-            cache_read_tokens: u
-                .get("cache_read_input_tokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            cache_write_tokens: u
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
+            input_tokens: token_count(u["input_tokens"].as_i64()),
+            output_tokens: token_count(u["output_tokens"].as_i64()),
+            cache_read_tokens: token_count(u["cache_read_input_tokens"].as_i64()),
+            cache_write_tokens: token_count(u["cache_creation_input_tokens"].as_i64()),
             reasoning_tokens: 0,
         }
     });
@@ -636,21 +630,21 @@ pub fn parse_codex_line(
             event_kind = EventKind::Usage;
             model = model.or_else(|| state.model.clone());
             if let Some((added, total)) = payload.and_then(|p| state.take_token_delta(p)) {
+                let count = |n| token_count(Some(n));
                 usage = Some(UsageRecord {
                     dedup_key: format!(
                         "codex:{ext_session}:tot:{}:{}:{}",
                         total.input, total.output, total.reasoning
                     ),
                     // why: Codex counts tokens read from and written to a cache as input too, other tools keep them apart
-                    input_tokens: added
-                        .input
-                        .saturating_sub(added.cached_input)
-                        .saturating_sub(added.cache_write)
-                        .max(0),
-                    output_tokens: added.output,
-                    cache_read_tokens: added.cached_input,
-                    cache_write_tokens: added.cache_write,
-                    reasoning_tokens: added.reasoning,
+                    input_tokens: (count(added.input)
+                        - count(added.cached_input)
+                        - count(added.cache_write))
+                    .max(0),
+                    output_tokens: count(added.output),
+                    cache_read_tokens: count(added.cached_input),
+                    cache_write_tokens: count(added.cache_write),
+                    reasoning_tokens: count(added.reasoning),
                 });
             }
         }
@@ -1122,26 +1116,26 @@ pub fn parse_pi_line(
     }
 
     let mut usage = msg.and_then(|m| m.get("usage")).and_then(|u| {
-        let input = u
-            .get("input")
-            .or_else(|| u.get("input_tokens"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let output = u
-            .get("output")
-            .or_else(|| u.get("output_tokens"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let cache_read = u
-            .get("cacheRead")
-            .or_else(|| u.get("cache_read_input_tokens"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let cache_write = u
-            .get("cacheWrite")
-            .or_else(|| u.get("cache_creation_input_tokens"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let input = token_count(
+            u.get("input")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(Value::as_i64),
+        );
+        let output = token_count(
+            u.get("output")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(Value::as_i64),
+        );
+        let cache_read = token_count(
+            u.get("cacheRead")
+                .or_else(|| u.get("cache_read_input_tokens"))
+                .and_then(Value::as_i64),
+        );
+        let cache_write = token_count(
+            u.get("cacheWrite")
+                .or_else(|| u.get("cache_creation_input_tokens"))
+                .and_then(Value::as_i64),
+        );
         if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
             return None;
         }
@@ -1191,42 +1185,37 @@ pub fn parse_pi_line(
 }
 
 pub(crate) fn extract_generic_usage(u: &Value, dedup_key: &str) -> Option<UsageRecord> {
-    let input = u
-        .get("input_tokens")
-        .or_else(|| u.get("inputTokens"))
-        .or_else(|| u.get("promptTokens"))
-        .or_else(|| u.get("prompt_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let output = u
-        .get("output_tokens")
-        .or_else(|| u.get("outputTokens"))
-        .or_else(|| u.get("completionTokens"))
-        .or_else(|| u.get("completion_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let cache_read = u
-        .get("cache_read_input_tokens")
-        .or_else(|| u.get("cacheReadInputTokens"))
-        .or_else(|| u.get("cachedTokens"))
-        .or_else(|| u.get("cached_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let cache_write = u
-        .get("cache_creation_input_tokens")
-        .or_else(|| u.get("cacheCreationInputTokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let reasoning = u
-        .get("reasoning_tokens")
-        .or_else(|| u.get("reasoningTokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
+    let input = token_count(
+        u.get("input_tokens")
+            .or_else(|| u.get("inputTokens"))
+            .or_else(|| u.get("promptTokens"))
+            .or_else(|| u.get("prompt_tokens"))
+            .and_then(Value::as_i64),
+    );
+    let output = token_count(
+        u.get("output_tokens")
+            .or_else(|| u.get("outputTokens"))
+            .or_else(|| u.get("completionTokens"))
+            .or_else(|| u.get("completion_tokens"))
+            .and_then(Value::as_i64),
+    );
+    let cache_read = token_count(
+        u.get("cache_read_input_tokens")
+            .or_else(|| u.get("cacheReadInputTokens"))
+            .or_else(|| u.get("cachedTokens"))
+            .or_else(|| u.get("cached_tokens"))
+            .and_then(Value::as_i64),
+    );
+    let cache_write = token_count(
+        u.get("cache_creation_input_tokens")
+            .or_else(|| u.get("cacheCreationInputTokens"))
+            .and_then(Value::as_i64),
+    );
+    let reasoning = token_count(
+        u.get("reasoning_tokens")
+            .or_else(|| u.get("reasoningTokens"))
+            .and_then(Value::as_i64),
+    );
     if [input, output, cache_read, cache_write, reasoning] == [0; 5] {
         return None;
     }
@@ -1423,18 +1412,19 @@ mod fuzz_tests {
         };
         used(&codex(json!({"input_tokens": LEAST, "output_tokens": 1})));
         let most = used(&codex(json!({"input_tokens": MOST, "output_tokens": 1})));
-        assert_eq!(most.unwrap().input_tokens, MOST);
+        assert_eq!(most.unwrap().input_tokens, 0);
         used(&codex(json!({
             "input_tokens": MOST, "cached_input_tokens": MOST, "cache_write_input_tokens": MOST,
         })));
 
-        let all = json!({"input_tokens": MOST, "output_tokens": MOST, "cached_tokens": MOST,
+        let all = json!({"input_tokens": MOST, "output_tokens": 5, "cached_tokens": MOST,
             "input_tokens_details": {"cached_tokens": MOST}});
         let line = json!({"role": "assistant", "content": "x", "usage": all});
         let mut generic = crate::json_lines::JsonLines::new("fuzz", None);
         generic.add_line(line.to_string().as_bytes());
         let usage = generic.take().1.remove(0).usage.unwrap();
-        assert_eq!((usage.input_tokens, usage.cache_read_tokens), (0, MOST));
+        assert_eq!((usage.input_tokens, usage.output_tokens), (0, 5));
+        assert_eq!(usage.cache_read_tokens, 0);
 
         let mut old = CodexRolloutState {
             old_form: Some(OldLog::default()),

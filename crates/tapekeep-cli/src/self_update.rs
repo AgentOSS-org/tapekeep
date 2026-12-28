@@ -25,8 +25,8 @@ use crate::{
     map_anyhow_error, outlive_ctrl_c,
 };
 
-const INSTALL_SH: &str = include_str!("../../../install/install.sh");
-const INSTALL_PS1: &str = include_str!("../../../install/install.ps1");
+const INSTALL_SH: &str = include_str!("../install/install.sh");
+const INSTALL_PS1: &str = include_str!("../install/install.ps1");
 const LAST_CHECK: &str = "last-update-check";
 const LAST_UPDATE: &str = "last-update";
 const LOCK: &str = "update.lock";

@@ -55,6 +55,15 @@ Follow the [agent guide](../AGENT_GUIDE.md) for setup. To start the MCP bridge o
 tapekeep mcp --url http://127.0.0.1:7620 --token "$TAPEKEEP_TOKEN"
 ```
 
+On a team server, an owner or admin makes the token in the console or with `tapekeepd token mint --scope <scope>`:
+
+| Scope | What the token can do |
+| --- | --- |
+| `ingest` | Send sessions. It cannot read anything. |
+| `read` | Read every session that the person may see: search, console data, MCP and exports. |
+| `mcp_read`, `export` | The same as `read`. The name only says what you made the token for. |
+| `admin` | The same as `read`. If the person is an owner or admin, the token can also make and revoke tokens and show the audit log. |
+
 The server also supports Streamable HTTP at `/mcp`. The tools are `search_traces`, `get_trace`, `top_failures`, `trace_stats`, `export_slice` and `send_feedback`. Feedback is off by default.
 
 ### Query the HTTP API

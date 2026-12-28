@@ -17,7 +17,7 @@ mod self_update {
     use tempfile::TempDir;
 
     const DAEMON: &str = include_str!("fake_tapekeepd.py");
-    const INSTALL_SH: &str = include_str!("../../../install/install.sh");
+    const INSTALL_SH: &str = include_str!("../install/install.sh");
     const OLD: &str = "v1.0.0-rc.1";
     const NEW: &str = "v1.0.0-rc.2";
     const NEXT: &str = "v1.0.0";

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use reqwest::Client;
 use serde_json::{Value, json};
 use tapekeep_auth::{AuthRateLimiter, HashParams, McpSessionSigner, PasswordHasher};
-use tapekeep_schema::{E_NOT_FOUND, E_PROTOCOL_MISMATCH, PROTOCOL_HEADER, PROTOCOL_VERSION};
+use tapekeep_schema::{
+    E_INVALID_INPUT, E_NOT_FOUND, E_PROTOCOL_MISMATCH, PROTOCOL_HEADER, PROTOCOL_VERSION,
+};
 use tapekeep_server::{AppState, build_router, seed_demo_archive};
 use tokio::net::TcpListener;
 
@@ -116,6 +118,79 @@ async fn parity_across_http_mcp_openapi_readyz_metrics_and_protocol_skew() {
             .unwrap_or("")
             .is_empty()
     );
+
+    let refused = [
+        ("/v1/ingest/batches", "", "{}", 422),
+        ("/v1/ingest/batches", "zstd", "{}", 422),
+        ("/v1/admin/tokens", "", "{}", 422),
+        ("/v1/admin/tokens", "", "not json", 400),
+        ("/mcp", "", "not json", 400),
+    ];
+    for (path, encoding, body, status) in refused {
+        let mut request = http.post(format!("{base}{path}")).bearer_auth(&token);
+        if !encoding.is_empty() {
+            request = request.header("Content-Encoding", encoding);
+        }
+        let answer = request
+            .header("Idempotency-Key", "example-1")
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_u16(), status, "{path} {body}");
+        assert!(
+            answer.headers().contains_key("x-tapekeep-protocol"),
+            "{path}"
+        );
+        let answer: Value = answer.json().await.unwrap();
+        assert_eq!(answer["error"]["code"], E_INVALID_INPUT, "{path} {body}");
+        for part in ["message", "hint"] {
+            let text = answer["error"][part].as_str().unwrap_or_default();
+            assert!(!text.is_empty(), "{path} {body}: no {part}");
+        }
+    }
+
+    for (scope, may_read) in [
+        ("ingest", false),
+        ("read", true),
+        ("mcp_read", true),
+        ("export", true),
+        ("admin", true),
+    ] {
+        let made: Value = http
+            .post(format!("{base}/v1/admin/tokens"))
+            .bearer_auth(&token)
+            .json(&json!({"actor_handle": "demo", "scope": scope}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let own = made["plaintext"].as_str().unwrap();
+        for path in ["/v1/sessions", "/v1/export?format=raw-bundle&limit=1"] {
+            let answer = http.get(format!("{base}{path}")).bearer_auth(own);
+            let status = answer.send().await.unwrap().status().as_u16();
+            assert_eq!(status, if may_read { 200 } else { 401 }, "{scope} {path}");
+        }
+        let answer = http
+            .post(format!("{base}/mcp"))
+            .bearer_auth(own)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        let status = answer.status().as_u16();
+        assert_eq!(status, if may_read { 200 } else { 403 }, "{scope}");
+        let answer: Value = answer.json().await.unwrap();
+        if may_read {
+            assert!(answer["result"]["tools"].is_array(), "{scope}: {answer}");
+        } else {
+            let hint = answer["error"]["hint"].as_str().unwrap();
+            assert!(hint.contains("--scope read"), "{hint}");
+        }
+    }
 
     let mcp_init = http
         .post(format!("{base}/mcp"))

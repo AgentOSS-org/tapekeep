@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use tapekeep_schema::{HarnessKind, blake3_hex};
+use tapekeep_schema::{HarnessKind, blake3_hex, token_count};
 
 use crate::otlp_border::{Border, History, Told, as_history, bursts_without_span};
 use crate::otlp_bursts::{Call, Waiting};
@@ -1298,7 +1298,9 @@ fn genai_usage(record: &Record<'_>) -> Value {
 
 fn usage(input: i64, output: i64, read: i64, written: i64, reasoning: i64) -> Value {
     // why: the standard counts cached tokens as input too; a smaller input was sent without them
-    let cached = read.saturating_add(written);
+    let [input, output, read, written, reasoning] =
+        [input, output, read, written, reasoning].map(|n| token_count(Some(n)));
+    let cached = read + written;
     let input = if cached <= input {
         input - cached
     } else {

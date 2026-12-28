@@ -8,7 +8,7 @@ categories.workspace = true
 keywords.workspace = true
 readme.workspace = true
 homepage.workspace = true
-description.workspace = true
+description = "Data types shared by the Tapekeep programs. Internal part of Tapekeep: the API can change in any release. To use Tapekeep, install tapekeep-cli."
 
 [dependencies]
 blake3 = "1.8.9"

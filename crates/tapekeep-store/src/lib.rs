@@ -10,9 +10,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tapekeep_auth::{OperatorRole, TokenScope};
 use tapekeep_schema::{
-    BatchEnvelope, EventKind, EventRecord, HarnessKind, IngestAck, MAX_BATCH_BYTES, SchemaError,
-    SessionLink, SessionUpsert, ToolCallRecord, ToolStatus, UsageRecord, Visibility, sha256_bytes,
-    zstd_decompress_with_dict_bounded,
+    BatchEnvelope, EventKind, EventRecord, HarnessKind, IngestAck, MAX_BATCH_BYTES,
+    MOST_TOKENS_OF_A_REPLY, SchemaError, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
+    UsageRecord, Visibility, sha256_bytes, token_count, zstd_decompress_with_dict_bounded,
 };
 use thiserror::Error;
 
@@ -1353,6 +1353,9 @@ fn usage_increase(stored: [i64; 5], u: &UsageRecord) -> [i64; 5] {
     std::array::from_fn(|i| new[i].saturating_sub(stored[i]).max(0))
 }
 
+// why: a few false numbers can add up to more than a column holds, and then nobody can read the archive any more
+const MOST_HIDDEN_IN_AN_EVENT: u64 = 1_000_000_000;
+
 fn usage_values(u: &UsageRecord) -> [i64; 5] {
     [
         u.input_tokens,
@@ -1361,6 +1364,42 @@ fn usage_values(u: &UsageRecord) -> [i64; 5] {
         u.cache_write_tokens,
         u.reasoning_tokens,
     ]
+    .map(|n| token_count(Some(n)))
+}
+
+fn hidden_in(ev: &EventRecord) -> i64 {
+    ev.redaction_count.min(MOST_HIDDEN_IN_AN_EVENT) as i64
+}
+
+const TOKEN_COLUMNS: [&str; 5] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+];
+
+fn has_false_tokens_sql() -> String {
+    let too_many = |c| format!("{c} < 0 OR {c} / {MOST_TOKENS_OF_A_REPLY} > event_count");
+    format!("({})", TOKEN_COLUMNS.map(too_many).join(" OR "))
+}
+
+fn repair_false_tokens_sql() -> String {
+    let is_false = has_false_tokens_sql();
+    let true_number = |c| {
+        format!("{c} = CASE WHEN {c} BETWEEN 0 AND {MOST_TOKENS_OF_A_REPLY} THEN {c} ELSE 0 END")
+    };
+    let sum = |c| format!("CAST(COALESCE(SUM({c}), 0) AS BIGINT)");
+    format!(
+        "UPDATE usage_tokens SET {}
+         WHERE session_uid IN (SELECT session_uid FROM sessions WHERE {is_false});
+         UPDATE sessions SET ({}) = (
+             SELECT {} FROM usage_tokens u WHERE u.session_uid = sessions.session_uid)
+         WHERE {is_false};",
+        TOKEN_COLUMNS.map(true_number).join(", "),
+        TOKEN_COLUMNS.join(", "),
+        TOKEN_COLUMNS.map(sum).join(", "),
+    )
 }
 
 fn name_results_sql(session_uid: &str, call_id: &str, name: &str) -> String {
@@ -1433,7 +1472,7 @@ fn event_copy(
         parent,
         seq: ev.seq_num,
         occurred_at: occurred_at.to_string(),
-        redactions: ev.redaction_count as i64,
+        redactions: hidden_in(ev),
     }
 }
 
