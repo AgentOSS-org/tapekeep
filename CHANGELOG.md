@@ -17,6 +17,13 @@ All notable changes to Tapekeep are documented in this file. Format follows
 ### Fixed
 
 - Repeated OpenTelemetry messages and reused tool-call IDs are indexed instead of rescanned linearly, keeping large sessions fast.
+- `tapekeepd restore` can be undone. Every restore keeps the archive it replaces in a new file, `<archive>.pre-restore-<time>.bak`, and never overwrites an earlier one. Before, restoring from that safety copy destroyed it.
+- The safety copy that `tapekeepd restore` makes also has the newest chats after a crash. If the copy cannot be made, nothing is restored.
+- `tapekeepd restore` refuses while a server runs on that archive, and a server that starts during a restore waits a moment or refuses. Before, chats uploaded afterwards were lost.
+- `tapekeepd restore` refuses an empty file, a database that is not a Tapekeep backup, and a backup from a newer Tapekeep. Before, it replaced the archive with them.
+- `tapekeepd backup` refuses to write over the archive itself. Before, this could damage the archive of a running server.
+- Opening an archive no longer makes a folder private that was there before. Only a folder that Tapekeep creates gets mode `0700`.
+- `tapekeepd compact` stops with an error when another program holds the archive, and shows how much space it really saved.
 - Switching OpenTelemetry receiver settings holds the waiting-message lock across the flush and swap, so messages arriving during a change cannot land on the wrong server.
 - `tapekeep uninstall` takes this install's `tapekeep` entry out of the config of every MCP client that `tapekeep mcp config --write` changed, and `--dry-run` lists it. Other entries and your later edits stay, and the backup from before Tapekeep is named.
 - `tapekeep up --background` and `tapekeep service install --enable` report `E_SERVICE_UNAVAILABLE` and exit with 1 if the background service cannot start. Before, it was `E_INVALID_INPUT` with exit code 2.

@@ -456,12 +456,59 @@ fn remove_unfinished_copy(dest: &Path) {
     let _ = std::fs::remove_file(tmp);
 }
 
+fn resolved(path: &Path) -> PathBuf {
+    if let Ok(path) = std::fs::canonicalize(path) {
+        return path;
+    }
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+    match (
+        std::fs::canonicalize(folder.unwrap_or(Path::new("."))),
+        path.file_name(),
+    ) {
+        (Ok(folder), Some(name)) => folder.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b))
+            && (a.dev(), a.ino()) == (b.dev(), b.ino())
+        {
+            return true;
+        }
+    }
+    resolved(a) == resolved(b)
+}
+
+fn refuse_own_files(conn: &Connection, dest: &Path) -> Result<(), StoreError> {
+    let Some(db) = conn.path().filter(|p| !p.is_empty()).map(Path::new) else {
+        return Ok(());
+    };
+    // why: the unfinished copy is deleted before it is written, so it must not be the archive either
+    for target in [dest, unfinished_copy(dest).as_path()] {
+        for suffix in ["", "-wal", "-shm"] {
+            if is_same_file(target, &beside(db, suffix)) {
+                return Err(StoreError::Conflict(format!(
+                    "a copy at {} would overwrite the archive {} itself. Nothing was changed. Choose another file.",
+                    dest.display(),
+                    db.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn vacuum_into_file(conn: &Connection, dest: &Path) -> Result<(), StoreError> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
         let _ = std::fs::create_dir_all(parent);
     }
+    refuse_own_files(conn, dest)?;
     let tmp = unfinished_copy(dest);
     remove_unfinished_copy(dest);
     #[cfg(unix)]
@@ -497,6 +544,121 @@ fn vacuum_into_file(conn: &Connection, dest: &Path) -> Result<(), StoreError> {
         let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+// why: a folder that was there before may be shared, so only a new one becomes private
+fn create_private_folder_for(path: &Path) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+fn check_is_backup(conn: &Connection, src: &Path) -> Result<(), StoreError> {
+    let refuse = |why: &str| {
+        StoreError::Conflict(format!(
+            "{} cannot be restored: {why}. Nothing was changed.",
+            src.display()
+        ))
+    };
+    let unreadable = |e: rusqlite::Error| refuse(&format!("it cannot be read as a database ({e})"));
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(unreadable)?;
+    if integrity != "ok" {
+        return Err(refuse(&format!("it is damaged ({integrity})")));
+    }
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name IN ('teams', 'sessions', 'events', 'operators')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(unreadable)?;
+    let version = sqlite_version(conn)?;
+    if tables != 4 || version < 1 {
+        return Err(refuse("it is not a Tapekeep backup"));
+    }
+    if version > CURRENT_SQLITE_SCHEMA_VERSION {
+        return Err(refuse(
+            "a newer Tapekeep made it. Update Tapekeep first, then restore it",
+        ));
+    }
+    Ok(())
+}
+
+fn reserve_safety_copy(db_path: &Path, now: DateTime<Utc>) -> Result<PathBuf, StoreError> {
+    let time = now.format("%Y%m%dT%H%M%SZ");
+    let mut count = 1u32;
+    loop {
+        let copy = match count {
+            1 => beside(db_path, &format!(".pre-restore-{time}.bak")),
+            _ => beside(db_path, &format!(".pre-restore-{time}-{count}.bak")),
+        };
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&copy);
+        match made {
+            Ok(_) => return Ok(copy),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => count += 1,
+            Err(e) => {
+                return Err(StoreError::Conflict(format!(
+                    "could not create the safety copy {}: {e}. Nothing was restored.",
+                    copy.display()
+                )));
+            }
+        }
+    }
+}
+
+fn save_before_restore(db_path: &Path) -> Result<Option<PathBuf>, StoreError> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let copy = reserve_safety_copy(db_path, Utc::now())?;
+    // why: the newest chats may be only in the -wal file, and SQLite reads that one too
+    let saved = Connection::open(db_path)
+        .map_err(StoreError::from)
+        .and_then(|conn| vacuum_into_file(&conn, &copy));
+    if let Err(e) = saved {
+        remove_unfinished_copy(&copy);
+        let _ = std::fs::remove_file(&copy);
+        return Err(StoreError::Conflict(format!(
+            "could not make a safety copy of {db}, so nothing was restored: {e}. If that archive is damaged, move it to another folder together with {db}-wal and {db}-shm, then restore again.",
+            db = db_path.display()
+        )));
+    }
+    Ok(Some(copy))
+}
+
+fn swap_in(restored: &Path, db_path: &Path) -> Result<(), StoreError> {
+    // why: SQLite would play a leftover log of the old archive into the restored one
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let old = beside(db_path, suffix);
+        if let Err(e) = std::fs::remove_file(&old)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(StoreError::Conflict(format!(
+                "could not remove {}, so nothing was restored: {e}",
+                old.display()
+            )));
+        }
+    }
+    std::fs::rename(restored, db_path).map_err(|e| {
+        StoreError::Conflict(format!(
+            "could not put the backup in the place of {}: {e}",
+            db_path.display()
+        ))
+    })
 }
 
 const MAX_READERS: usize = 4;
@@ -541,16 +703,7 @@ impl std::fmt::Debug for SqliteStore {
 
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
+        create_private_folder_for(path);
         let conn = Connection::open(path)?;
         #[cfg(unix)]
         {
@@ -595,52 +748,27 @@ impl SqliteStore {
                 src.display()
             )));
         }
-        let check_conn = Connection::open_with_flags(
-            src,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let integrity: String = check_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        if integrity != "ok" {
+        if std::fs::metadata(src).is_ok_and(|m| m.len() == 0) {
             return Err(StoreError::Conflict(format!(
-                "backup integrity_check failed: {integrity}"
+                "{} cannot be restored: the file is empty. Nothing was changed.",
+                src.display()
             )));
         }
-        drop(check_conn);
-
-        if let Some(parent) = db_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
+        let tmp = beside(db_path, &format!(".restore-{}.tmp", new_ulid()));
+        let restored = open_reader(src)
+            .and_then(|source| {
+                check_is_backup(&source, src)?;
+                create_private_folder_for(db_path);
+                // why: the source is read whole before anything is written that could be the source itself
+                vacuum_into_file(&source, &tmp)
+            })
+            .and_then(|()| save_before_restore(db_path))
+            .and_then(|copy| swap_in(&tmp, db_path).map(|()| copy));
+        if restored.is_err() {
+            remove_unfinished_copy(&tmp);
+            let _ = std::fs::remove_file(&tmp);
         }
-
-        let prev_bak = if db_path.is_file() {
-            let bak = std::path::PathBuf::from(format!("{}.pre-restore.bak", db_path.display()));
-            std::fs::copy(db_path, &bak).map_err(|e| {
-                StoreError::Postgres(format!("copy pre-restore snapshot failed: {e}"))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600));
-            }
-            Some(bak)
-        } else {
-            None
-        };
-
-        let tmp = db_path.with_extension("restore.tmp");
-        std::fs::copy(src, &tmp)
-            .map_err(|e| StoreError::Postgres(format!("copy restore source failed: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
-        std::fs::rename(&tmp, db_path)
-            .map_err(|e| StoreError::Postgres(format!("atomic restore swap failed: {e}")))?;
-        Ok(prev_bak)
+        restored
     }
 
     async fn run_blocking<T, F>(&self, f: F) -> Result<T, StoreError>
@@ -2888,21 +3016,12 @@ impl ArchiveStore for SqliteStore {
     }
 
     async fn compact(&self) -> Result<CompactReport, StoreError> {
-        let db_path = self.db_path.clone();
         self.run_blocking(move |conn| {
-            let measure_storage = |c: &Connection| -> u64 {
-                if let Some(ref p) = db_path
-                    && let Ok(meta) = std::fs::metadata(p)
-                {
-                    return meta.len();
-                }
-                let pages: i64 = c
-                    .query_row("PRAGMA page_count", [], |r| r.get(0))
-                    .unwrap_or(0);
-                let page_sz: i64 = c
-                    .query_row("PRAGMA page_size", [], |r| r.get(0))
-                    .unwrap_or(4096);
-                pages.saturating_mul(page_sz).max(0).cast_unsigned()
+            // why: right after VACUUM the file can still have its old size, while SQLite knows the new one
+            let measure_storage = |c: &Connection| -> Result<u64, StoreError> {
+                let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+                let page_size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+                Ok(pages.saturating_mul(page_size).max(0).cast_unsigned())
             };
             let raw_bytes_before: u64 = conn
                 .query_row(
@@ -2912,7 +3031,7 @@ impl ArchiveStore for SqliteStore {
                 )?
                 .max(0)
                 .cast_unsigned();
-            let storage_bytes_before = measure_storage(conn);
+            let storage_bytes_before = measure_storage(conn)?;
 
             let mut rows_scanned = 0u64;
             let mut rows_recompressed = 0u64;
@@ -2966,8 +3085,10 @@ impl ArchiveStore for SqliteStore {
                 }
             }
 
-            let _ = conn.execute("INSERT INTO events_fts(events_fts) VALUES('optimize')", []);
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+            conn.execute("INSERT INTO events_fts(events_fts) VALUES('optimize')", [])?;
+            conn.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
 
             let raw_bytes_after: u64 = conn
                 .query_row(
@@ -2977,7 +3098,7 @@ impl ArchiveStore for SqliteStore {
                 )?
                 .max(0)
                 .cast_unsigned();
-            let storage_bytes_after = measure_storage(conn);
+            let storage_bytes_after = measure_storage(conn)?;
 
             Ok(CompactReport {
                 backend: "sqlite-wal".into(),
@@ -2991,6 +3112,14 @@ impl ArchiveStore for SqliteStore {
             })
         })
         .await
+        .map_err(|e| match e {
+            StoreError::Sqlite(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                StoreError::Conflict("another program was writing to the archive, so compacting did not finish. No chats were lost. Stop tapekeepd, then try again.".into())
+            }
+            e => e,
+        })
     }
 }
 
@@ -3880,6 +4009,273 @@ mod tests {
         let reopened = SqliteStore::open(&db_path).unwrap();
         let teams = reopened.list_teams().await.unwrap();
         assert!(teams.iter().any(|t| t.team_id == team.team_id));
+    }
+
+    async fn archive_with_teams(path: &Path, slugs: &[&str]) -> SqliteStore {
+        let store = SqliteStore::open(path).unwrap();
+        for slug in slugs {
+            store
+                .ensure_team(slug, slug, Visibility::Team)
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    fn slugs_in(path: &Path) -> Vec<String> {
+        let conn = open_reader(path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT slug FROM teams ORDER BY slug")
+            .unwrap();
+        let slugs = stmt.query_map([], |r| r.get(0)).unwrap();
+        slugs.map(Result::unwrap).collect()
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            // why: SQLite makes these beside any archive that is only read
+            .filter(|name| !name.ends_with("-wal") && !name.ends_with("-shm"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_restore_can_be_undone_and_keeps_every_safety_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let old = dir.path().join("old.db");
+        let store = archive_with_teams(&db, &["one"]).await;
+        store.backup_to(&old).unwrap();
+        store
+            .ensure_team("two", "two", Visibility::Team)
+            .await
+            .unwrap();
+        drop(store);
+
+        let first = SqliteStore::restore_from(&db, &old).unwrap().unwrap();
+        assert_eq!(slugs_in(&db), ["one"]);
+        assert_eq!(slugs_in(&first), ["one", "two"]);
+
+        let second = SqliteStore::restore_from(&db, &first).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(slugs_in(&db), ["one", "two"]);
+        assert_eq!(slugs_in(&first), ["one", "two"]);
+        assert_eq!(slugs_in(&second), ["one"]);
+
+        let third = SqliteStore::restore_from(&db, &old).unwrap().unwrap();
+        assert_eq!(slugs_in(&first), ["one", "two"]);
+        assert_eq!(slugs_in(&second), ["one"]);
+        assert_eq!(slugs_in(&third), ["one", "two"]);
+        assert!(!files_in(dir.path()).iter().any(|f| f.ends_with(".tmp")));
+        #[cfg(unix)]
+        for file in [&db, &first, &second, &third] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn two_safety_copies_in_one_second_get_different_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        for _ in 0..3 {
+            reserve_safety_copy(&db, now).unwrap();
+        }
+        assert_eq!(
+            files_in(dir.path()),
+            [
+                "a.db.pre-restore-20270115T080000Z-2.bak",
+                "a.db.pre-restore-20270115T080000Z-3.bak",
+                "a.db.pre-restore-20270115T080000Z.bak",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_safety_copy_has_what_only_the_wal_file_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.db");
+        let live = dir.path().join("live.db");
+        let store = archive_with_teams(&live, &["one"]).await;
+        store.backup_to(&old).unwrap();
+        store
+            .run_blocking(|conn| {
+                Ok(conn.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;",
+                )?)
+            })
+            .await
+            .unwrap();
+        store
+            .ensure_team("newest", "newest", Visibility::Team)
+            .await
+            .unwrap();
+
+        // why: copied while the store is open, the files are as a killed server leaves them
+        let killed = dir.path().join("killed");
+        std::fs::create_dir(&killed).unwrap();
+        let db = killed.join("a.db");
+        std::fs::copy(&live, &db).unwrap();
+        let only_main = killed.join("main.db");
+        std::fs::copy(&live, &only_main).unwrap();
+        assert_eq!(slugs_in(&only_main), ["one"]);
+        std::fs::copy(beside(&live, "-wal"), beside(&db, "-wal")).unwrap();
+        drop(store);
+
+        let copy = SqliteStore::restore_from(&db, &old).unwrap().unwrap();
+        assert_eq!(slugs_in(&copy), ["newest", "one"]);
+        assert_eq!(slugs_in(&db), ["one"]);
+    }
+
+    #[tokio::test]
+    async fn without_a_safety_copy_nothing_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.db");
+        drop(archive_with_teams(&old, &["one"]).await);
+        let db = dir.path().join("a.db");
+        let damaged = b"this is not a database at all".repeat(100);
+        std::fs::write(&db, &damaged).unwrap();
+        let before = files_in(dir.path());
+
+        let said = SqliteStore::restore_from(&db, &old)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("nothing was restored"), "{said}");
+        assert_eq!(std::fs::read(&db).unwrap(), damaged);
+        assert_eq!(files_in(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn only_a_tapekeep_backup_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        drop(archive_with_teams(&db, &["one"]).await);
+
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let text = dir.path().join("text.db");
+        std::fs::write(&text, b"not a database, only text".repeat(100)).unwrap();
+        let foreign = dir.path().join("foreign.db");
+        Connection::open(&foreign)
+            .unwrap()
+            .execute_batch("CREATE TABLE z (a); PRAGMA user_version = 1;")
+            .unwrap();
+        let with_version = |name: &str, version: i64| {
+            let path = dir.path().join(name);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SQLITE_SCHEMA_DDL).unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            path
+        };
+        let unversioned = with_version("unversioned.db", 0);
+        let newer = with_version("newer.db", CURRENT_SQLITE_SCHEMA_VERSION + 1);
+        let before = files_in(dir.path());
+
+        for (src, why) in [
+            (&empty, "the file is empty"),
+            (&text, "cannot be read as a database"),
+            (&foreign, "not a Tapekeep backup"),
+            (&unversioned, "not a Tapekeep backup"),
+            (&newer, "a newer Tapekeep made it"),
+        ] {
+            let said = SqliteStore::restore_from(&db, src).unwrap_err().to_string();
+            assert!(said.contains(why), "{said}");
+            assert_eq!(files_in(dir.path()), before);
+            assert_eq!(slugs_in(&db), ["one"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backup_never_overwrites_its_own_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let store = archive_with_teams(&db, &["one"]).await;
+        let mut own = vec![db.clone(), beside(&db, "-wal"), beside(&db, "-shm")];
+        own.push(dir.path().join("new").join("..").join("a.db"));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.db");
+            std::os::unix::fs::symlink(&db, &link).unwrap();
+            let hard_link = dir.path().join("hard-link.db");
+            std::fs::hard_link(&db, &hard_link).unwrap();
+            own.extend([link, hard_link]);
+        }
+        for dest in &own {
+            let said = store.backup_to(dest).unwrap_err().to_string();
+            assert!(said.contains("would overwrite the archive"), "{said}");
+        }
+        store
+            .ensure_team("two", "two", Visibility::Team)
+            .await
+            .unwrap();
+        assert!(store.diagnostics().await.unwrap().integrity_ok);
+
+        let copy = dir.path().join("copy.db");
+        store.backup_to(&copy).unwrap();
+        store.backup_to(&copy).unwrap();
+        assert_eq!(slugs_in(&copy), ["one", "two"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_new_folder_becomes_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = shared.join("a.db");
+        for _ in 0..2 {
+            drop(SqliteStore::open(&db).unwrap());
+            assert_eq!((mode(&shared), mode(&db)), (0o755, 0o600));
+        }
+
+        let opened = dir.path().join("opened");
+        drop(SqliteStore::open(&opened.join("a.db")).unwrap());
+        assert_eq!(mode(&opened), 0o700);
+
+        let restored = dir.path().join("restored");
+        SqliteStore::restore_from(&restored.join("a.db"), &db).unwrap();
+        assert_eq!(mode(&restored), 0o700);
+    }
+
+    #[tokio::test]
+    async fn compact_tells_what_it_saved_and_that_it_could_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let store = archive_with_teams(&db, &["one"]).await;
+        store
+            .run_blocking(|conn| {
+                conn.busy_timeout(std::time::Duration::from_millis(10))?;
+                Ok(conn.execute_batch(
+                    "CREATE TABLE junk (a);
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+                     INSERT INTO junk SELECT zeroblob(4000) FROM n;
+                     DROP TABLE junk;",
+                )?)
+            })
+            .await
+            .unwrap();
+
+        let other = Connection::open(&db).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let said = store.compact().await.unwrap_err().to_string();
+        assert!(said.contains("did not finish"), "{said}");
+        other.execute_batch("ROLLBACK").unwrap();
+        drop(other);
+
+        let report = store.compact().await.unwrap();
+        assert!(report.storage_bytes_before > report.storage_bytes_after + 1_000_000);
+        assert_eq!(
+            report.storage_bytes_after,
+            std::fs::metadata(&db).unwrap().len()
+        );
     }
 
     fn archive_of_version_1(dir: &Path) -> PathBuf {

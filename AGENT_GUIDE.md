@@ -84,6 +84,8 @@ to `stderr` and never corrupt `stdout`.
   tapekeepd --db ./tapekeepd.db backup ./tapekeepd-backup.db
   tapekeepd --db ./tapekeepd.db restore ./tapekeepd-backup.db
   ```
+  Stop the server before a restore. The archive it replaces is kept as
+  `<db>.pre-restore-<time>.bak`; restore that file to undo it.
 - Update to the newest signed release and restart what was running (`--check`
   only looks; `--auto on|off` for the background service, off by default):
   ```sh
