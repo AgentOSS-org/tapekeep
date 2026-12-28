@@ -13,6 +13,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 ### Fixed
 
 - Sign-in tries over IPv6 are counted per `/64` block, so rotating addresses within one block no longer gets past the per-address limit.
+- Repeated OpenTelemetry messages and reused tool-call IDs are indexed instead of rescanned linearly, keeping large sessions fast.
 
 ## [1.0.4] - 2026-12-28
 
