@@ -86,6 +86,7 @@ mod batch_limits {
             tokens_css: render_tokens_css(),
             trusted_proxies: Vec::new(),
             public_url: None,
+            mcp_oauth: Default::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

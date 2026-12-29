@@ -48,6 +48,7 @@ async fn spawn_test_server(store: Arc<dyn ArchiveStore>) -> (String, McpSessionS
         tokens_css: render_tokens_css(),
         trusted_proxies: Vec::new(),
         public_url: None,
+        mcp_oauth: Default::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

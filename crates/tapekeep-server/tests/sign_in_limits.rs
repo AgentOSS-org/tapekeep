@@ -49,6 +49,7 @@ impl Server {
             tokens_css: String::new(),
             trusted_proxies: vec!["127.0.0.1".into()],
             public_url: None,
+            mcp_oauth: Default::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/login", listener.local_addr().unwrap());

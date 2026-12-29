@@ -6,6 +6,10 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+### New
+
+- Claude Code and other MCP clients can connect to `/mcp` with a browser sign-in instead of a pasted token: `claude mcp add --transport http tapekeep http://127.0.0.1:7620/mcp`. You sign in on a Tapekeep page and approve the app. It gets its own `mcp_read` token, which an owner or admin can revoke. The audit log records it as `oauth.token_issued`.
+
 ### Privacy
 
 - On Unix, `tapekeep export --out`, `tapekeepd doctor --out` and local status files are written owner-only (`0600`), and `tapekeepd backup --help` notes that backups contain operator password hashes and token hashes.

@@ -381,6 +381,7 @@ async fn main() -> Result<()> {
             tokens_css: render_tokens_css(),
             trusted_proxies: Vec::new(),
             public_url: None,
+            mcp_oauth: Default::default(),
         };
         let app = build_router(state);
         let listener = TcpListener::bind(listen).await?;
@@ -468,6 +469,7 @@ async fn main() -> Result<()> {
                 tokens_css: render_tokens_css(),
                 trusted_proxies,
                 public_url,
+                mcp_oauth: Default::default(),
             };
             let app = build_router(state);
             let listener = TcpListener::bind(listen).await?;
