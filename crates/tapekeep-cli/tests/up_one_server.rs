@@ -443,7 +443,7 @@ esac
                 "{}",
                 text(&refused)
             );
-            assert_eq!(home.serving(), []);
+            assert_eq!(home.serving(), [0_u16; 0]);
 
             let shown = home.up_on(new, &[]);
             assert!(!shown.contains("Moved"), "{shown}");
@@ -653,7 +653,7 @@ esac
         home.up_on(old, &[]);
         assert_eq!(home.serving(), [old]);
         text_of_success(&home.run(&["down"]));
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
         drop(listen(old));
     }
 
@@ -669,7 +669,7 @@ esac
             "{}",
             text(&out)
         );
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
         fs::remove_file(home.path("no-server-file")).unwrap();
         home.up_on(port, &[]);
         assert_eq!(home.serving(), [port]);
@@ -729,7 +729,7 @@ esac
             text(&out)
         );
         text_of_success(&home.run(&["down"]));
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
     }
 
     #[test]
@@ -941,7 +941,7 @@ esac
             home.up_on(home.ports[0], more);
             let shown = text_of_success(&home.run(&["down"]));
             assert_eq!(shown.contains("at your next login"), is_service, "{shown}");
-            assert_eq!(home.serving(), []);
+            assert_eq!(home.serving(), [0_u16; 0]);
         }
     }
 
@@ -1077,7 +1077,7 @@ esac
         let nowhere = home.path("empty");
         let out = home.command(&["down"]).env("PATH", nowhere).output();
         text_of_success(&out.unwrap());
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
     }
 
     #[test]
