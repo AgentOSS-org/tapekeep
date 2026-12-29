@@ -71,6 +71,7 @@ mod up_ctrl_c {
             .env("USER", "tester")
             .env("PATH", "/usr/bin:/bin")
             .stdout(Stdio::piped())
+            .stderr(fs::File::create(home.path().join("said")).unwrap())
             .process_group(0)
             .spawn()
             .unwrap();
@@ -79,6 +80,8 @@ mod up_ctrl_c {
 
         assert!(signal(&["-INT", "--", &format!("-{}", up.id())]));
         assert!(up.wait().unwrap().success());
+        let said = fs::read_to_string(home.path().join("said")).unwrap();
+        assert!(said.contains("Run `tapekeep down` to stop it."), "{said}");
 
         let server = fs::read_to_string(&pid_file).unwrap();
         let still_running = signal(&["-0", server.trim()]);

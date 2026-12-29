@@ -50,7 +50,7 @@ use collect::{
 use http_body_util::BodyExt;
 use joining::{OldArchive, command_to_leave, may_leave_team, usual_archive, what_goes_to};
 use local_server::{
-    DEFAULT_PORT, INSTALL, Places, ServiceStart, Start, UP, moved, needs_enable_to_move,
+    DEFAULT_PORT, INSTALL, Places, ServiceStart, Start, UP, moved, needs_enable_to_move, restarted,
     service_starts, stop_server_of,
 };
 use mcp_config::{McpClient, McpEntry, TokenSource, Written, same_server};
@@ -73,7 +73,7 @@ use tapekeep_harnesses::{
 use tapekeep_redact::{
     REDACTOR_VERSION, RedactionPolicy, Redactor, TraceIgnore, load_or_create_placeholder_key,
 };
-use tapekeep_schema::own_server::STARTED_BY;
+use tapekeep_schema::own_server::{STARTED_BY, StartedBy};
 use tapekeep_schema::{
     ApiErrorEnvelope, DAMAGED_ENTRIES_HEADER, E_AUTH_REQUIRED, E_DAMAGED_ENTRIES,
     E_FEEDBACK_DISABLED, E_FORBIDDEN, E_INTERNAL, E_INVALID_INPUT, E_NOT_FOUND,
@@ -1273,24 +1273,36 @@ fn save_config(config_dir: &Path, cfg: &ClientConfig) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn broken_policy(path: &Path, why: &dyn std::fmt::Display) -> CliError {
+    CliError::new(
+        E_INVALID_INPUT,
+        format!(
+            "cannot use {}: {}",
+            path.display(),
+            why.to_string().trim_end()
+        ),
+        "Correct the file, then run the same command again. Nothing is collected with a broken redaction rule.",
+    )
+}
+
 fn load_redactor_with_mode(
     config_dir: &Path,
     state_dir: &Path,
     read_only: bool,
-) -> Result<Redactor> {
+) -> std::result::Result<Redactor, CliError> {
     let policy_path = config_dir.join("redact.toml");
     let policy = if policy_path.exists() {
-        let raw = fs::read_to_string(&policy_path)
-            .with_context(|| format!("read {}", policy_path.display()))?;
-        RedactionPolicy::from_toml_str(&raw)?
+        let raw = fs::read_to_string(&policy_path).map_err(|e| broken_policy(&policy_path, &e))?;
+        RedactionPolicy::from_toml_str(&raw).map_err(|e| broken_policy(&policy_path, &e))?
     } else {
         RedactionPolicy::default()
     };
     let key_path = state_dir.join("redact-placeholder.key");
     let key = if read_only {
         if key_path.exists() {
-            let bytes =
-                fs::read(&key_path).with_context(|| format!("read {}", key_path.display()))?;
+            let bytes = fs::read(&key_path)
+                .with_context(|| format!("read {}", key_path.display()))
+                .map_err(map_anyhow_error)?;
             if bytes.len() == 32 {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&bytes);
@@ -1302,13 +1314,14 @@ fn load_redactor_with_mode(
             [0x5au8; 32]
         }
     } else {
-        load_or_create_placeholder_key(&key_path)?
+        load_or_create_placeholder_key(&key_path).map_err(map_anyhow_error)?
     };
-    tapekeep_harnesses::parsers::set_preview_redactor(Redactor::compile(&policy, key)?);
-    Ok(Redactor::compile(&policy, key)?)
+    let compile = || Redactor::compile(&policy, key).map_err(|e| broken_policy(&policy_path, &e));
+    tapekeep_harnesses::parsers::set_preview_redactor(compile()?);
+    compile()
 }
 
-fn load_redactor(config_dir: &Path, state_dir: &Path) -> Result<Redactor> {
+fn load_redactor(config_dir: &Path, state_dir: &Path) -> std::result::Result<Redactor, CliError> {
     load_redactor_with_mode(config_dir, state_dir, false)
 }
 
@@ -1691,8 +1704,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             expiring_within_days,
             claude_retention_days,
         } => {
-            let redactor =
-                load_redactor_with_mode(&config_dir, &state_dir, true).map_err(map_anyhow_error)?;
+            let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)?;
             let global_ignore = load_global_traceignore(&config_dir).map_err(map_anyhow_error)?;
             let saved = load_config(&config_dir).unwrap_or_default();
             let dcfg = build_discovery_config(
@@ -2082,7 +2094,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             }
             explain_namespace(&before, &cfg);
 
-            let redactor = load_redactor(&config_dir, &state_dir).map_err(map_anyhow_error)?;
+            let redactor = load_redactor(&config_dir, &state_dir)?;
             let collecting = Collecting {
                 state_dir: &state_dir,
                 redactor: &redactor,
@@ -2376,8 +2388,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     None => None,
                 };
                 let remote_token = cli.token.or(cfg.read_token).or(cfg.token);
-                let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)
-                    .map_err(map_anyhow_error)?;
+                let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)?;
                 let http = build_pinned_client().map_err(map_anyhow_error)?;
                 let fb_url = cfg
                     .feedback_url
@@ -2479,8 +2490,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                         "Run `tapekeep feedback send --summary \"...\" --dry-run` to inspect the redacted payload, then opt in with `tapekeep feedback enable` or pass `--send`.",
                     ));
                 }
-                let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)
-                    .map_err(map_anyhow_error)?;
+                let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)?;
                 let payload =
                     build_redacted_feedback(&redactor, cat, &summary, &repro, error_code, "")?;
                 if dry_run {
@@ -3554,9 +3564,13 @@ async fn run_legacy_commands(
                 saved_url: saved_url.as_deref(),
                 command: UP,
             };
-            let use_service = background || places.starts_elsewhere_at_login(port);
+            let mut use_service = background || places.starts_elsewhere_at_login(port);
             if let Some(old) = places.move_to(&http, port).await? {
                 first_run::tell(&moved(old, port));
+            }
+            let outdated = places.stop_outdated(&http, port, &daemon_bin).await?;
+            if outdated == Some(StartedBy::Service) && places.starts_at_login() {
+                use_service = true;
             }
             if use_service {
                 places.hand_over_to_service(&http).await;
@@ -3615,6 +3629,9 @@ async fn run_legacy_commands(
                     port,
                 };
                 spawned_pid = Some(start.run(&http).await?);
+            }
+            if let Some(started_by) = outdated {
+                first_run::tell(restarted(started_by));
             }
             drop(only_up);
             let page = format!("{local_url}/login");
@@ -3815,7 +3832,7 @@ async fn run_legacy_commands(
                     )
                     .await?;
                 eprintln!(
-                    "tapekeep up: watcher stopped cleanly (tapekeepd still serving at {local_url})"
+                    "tapekeep up: watcher stopped cleanly (tapekeepd still serving at {local_url}). Run `tapekeep down` to stop it."
                 );
             }
             if let Some((_, serving)) = otlp_task {

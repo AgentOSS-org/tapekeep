@@ -37,6 +37,10 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ### Fixed
 
+- `tapekeep up` restarts its server when it finds another version of `tapekeepd` running, and says so. Before, the old server went on after an update, without the new version's fixes. If you started `tapekeepd` yourself, its options no longer apply after that.
+- A `redact.toml` that cannot be used stops with `E_INVALID_INPUT` and exit code 2, and the message names the file and the reason. Before, it could ask for a valid server URL.
+- After Ctrl+C, `tapekeep up` says that `tapekeep down` stops the server.
+- The page "This server does not know the app" names the command that helps in Claude Code, `claude mcp logout <name>`.
 - The MCP endpoint and `tapekeep mcp` take batches of up to 50 messages. The endpoint answers notifications with 202 and no body, and refuses messages without `"jsonrpc": "2.0"`.
 - `tapekeep login --json` and `tapekeep ingest --json` print JSON.
 - Unknown addresses, wrong HTTP methods and incomplete sign-in forms get the same JSON error as everything else.

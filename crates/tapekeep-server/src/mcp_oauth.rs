@@ -514,7 +514,7 @@ fn read_ask(state: &AppState, fields: &Fields, origin: &str) -> Result<Ask, &'st
         .clients
         .get(&client_id, Instant::now())
         .cloned()
-        .ok_or("This server does not know the app. Registrations end after 24 hours and when the server restarts. Clear the app's saved sign-in for this server and connect again.")?;
+        .ok_or("This server does not know the app. Registrations end after 24 hours and when the server restarts. Clear the app's saved sign-in for this server and connect again. In Claude Code, `claude mcp logout <name>` clears it, with the name you gave this server.")?;
     let redirect_uri = fields
         .get("redirect_uri")
         .ok_or("The link has no redirect_uri.")?
