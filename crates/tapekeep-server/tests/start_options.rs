@@ -15,6 +15,10 @@ fn tapekeepd(db: &Path) -> Command {
         .env_clear()
         .env("TAPEKEEP_INIT_PASSWORD", PASSWORD)
         .env("TAPEKEEP_NEW_PASSWORD", PASSWORD);
+    // why: Windows opens no network socket without SystemRoot
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
     command
 }
 
@@ -48,7 +52,14 @@ fn cookie_with(db: &Path, options: &[&str]) -> String {
         .spawn()
         .unwrap();
     let mut said = BufReader::new(server.stderr.take().unwrap()).lines();
-    assert!(said.any(|line| line.unwrap().contains("listening")));
+    let mut log = Vec::new();
+    let started = said.any(|line| {
+        let line = line.unwrap();
+        let ready = line.contains("listening");
+        log.push(line);
+        ready
+    });
+    assert!(started, "tapekeepd did not start: {}", log.join("\n"));
     let form = format!("handle=ops&password={PASSWORD}");
     let mut stream = TcpStream::connect(&address).unwrap();
     write!(
