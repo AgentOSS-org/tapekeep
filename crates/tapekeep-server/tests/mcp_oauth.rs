@@ -655,6 +655,10 @@ async fn a_bad_question_gets_an_error_page_and_never_a_redirect() {
         assert_eq!(page.status, 400, "{name}={value}");
         assert!(page.html.contains("<!doctype html>"));
         assert!(!page.html.contains("<form"));
+        if value == "mcp_unknown" {
+            let way_out = "`claude mcp logout &lt;name&gt;`";
+            assert!(page.html.contains(way_out), "{}", page.html);
+        }
 
         let page = server.open(&question, "").await;
         let fields = with(page.hidden(), &[("decision", "deny"), (name, value)]);

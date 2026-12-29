@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,9 +51,16 @@ pub(crate) fn say_once(line: &str) {
     }
 }
 
+static STDOUT_IS_JSON: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn keep_stdout_for_json() {
+    STDOUT_IS_JSON.store(true, Ordering::Relaxed);
+}
+
 pub(crate) fn tell(line: &str) {
     match screen().as_mut() {
         Some(screen) => screen.print_above(line),
+        None if STDOUT_IS_JSON.load(Ordering::Relaxed) => eprintln!("{line}"),
         None => println!("{line}"),
     }
 }

@@ -21,7 +21,7 @@ Use this guide when helping someone try Tapekeep, collect local sessions or trou
    Claude Code can also connect over HTTP without a token in its configuration:
 
    ```sh
-   claude mcp add --transport http tapekeep http://127.0.0.1:7620/mcp
+   claude mcp add --transport http --scope user tapekeep http://127.0.0.1:7620/mcp
    claude mcp login tapekeep
    ```
 
