@@ -10,8 +10,11 @@ use tapekeep_schema::{UPGRADE_LOCK, UPGRADE_NOTICE};
 
 use crate::first_run;
 use crate::onboarding::CliError;
-use crate::own_server::{OwnServer, is_address_taken, is_taken, own_server, read_health};
+use crate::own_server::{
+    OwnServer, is_address_taken, is_taken, own_server, read_health, running_program,
+};
 use crate::quoting::{plist_string, systemd_word};
+use crate::uninstall::sha256_of;
 use crate::{
     Client, E_INVALID_INPUT, Url, installed_user_service_paths, log_since, other_server_error,
     outlive_ctrl_c, service_manager, stop_services,
@@ -72,6 +75,50 @@ impl Places<'_> {
     // why: a unit with the old port would start a second server at the next login
     pub fn starts_elsewhere_at_login(&self, port: u16) -> bool {
         self.started_at_login().is_some_and(|(_, old)| old != port)
+    }
+
+    pub fn starts_at_login(&self) -> bool {
+        self.started_at_login().is_some()
+    }
+
+    // why: Ctrl+C leaves the server running, so after an update the old program would go on answering
+    pub async fn stop_outdated(
+        &self,
+        http: &Client,
+        port: u16,
+        daemon_bin: &Path,
+    ) -> Result<Option<StartedBy>, CliError> {
+        let Some(on_disk) = sha256_of(&in_path(daemon_bin)) else {
+            return Ok(None);
+        };
+        let Some((own, runs)) = running_program(http, self.db_path).await else {
+            return Ok(None);
+        };
+        // why: a server without a hash is older than the hash itself
+        if !own.is_on(port) || runs == on_disk {
+            return Ok(None);
+        }
+        if own.started_by == StartedBy::Service
+            && let Some((unit, _)) = self.started_at_login()
+        {
+            stop_services(vec![unit]);
+        }
+        if !stop(own, self.db_path).await {
+            return Err(CliError::new(
+                E_INVALID_INPUT,
+                format!(
+                    "the server at http://{} runs another version of `tapekeepd`, and it did not stop",
+                    own.address
+                ),
+                format!(
+                    "End that `tapekeepd` (process {}) and run `{}` again.",
+                    own.pid, self.command
+                ),
+            ));
+        }
+        // why: a server that stops gives up its archive before its port
+        self.refuse_stranger(http, port).await?;
+        Ok(Some(own.started_by))
     }
 
     // why: the answer only words the message; what answers is never sent a token
@@ -199,6 +246,26 @@ impl Places<'_> {
         {
             stop(own, self.db_path).await;
         }
+    }
+}
+
+// why: without a `tapekeepd` beside `tapekeep`, only its name is known and the system looks it up in PATH
+fn in_path(program: &Path) -> PathBuf {
+    let is_name = program.components().count() == 1;
+    let path = std::env::var_os("PATH").filter(|_| is_name);
+    path.iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(program))
+        .find(|file| file.is_file())
+        .unwrap_or_else(|| program.to_path_buf())
+}
+
+pub(crate) fn restarted(started_by: StartedBy) -> &'static str {
+    match started_by {
+        StartedBy::Hand => {
+            "Restarted tapekeepd to match this version of Tapekeep. Options you gave it yourself no longer apply."
+        }
+        _ => "Restarted tapekeepd to match this version of Tapekeep.",
     }
 }
 

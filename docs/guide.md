@@ -52,14 +52,16 @@ Tapekeep redacts recognized secrets locally. On Unix, `tapekeep export --out` wr
 For Claude Code, one command is enough while the archive is running:
 
 ```sh
-claude mcp add --transport http tapekeep http://127.0.0.1:7620/mcp
+claude mcp add --transport http --scope user tapekeep http://127.0.0.1:7620/mcp
 ```
+
+`--scope user` makes it work in every folder. Without it, Claude Code saves the server only for the current folder.
 
 Then choose `tapekeep` under `/mcp` in Claude Code, or run `claude mcp login tapekeep`. Your browser opens a Tapekeep page. Sign in with your console username and password, check the app's name and select **Approve**. If the browser is already signed in to the console, you only approve.
 
 - **No token to paste:** Claude Code gets its own `mcp_read` token and keeps it. If you use several Claude setups, such as `claude-acc1` and `claude-acc2`, run the command in each. Each one gets its own token.
 - **Team server:** use its address, such as `https://tapekeep.example.com/mcp`. Start `tapekeepd serve` with the same address in `--public-url`.
-- **To end the access:** an owner or admin revokes the token in the console under Admin. The next request is refused.
+- **To end the access:** an owner or admin revokes the token in the console under Admin. The next request is refused. `claude mcp logout tapekeep` only makes Claude Code forget its token. The token stays valid on the server until it is revoked.
 - **Other clients:** any MCP client with Streamable HTTP and OAuth sign-in (PKCE with S256, dynamic registration) can connect the same way.
 - **"This server does not know the app":** registrations last 24 hours and end when the server restarts. Run `claude mcp logout tapekeep` and connect again. Tokens you already have keep working.
 
