@@ -6,6 +6,10 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-29
+
+If you run a team server or upgrade from an earlier version, please update.
+
 ### New
 
 - Claude Code and other MCP clients can connect to `/mcp` with a browser sign-in instead of a pasted token: `claude mcp add --transport http tapekeep http://127.0.0.1:7620/mcp`. You sign in on a Tapekeep page and approve the app. It gets its own `mcp_read` token, which an owner or admin can revoke. The audit log records it as `oauth.token_issued`.
@@ -20,6 +24,9 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ### Security
 
+- A team server checks the upload token before it unpacks or reads an upload. Before, requests with a made-up token could fill its disk and use over 1 GB of memory. It now notes refused tokens in the audit log at most once a minute for each address, and at most 20 times a minute in total. An `Idempotency-Key` may have at most 200 printable ASCII characters.
+- Wrong passwords tried by others no longer lock you out at an address you signed in from in the last 30 days, as long as the server has not restarted since. `tapekeepd reset-password` now also ends a lock at once, while the server is running.
+- The server refuses sign-in, sign-out and token changes that another website, or another port of the same computer, sends through your browser. Behind a reverse proxy that changes the `Host` header, set `--public-url` to the address people open.
 - `tapekeepd serve` marks the sign-in cookie `Secure` when `--public-url` starts with `https://`, also without `--secure-cookies`.
 - `tapekeepd serve` refuses to start when an entry in `--trusted-proxies` is no IP address or range, such as `localhost` or `10.0.0.0/99`. Before, it ignored the entry, and everybody behind that proxy shared one sign-in limit.
 - A session that you may not see is answered with 404, exactly like one that does not exist. Before, the 403 showed that it exists.
