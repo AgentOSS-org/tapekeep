@@ -4,7 +4,7 @@
 
 ## Excluding sessions
 
-Run `tapekeep audit` to check local logs for possible secrets and expiring chats. This leaves the files in place and sends nothing to a server. On a fresh setup, `tapekeep up` starts importing existing sessions from all repositories.
+Run `tapekeep audit` to check local logs for possible secrets and expiring chats. This leaves the files in place and sends nothing to a server. On a fresh setup, `tapekeep up` starts importing existing sessions from all repositories, unless you [choose repositories](#choose-repositories) first.
 
 ### Skip folders
 
@@ -21,7 +21,9 @@ secret
 
 ### Choose repositories
 
-Use `tapekeep init` to choose repositories for `tapekeep watch`. By default, `watch` skips untracked repositories and repositories outside your list. Use `--all-repos` to include all repositories. Folder exclusions still apply.
+Use `tapekeep init --allow-repo github.com/acme/api` to collect only the repositories you name. Repeat `--allow-repo` for each one. The list applies to `tapekeep up`, `tapekeep watch` and `tapekeep ingest`. Use `tapekeep init --all-repos` to include all repositories. Folder exclusions still apply.
+
+Without a list, `tapekeep up` collects every repository into the archive on this computer, and `tapekeep watch` collects none. `tapekeep up` shows which repositories it collects. A new list leaves existing archive entries in place.
 
 With a repository list, Tapekeep skips work outside repositories. The first time a session enters an unlisted repository, collection stops for the rest of the session because later replies could quote private material. Run `tapekeep status` to see the repository and the command to allow it and resume collection.
 
@@ -30,6 +32,8 @@ Tapekeep relies on logged working directories. A command such as `cat /other/rep
 ## Running locally
 
 Open the [console](http://127.0.0.1:7620/sessions) after starting `tapekeep up`. Recent sessions appear first while older ones load. Leave the terminal open while you work. **Ctrl+C** stops collection and preserves your archive. On Linux and macOS, `tapekeep up --background` runs the archive and collector as user services.
+
+For scripts, `tapekeep up --once --json` and `tapekeep up --background --json` print one JSON object. On the first start it holds the new password under `sign_in`, so keep that output private.
 
 For missing sessions, check `tapekeep status` for exclusions and run `tapekeep doctor` for diagnostics. If the shell cannot find `tapekeep` after installation, open a new terminal.
 

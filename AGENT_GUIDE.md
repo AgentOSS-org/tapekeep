@@ -9,6 +9,7 @@ Use this guide when helping someone try Tapekeep, collect local sessions or trou
    Report counts and categories. Keep transcript text and secrets out of the response.
 3. Confirm which sessions the user wants to keep before starting `tapekeep up`.
    A fresh archive imports existing sessions. Review [exclusions](README.md#top-gotchas) first.
+   To keep only some repositories, run `tapekeep init --allow-repo <github.com/owner/repo>` first.
    The newest sessions load first. Older sessions continue loading in the background.
 4. Preview the MCP configuration for the user's client. Add `--write` only when ready to save it.
 
@@ -59,6 +60,9 @@ a proxy, `/metrics` needs an admin token.
 
 In `--json` mode, errors print `{"error":{"code":"E_...","message":"...","hint":"..."}}`
 to `stderr` and never corrupt `stdout`.
+
+`tapekeep up --json` needs `--once` or `--background` and prints one JSON object. On the first start,
+`sign_in` holds the new password, which is shown only once. Give it to the user and keep it out of logs.
 
 | Exit Code | Meaning | Common Codes and 1-Command Fixes |
 |---|---|---|

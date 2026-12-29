@@ -308,6 +308,22 @@ esac
     }
 
     #[test]
+    fn json_of_a_background_start_is_one_object() {
+        let home = Home::new(1);
+        let port = home.ports[0].to_string();
+        let daemon = home.path("tapekeepd");
+        let daemon = daemon.to_str().unwrap();
+        let args = ["up", "--background", "--json", "--port", &port];
+        let out = home.run(&[&args[..], &["--tapekeepd", daemon]].concat());
+        assert!(out.status.success(), "{}", text(&out));
+        let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["completed"], true);
+        assert_eq!(answer["server"]["is_service"], true);
+        assert_eq!(answer["services"].as_array().unwrap().len(), 2);
+        assert!(answer["sign_in"]["password"].is_string(), "{answer}");
+    }
+
+    #[test]
     fn the_service_takes_over_from_a_plain_up() {
         let home = Home::new(1);
         let port = home.ports[0];
