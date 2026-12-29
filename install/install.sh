@@ -5,6 +5,7 @@ set -eu
 SLUG="tapekeep"
 DOMAIN="tapekeep.dev"
 BASE_URL="https://get.tapekeep.dev"
+BY_HAND="https://github.com/AgentOSS-org/tapekeep/releases"
 SIGNER_IDENTITY="release@agentoss.org"
 SIGN_NAMESPACE="agentoss-release"
 # why: pin primary YubiKey release public key so untrusted mirrors can never forge releases
@@ -533,17 +534,25 @@ fetch() {
 }
 
 get() {
-  if [ "$LOOK" -eq 0 ]; then
-    fetch "$1" -o "$2" || failed $? "$1"
-    return
-  fi
   fetch "$1" -D "${WORK_DIR}/head" -o "$2" 2>"${WORK_DIR}/err" || failed $? "$1"
+  case "$(head -c 64 "$2" | LC_ALL=C tr -d '\000 \t\r\n')" in
+    '<'*) ;;
+    *) return 0 ;;
+  esac
+  end_look
+  printf 'error: a web page came back instead of the release file %s; nothing was installed\n' "$1" >&2
+  printf 'A Wi-Fi sign-in page, a proxy or a firewall may be in the way. Sign in with your browser and try again,\nor download it by hand: %s\n' "$BY_HAND" >&2
+  exit 1
 }
 
 failed() {
   end_look
   [ ! -f "${WORK_DIR}/err" ] || cat "${WORK_DIR}/err" >&2
   [ -z "${2:-}" ] || printf 'error: %s could not be downloaded; nothing was installed\n' "$2" >&2
+  case "$(cat "${WORK_DIR}/err" 2>/dev/null)" in
+    *'error: 403'*|*'code 403'*|*'response 403'*)
+      printf 'A proxy, VPN or firewall may be blocking the download. You can download it by hand: %s\n' "$BY_HAND" >&2 ;;
+  esac
   exit "$1"
 }
 

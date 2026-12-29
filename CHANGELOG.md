@@ -52,6 +52,10 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - `tapekeep ingest` skips a JSON object without any message field, such as `{}`, and names its line. Skipped lines now end in `E_INVALID_INPUT` with exit code 2 and a hint about one JSON object per line, instead of `E_INTERNAL` with exit code 1.
 - `tapekeep ingest --help` shows an example line and points to the guide.
 - `tapekeep audit` leaves out the folders that a `.traceignore` excludes, like `preview` and `up` do, and says how many sessions it left out.
+- A small compressed OpenTelemetry request can no longer make Tapekeep use gigabytes of memory. A protobuf request with more than 100,000 records and attributes is refused with 413, and at most two large requests are decoded at once.
+- An OpenTelemetry request with a wrong gzip checksum is refused. Before, its content was stored.
+- An OpenTelemetry request with damaged chunked encoding gets a 400 at once. Before, it waited 10 seconds and closed without an answer.
+- `install.sh` says that a proxy, VPN or firewall may be the reason when a download is refused with 403, and where to download by hand. If a sign-in page comes back instead of a release file, it says so and no longer reports a wrong signature.
 
 ## [1.0.5] - 2026-12-28
 

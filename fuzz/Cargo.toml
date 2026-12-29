@@ -84,3 +84,59 @@ path = "fuzz_targets/goose_jsonl.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "copilot"
+path = "fuzz_targets/copilot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cline"
+path = "fuzz_targets/cline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "amp"
+path = "fuzz_targets/amp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grok_log"
+path = "fuzz_targets/grok_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "antigravity"
+path = "fuzz_targets/antigravity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aider"
+path = "fuzz_targets/aider.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "opencode"
+path = "fuzz_targets/opencode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grok"
+path = "fuzz_targets/grok.rs"
+test = false
+doc = false
+bench = false
