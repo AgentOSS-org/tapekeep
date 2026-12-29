@@ -20,6 +20,8 @@ const SKIPPED_LINES_SHOWN: usize = 5;
 const SKIPPED_LINES_IN_JSON: usize = 100;
 const ONE_PER_LINE: &str = "Write one JSON object per line, not one spread over several lines, each with a message such as {\"role\":\"user\",\"content\":\"Fix the parser\"}. `tapekeep ingest --help` shows an example.";
 
+const HOW_TO_ALLOW: &str = "Name every repo you want with `tapekeep init --allow-repo <github.com/owner/repo>`, or import all sessions of this input with `tapekeep ingest --all-repos`.";
+
 pub struct ImportTarget<'a> {
     pub namespace: &'a str,
     pub client_id: &'a str,
@@ -252,7 +254,11 @@ impl ImportReport {
             return Err(CliError::new(E_INVALID_INPUT, message, ONE_PER_LINE).into());
         }
         if self.events == 0 && self.held_back > 0 {
-            bail!("nothing was imported");
+            let message = format!(
+                "nothing was imported: {} message(s) held back, because their session's `repo_slug` is missing or not on your repo allowlist",
+                self.held_back
+            );
+            return Err(CliError::new(E_INVALID_INPUT, message, HOW_TO_ALLOW).into());
         }
         Ok(())
     }
