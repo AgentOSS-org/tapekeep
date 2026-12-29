@@ -7,6 +7,7 @@ use tapekeep_schema::{
 use tapekeep_spool::{Answer, Collector, Limits};
 use tempfile::{TempDir, tempdir};
 
+const CRC_OF_200_000_RECORDS: u32 = 0x3218_ffa0;
 const JSON: &str = "Content-Type: application/json\r\n";
 const PROTOBUF: &str = "Content-Type: application/x-protobuf\r\n";
 const PROTOBUF_GZIP: &str = "Content-Type: application/x-protobuf\r\nContent-Encoding: gzip\r\n";
@@ -592,6 +593,38 @@ async fn chunked_bodies_are_read() {
 }
 
 #[tokio::test]
+async fn a_damaged_chunked_body_is_refused_at_once() {
+    let rig = rig(None).await;
+    let headers = format!("{JSON}Transfer-Encoding: chunked\r\n");
+    for body in [&b"zz\r\n{}\r\n0\r\n\r\n"[..], b"zz\r\n", b"2\r\n{}!"] {
+        let sent = rig.send("/v1/logs", &headers, body);
+        let answer = tokio::time::timeout(OTLP_CONN_TIMEOUT / 2, sent).await;
+        let (head, body) = answer.expect("no answer before the time limit");
+        assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("chunked body is damaged"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_small_request_with_very_many_records_is_refused() {
+    let rig = rig(None).await;
+    let records = [0x0a, 0].repeat(200_000);
+    let mut body = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0];
+    body.extend(miniz_oxide::deflate::compress_to_vec(&records, 6));
+    // why: Python's zlib.crc32 of the same bytes, so the test does not lean on our own checksum
+    body.extend(CRC_OF_200_000_RECORDS.to_le_bytes());
+    body.extend(400_000u32.to_le_bytes());
+    assert!(body.len() < 4096, "{}", body.len());
+    for path in ["/v1/logs", "/v1/traces"] {
+        let answer = rig.post(path, PROTOBUF_GZIP, &body).await;
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+        assert!(answer.contains("send smaller batches"), "{answer}");
+    }
+    assert!(rig.stored().events.is_empty());
+}
+
+#[tokio::test]
 async fn metrics_are_answered_and_the_answer_says_they_are_not_stored() {
     let rig = rig(None).await;
     for headers in [JSON, PROTOBUF] {
@@ -622,7 +655,7 @@ async fn what_cannot_be_read_is_refused_and_not_answered_with_ok() {
     let cut = &packed[..packed.len() - 9];
     let plain = sample(CODEX[0]);
     let zeros = miniz_oxide::deflate::compress_to_vec(&vec![0; MAX_BODY_BYTES + 1], 6);
-    let bomb = [&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0][..], &zeros].concat();
+    let bomb = [&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0][..], &zeros, &[0; 8]].concat();
     let unnamed = logs(&[json!({ "attributes": [attr("gen_ai.request.model", "m")] })]);
     let grpc = "Content-Type: application/grpc\r\n";
     let brotli = "Content-Type: application/json\r\nContent-Encoding: br\r\n";
