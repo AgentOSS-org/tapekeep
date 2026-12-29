@@ -17,6 +17,17 @@ Use this guide when helping someone try Tapekeep, collect local sessions or trou
    tapekeep mcp config --client claude-code --write
    ```
 
+   Claude Code can also connect over HTTP without a token in its configuration:
+
+   ```sh
+   claude mcp add --transport http tapekeep http://127.0.0.1:7620/mcp
+   claude mcp login tapekeep
+   ```
+
+   The second command opens the Tapekeep page in the browser. The user signs in and approves there.
+   Never ask for the password in the chat. With several Claude setups, such as `claude-acc1` and
+   `claude-acc2`, run both commands in each. On a team server, use its `https://.../mcp` address.
+
    Supported clients include `claude-code`, `codex`, `cursor`, `opencode`,
    `gemini-cli` and `antigravity`.
 5. Check local health. Review any diagnostic bundle before sharing it.

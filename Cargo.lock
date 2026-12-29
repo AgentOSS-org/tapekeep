@@ -2343,6 +2343,7 @@ version = "1.0.5"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "chrono",
  "clap",
  "futures-util",
@@ -2353,6 +2354,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tapekeep-auth",
  "tapekeep-export",
  "tapekeep-mcp",
@@ -2364,6 +2366,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing-subscriber",
+ "url",
  "zstd",
 ]
 

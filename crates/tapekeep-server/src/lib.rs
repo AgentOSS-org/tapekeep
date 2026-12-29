@@ -1,4 +1,5 @@
 pub mod console;
+pub mod mcp_oauth;
 pub mod own_server;
 pub mod tokens_css;
 
@@ -57,6 +58,7 @@ pub struct AppState {
     pub tokens_css: String,
     pub trusted_proxies: Vec<String>,
     pub public_url: Option<String>,
+    pub mcp_oauth: mcp_oauth::McpOauth,
 }
 
 impl std::fmt::Debug for AppState {
@@ -195,6 +197,7 @@ fn routes() -> Router<AppState> {
         .route("/v1/export", get(api_export))
         .route("/v1/admin/tokens/{id}/revoke", post(api_revoke_token))
         .route("/mcp", post(mcp_endpoint))
+        .merge(mcp_oauth::routes())
         .fallback(unknown_path)
         .method_not_allowed_fallback(wrong_method)
 }
@@ -380,7 +383,16 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/admin/overview": { "get": { "summary": "People, tokens and the audit log. Needs an owner or admin" } },
             "/v1/admin/tokens": { "post": { "summary": "Make a token for `actor_handle` with one `scope`: ingest, read, mcp_read, export or admin. read, mcp_read and export allow the same reading. The answer shows it once" } },
             "/v1/admin/tokens/{id}/revoke": { "post": { "summary": "Atomically revoke a scoped bearer token" } },
-            "/mcp": { "post": { "summary": "Read-only 5-tool Streamable HTTP MCP endpoint" } }
+            "/mcp": { "post": { "summary": "Read-only 5-tool Streamable HTTP MCP endpoint. A 401 names where to sign in, so MCP clients can open the browser" } },
+            "/.well-known/oauth-protected-resource": { "get": { "summary": "Where MCP clients sign in for /mcp (RFC 9728)" } },
+            "/.well-known/oauth-protected-resource/mcp": { "get": { "summary": "The same, at the address RFC 9728 gives for /mcp" } },
+            "/.well-known/oauth-authorization-server": { "get": { "summary": "OAuth endpoints and what they support (RFC 8414)" } },
+            "/oauth/register": { "post": { "summary": "Register an MCP client (RFC 7591). Kept in memory for 24 hours" } },
+            "/oauth/authorize": {
+                "get": { "summary": "Page where a person signs in and approves an MCP client. Needs PKCE S256" },
+                "post": { "summary": "Approve or deny from that page" }
+            },
+            "/oauth/token": { "post": { "summary": "Exchange the one-time code for an `mcp_read` token" } }
         }
     })
 }
@@ -1632,6 +1644,7 @@ async fn api_revoke_token(
 
 async fn mcp_endpoint(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     req: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
@@ -1639,21 +1652,23 @@ async fn mcp_endpoint(
         return r;
     }
     let Some(bearer) = extract_bearer(&headers) else {
-        return api_error(
+        let refused = api_error(
             StatusCode::UNAUTHORIZED,
             E_AUTH_REQUIRED,
             "missing Authorization: Bearer token",
             "Mint a token with `tapekeepd token mint --handle <user> --scope mcp_read`.",
         );
+        return mcp_oauth::ask_to_sign_in(refused, &state, &headers, peer_ip);
     };
     let hash = hash_opaque_secret(&bearer);
     let Some(caller) = state.store.verify_bearer_token(&hash).await.ok().flatten() else {
-        return api_error(
+        let refused = api_error(
             StatusCode::UNAUTHORIZED,
             E_AUTH_REQUIRED,
             "invalid or revoked MCP token",
             "Mint a fresh `mcp_read` token via `tapekeepd token mint`.",
         );
+        return mcp_oauth::ask_to_sign_in(refused, &state, &headers, peer_ip);
     };
     if !caller.token_scope.is_some_and(|s| s.allows_read()) {
         return api_error(
@@ -2569,6 +2584,7 @@ mod tests {
             tokens_css: String::new(),
             trusted_proxies: Vec::new(),
             public_url: None,
+            mcp_oauth: Default::default(),
         };
         let app = answer_panics(routes().route("/boom", get(boom)).with_state(state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
