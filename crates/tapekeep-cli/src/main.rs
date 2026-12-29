@@ -436,6 +436,11 @@ enum Command {
             help = "Scoped read/export/MCP token (tk_rd_..., tk_exp_..., tk_mcp_...) stored alongside your ingest token"
         )]
         read_token: Option<String>,
+        #[arg(
+            long,
+            help = "Save the token without asking the server first whether it accepts it"
+        )]
+        force: bool,
         #[command(flatten)]
         repos: ReposToSend,
     },
@@ -4010,25 +4015,41 @@ async fn run_legacy_commands(
                 move |harness, id| tapekeep_harnesses::has_session_log(&discovery, harness, id),
             ));
             let report = json_import::import_lines(&target, lines, &mut io::stdin().lock())?;
-            report.print();
+            if !json_mode {
+                report.print();
+            }
+            let mut sent_uploads = None;
             if flush && let (Some(u), Some(t)) = (cfg.server_url.as_deref(), cfg.token.as_deref()) {
                 if let Some(mut collector) = open_collector(&state_dir, Limits::default()).await? {
                     let http = build_pinned_client()?;
                     address_waiting(&cfg, &state_dir, &mut collector)?;
                     let sent =
                         upload_waiting(&http, u, t, &server_id(&cfg), &mut collector).await?;
-                    println!("Sent {sent} upload(s) to {u}.");
-                } else {
+                    sent_uploads = Some(sent);
+                    if !json_mode {
+                        println!("Sent {sent} upload(s) to {u}.");
+                    }
+                } else if !json_mode {
                     println!("The running Tapekeep watcher uploads them.");
                 }
-                print_missing(
-                    "Archive: ",
-                    &QueueStatus::read(&state_dir, &server_id(&cfg))?,
-                    load_last_poll_errors(&state_dir).len(),
-                    &load_closed_folders(&state_dir),
-                );
-            } else if flush {
+                if !json_mode {
+                    print_missing(
+                        "Archive: ",
+                        &QueueStatus::read(&state_dir, &server_id(&cfg))?,
+                        load_last_poll_errors(&state_dir).len(),
+                        &load_closed_folders(&state_dir),
+                    );
+                }
+            } else if flush && !json_mode {
                 eprintln!("not uploaded yet: no server is set up (`tapekeep login`)");
+            }
+            if json_mode {
+                let mut answer = report.to_json();
+                answer["sent_uploads"] = serde_json::json!(sent_uploads);
+                answer["waiting_uploads"] = serde_json::json!(
+                    QueueStatus::read(&state_dir, &server_id(&cfg))?.waiting_uploads
+                );
+                println!("{}", serde_json::to_string_pretty(&answer)?);
             }
             report.fail_if_incomplete()?;
         }
@@ -4168,7 +4189,11 @@ async fn run_legacy_commands(
             }
         }
 
-        Command::Login { read_token, repos } => {
+        Command::Login {
+            read_token,
+            force,
+            repos,
+        } => {
             let before = load_config(&config_dir)?;
             let mut cfg = before.clone();
             let url = cli.url.or_else(|| cfg.server_url.clone()).ok_or_else(|| {
@@ -4185,6 +4210,15 @@ async fn run_legacy_commands(
                 bail!("pass --token <tk_ing_...> and/or --read-token <tk_rd_...>");
             }
             let has_dropped = cfg.switch_server(&state_dir, &url, true)?;
+            let given: Vec<&str> = [&clean_tok, &clean_read]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let not_checked = match force {
+                true => Some("the token was not checked, because of --force".to_string()),
+                false => why_not_checked(&cfg, &given).await?,
+            };
             let mut updated_ingest = false;
             let mut updated_read = false;
             if let Some(tok) = clean_tok {
@@ -4222,7 +4256,7 @@ async fn run_legacy_commands(
             let Some(old_chats) = sending.ask(&cfg, &ignore, &state_dir)? else {
                 return Ok(());
             };
-            if has_dropped {
+            if has_dropped && !json_mode {
                 println!(
                     "Removed the tokens saved for {}.",
                     before.server_url.as_deref().unwrap_or("an unknown server")
@@ -4234,6 +4268,26 @@ async fn run_legacy_commands(
             } else {
                 0
             };
+            let sends_no_repo =
+                updated_ingest && !cfg.capture_all_repos && cfg.allowed_repos.is_empty();
+            if json_mode {
+                let answer = serde_json::json!({
+                    "config": saved,
+                    "server_url": cfg.server_url,
+                    "saved_ingest_token": updated_ingest,
+                    "saved_read_token": updated_read,
+                    "token_checked": not_checked.is_none(),
+                    "token_not_checked_because": not_checked,
+                    "removed_tokens_for": before.server_url.filter(|_| has_dropped),
+                    "resumed_uploads": resumed,
+                    "sends_no_repo": sends_no_repo,
+                });
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+                return Ok(());
+            }
+            if let Some(why) = not_checked {
+                eprintln!("note: {}", for_reader(&why));
+            }
             let kinds = match (updated_ingest, updated_read) {
                 (true, true) => "ingest + read credentials",
                 (true, false) => "ingest credentials",
@@ -4244,7 +4298,7 @@ async fn run_legacy_commands(
                 "Saved {kinds} to {} (mode 0600); {resumed} held upload(s) will be tried again.",
                 saved.display()
             );
-            if updated_ingest && !cfg.capture_all_repos && cfg.allowed_repos.is_empty() {
+            if sends_no_repo {
                 println!("{NO_REPO_CHOSEN}");
             }
             if let Some(line) = old_chats.line {
@@ -4282,6 +4336,39 @@ async fn token_owner(
         .json()
         .await
         .unwrap_or_default())
+}
+
+// why: a server that cannot be reached right now must not stop anybody from saving a token for later
+async fn why_not_checked(
+    cfg: &ClientConfig,
+    tokens: &[&str],
+) -> std::result::Result<Option<String>, CliError> {
+    let http = build_pinned_client().map_err(map_anyhow_error)?;
+    let archive = cfg.local_archive.as_deref();
+    let url = cfg.server_url.as_deref().unwrap_or_default();
+    let server = match proven_url(&http, url, archive).await {
+        Ok(server) => server,
+        Err(not_ours) => {
+            return Ok(Some(format!(
+                "the token was not checked: {}",
+                not_ours.what
+            )));
+        }
+    };
+    for token in tokens {
+        match token_owner(&http, &server, token).await {
+            Ok(_) => {}
+            Err(e) if e.code == E_AUTH_REQUIRED => {
+                return Err(CliError::new(
+                    e.code,
+                    format!("{}. Nothing was changed", e.message),
+                    "Copy the token again, or get a new one from your admin. To save it anyway, add `--force`.",
+                ));
+            }
+            Err(e) => return Ok(Some(format!("the token was not checked: {}", e.message))),
+        }
+    }
+    Ok(None)
 }
 
 fn finish_old_queue_first(state_dir: &Path, from: &str, to: &str) -> Result<()> {
@@ -5529,15 +5616,23 @@ fn mint_local_scoped_token(
     scope: &str,
 ) -> Result<String> {
     // why: without a name the token gets the one that the archive's owner chose
-    let handle = handle.into_iter().flat_map(|handle| ["--handle", handle]);
-    let out = ProcessCommand::new(daemon_bin)
-        .arg("--db")
-        .arg(db_path)
-        .args(["token", "mint"])
-        .args(handle)
-        .args(["--scope", scope, "--team", "local"])
-        .output()
-        .with_context(|| format!("invoke {} token mint", daemon_bin.display()))?;
+    let handle: Vec<&str> = handle.into_iter().flat_map(|h| ["--handle", h]).collect();
+    let mint = |more: &[&str]| {
+        ProcessCommand::new(daemon_bin)
+            .arg("--db")
+            .arg(db_path)
+            .args(["token", "mint"])
+            .args(&handle)
+            .args(["--scope", scope, "--team", "local"])
+            .args(more)
+            .output()
+            .with_context(|| format!("invoke {} token mint", daemon_bin.display()))
+    };
+    let mut out = mint(&[])?;
+    // why: an archive that was made with `tapekeepd init` has no team `local`, and an older tapekeepd does not know the flag
+    if String::from_utf8_lossy(&out.stderr).contains("--create-team") {
+        out = mint(&["--create-team"])?;
+    }
     if !out.status.success() {
         bail!(
             "tapekeepd token mint failed: {}",

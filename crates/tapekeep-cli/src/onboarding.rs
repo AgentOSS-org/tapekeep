@@ -236,6 +236,36 @@ pub struct McpBridgeCtx<'a> {
     pub redactor: &'a Redactor,
 }
 
+pub async fn answer_stdio_mcp_line(line: &str, ctx: &McpBridgeCtx<'_>) -> Option<Value> {
+    let Ok(Value::Array(batch)) = serde_json::from_str(line) else {
+        let answer = handle_stdio_mcp_line(line, ctx).await;
+        return answer.filter(|_| !is_notification(line));
+    };
+    let mut answers = Vec::new();
+    for message in batch.iter().map(Value::to_string) {
+        // why: only the server may judge a message that is no object, and it would take a nested list for a batch
+        if !message.starts_with('{') {
+            answers.push(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "a message must be a JSON object" }
+            }));
+        } else if let Some(answer) = handle_stdio_mcp_line(&message, ctx).await
+            && !is_notification(&message)
+        {
+            answers.push(answer);
+        }
+    }
+    if batch.is_empty() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "a batch must have a message" }
+        }));
+    }
+    (!answers.is_empty()).then_some(Value::Array(answers))
+}
+
 pub async fn handle_stdio_mcp_line(line: &str, ctx: &McpBridgeCtx<'_>) -> Option<Value> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -500,9 +530,7 @@ pub async fn run_stdio_mcp_bridge(ctx: &McpBridgeCtx<'_>) -> Result<(), CliError
                 "Ensure MCP client writes newline-delimited JSON-RPC to stdin.",
             )
         })?;
-        if let Some(resp) = handle_stdio_mcp_line(&line, ctx).await
-            && !is_notification(&line)
-        {
+        if let Some(resp) = answer_stdio_mcp_line(&line, ctx).await {
             let rendered = serde_json::to_string(&resp).unwrap_or_default();
             if writeln!(stdout, "{rendered}").is_err() || stdout.flush().is_err() {
                 break;
@@ -709,6 +737,37 @@ mod tests {
             assert!(request.contains("bearer tk_mcp_test"), "{request}");
             assert!(!request.contains("mcp-session-id"), "{request}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_batch_gets_one_answer_for_each_message_with_an_id() {
+        let redactor = Redactor::compile(&RedactionPolicy::default(), [3u8; 32]).unwrap();
+        let http = Client::new();
+        let ctx = McpBridgeCtx {
+            http: &http,
+            remote_url: None,
+            remote_token: None,
+            local_archive: None,
+            feedback_enabled: false,
+            feedback_url: DEFAULT_FEEDBACK_URL,
+            redactor: &redactor,
+        };
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let ping = |id| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#);
+        let line = format!("[{},{note},7,{}]", ping(1), ping(2));
+        let answer = answer_stdio_mcp_line(&line, &ctx).await.unwrap();
+        let ids: Vec<&Value> = answer
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| &a["id"])
+            .collect();
+        assert_eq!(ids, [&json!(1), &Value::Null, &json!(2)]);
+        for silent in [format!("[{note}]"), note.into()] {
+            assert!(answer_stdio_mcp_line(&silent, &ctx).await.is_none());
+        }
+        let empty = answer_stdio_mcp_line("[]", &ctx).await.unwrap();
+        assert_eq!(empty["error"]["code"], -32600);
     }
 
     #[test]

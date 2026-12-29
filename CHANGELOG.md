@@ -15,10 +15,29 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ### Security
 
+- `tapekeepd serve` marks the sign-in cookie `Secure` when `--public-url` starts with `https://`, also without `--secure-cookies`.
+- `tapekeepd serve` refuses to start when an entry in `--trusted-proxies` is no IP address or range, such as `localhost` or `10.0.0.0/99`. Before, it ignored the entry, and everybody behind that proxy shared one sign-in limit.
+- A session that you may not see is answered with 404, exactly like one that does not exist. Before, the 403 showed that it exists.
+- When an owner or auditor finds other people's private sessions with a search, the audit log says which ones (`session.audit_search_private`). The words of the search are not logged.
+- `tapekeepd init --help` and `reset-password --help` no longer show a password that is set in the environment.
+- The limit of 16,000 tokens for an MCP answer also holds for Chinese, Japanese, emoji and other text outside ASCII, which now counts as one token per character. Such answers hold up to four times less text than before.
 - Text from a saved chat can no longer send escape codes to your terminal through `search`, `show`, `failures`, `stats`, `audit`, `preview`, `status` or an error message, also when the output goes through a pipe. `--json` still gives every character, escaped.
+
+### Changed
+
+- `tapekeepd token mint` and `tapekeepd user add` refuse a `--team` that does not exist and name the ones that do. Add `--create-team` to make a new one. Before, a typo made a team that nobody could open. If your team is not called `engineering`, scripts now need `--team`.
+- `has_error=false` in the API and in MCP lists only sessions without errors. Before, it did nothing.
+- `/v1/sessions` and `/v1/export` answer 400 when `limit`, `offset` or `has_error` cannot be read or is out of range. Before, `limit=abc` cut an export to 50 sessions without saying so. `/v1/sessions` takes at most `limit=5000`.
+- An `Idempotency-Key` that is used again with other events gets 409 `E_CONFLICT`. Before, the new events were dropped with 200. If only the session details differ, it still counts as a repeat, because `tapekeep` sends such repeats. The archive gets one new column when the new version first opens it.
+- `tapekeep login` asks the server about a new token before it replaces the saved one, and keeps the old one if the new one is refused. `--force` skips the question. If the server cannot be reached, the token is saved with a note.
 
 ### Fixed
 
+- The MCP endpoint and `tapekeep mcp` take batches of up to 50 messages. The endpoint answers notifications with 202 and no body, and refuses messages without `"jsonrpc": "2.0"`.
+- `tapekeep login --json` and `tapekeep ingest --json` print JSON.
+- Unknown addresses, wrong HTTP methods and incomplete sign-in forms get the same JSON error as everything else.
+- `Authorization: bearer` works in any case, not only as `Bearer`.
+- A `.traceignore` over 64 KiB is reported as a rule file that is too large, not as a chat of 0 MB.
 - Repeated OpenTelemetry messages and reused tool-call IDs are indexed instead of rescanned linearly, keeping large sessions fast.
 - `tapekeepd restore` can be undone. Every restore keeps the archive it replaces in a new file, `<archive>.pre-restore-<time>.bak`, and never overwrites an earlier one. Before, restoring from that safety copy destroyed it.
 - The safety copy that `tapekeepd restore` makes also has the newest chats after a crash. If the copy cannot be made, nothing is restored.

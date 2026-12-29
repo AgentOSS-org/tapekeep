@@ -9,6 +9,7 @@ use thiserror::Error;
 
 pub const MAX_SAFE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
+const MAX_RULES_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum SafeFsError {
@@ -454,10 +455,17 @@ fn read_rules(path: &Path) -> Result<Option<TraceIgnore>, NoRules> {
             _ => Err(unclear(&e)),
         };
     }
-    let mut file = match open_regular_path(path, 64 * 1024) {
+    let mut file = match open_regular_path(path, MAX_RULES_BYTES) {
         Ok((file, _)) => file,
         Err(SafeFsError::Io(_, e)) if is_denied(&e) => {
             return Err(NoRules::Closed(path.to_path_buf()));
+        }
+        Err(SafeFsError::FileTooLarge { size_bytes, .. }) => {
+            return Err(unclear(&format_args!(
+                "this rule file has {} KiB, and Tapekeep reads at most {} KiB of rules",
+                size_bytes.div_ceil(1024),
+                MAX_RULES_BYTES / 1024
+            )));
         }
         Err(e) => return Err(unclear(&e)),
     };
@@ -510,6 +518,20 @@ mod tests {
         assert!(excluded("") && excluded("src"));
         std::fs::write(root.join(".traceignore"), "[broken\n").unwrap();
         assert!(excluded("src"));
+    }
+
+    #[test]
+    fn a_rule_file_that_is_too_large_is_not_called_a_chat() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(".traceignore");
+        std::fs::write(&path, "# note\n".repeat(10_000)).unwrap();
+        let Err(NoRules::Unclear(why)) = read_rules(&path) else {
+            panic!("a rule file over the limit must hold everything back");
+        };
+        assert_eq!(
+            why,
+            "this rule file has 69 KiB, and Tapekeep reads at most 64 KiB of rules"
+        );
     }
 
     #[test]
