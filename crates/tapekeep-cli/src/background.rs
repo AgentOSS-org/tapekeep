@@ -62,7 +62,7 @@ pub(crate) fn describe(cfg: &ClientConfig, state_dir: &Path) -> String {
     }
 }
 
-pub(crate) fn after_the_start(is_enabled: bool) -> Result<(), CliError> {
+pub(crate) fn after_the_start(is_enabled: bool, is_json: bool) -> Result<(), CliError> {
     if !is_enabled {
         return Err(CliError::new(
             E_SERVICE_UNAVAILABLE,
@@ -70,7 +70,7 @@ pub(crate) fn after_the_start(is_enabled: bool) -> Result<(), CliError> {
             "Run `tapekeep up` and keep it open. What is written while it is closed is saved the next time it runs. Your archive stays open until `tapekeep down`.",
         ));
     }
-    if stops_at_logout() {
+    if !is_json && stops_at_logout() {
         println!(
             "\nWhen you log out of this computer, the recording stops until you log in again. To keep it running: loginctl enable-linger"
         );
@@ -112,7 +112,7 @@ impl Installed {
     }
 }
 
-fn stops_at_logout() -> bool {
+pub(crate) fn stops_at_logout() -> bool {
     cfg!(target_os = "linux")
         && Command::new("loginctl")
             .args(["show-user", &system_user_name(), "--property=Linger"])

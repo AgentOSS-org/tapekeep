@@ -443,8 +443,50 @@ fn raw_tool_calls(raw: &Value) -> Vec<RawToolCall> {
                 .or_else(|| p.get("input"))
                 .map_or_else(|| json!({}), object_input),
         })
+        .or_else(|| imported_call(raw))
         .into_iter()
         .collect()
+}
+
+fn imported_call(raw: &Value) -> Option<RawToolCall> {
+    let is_call = |b: &&Value| matches!(block_type(b), "tool_use" | "tool_call");
+    let in_content = raw
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|blocks| blocks.iter().find(is_call));
+    // why: a line with several calls is stored with its first call only, and each other call has an event of its own
+    let in_list = || {
+        [Some(raw), raw.get("message")]
+            .into_iter()
+            .flatten()
+            .find_map(|m| m.get("tool_calls")?.as_array()?.first())
+    };
+    if let Some(call) = in_content.or_else(in_list) {
+        return one_call(call);
+    }
+    let has = |key: &str| raw.get(key).is_some();
+    let is_itself_a_call = is_call(&raw)
+        || raw.get("function").is_some_and(Value::is_object)
+        || (has("name") && (has("input") || has("arguments")));
+    is_itself_a_call.then(|| one_call(raw)).flatten()
+}
+
+fn one_call(call: &Value) -> Option<RawToolCall> {
+    let inner = call
+        .get("function")
+        .filter(|f| f.is_object())
+        .unwrap_or(call);
+    let input = inner.get("arguments").or_else(|| inner.get("input"));
+    if input.is_none() && inner.get("args").is_some() {
+        return None;
+    }
+    Some(RawToolCall {
+        id: str_field(call, &["id"]),
+        name: str_field(inner, &["name"]),
+        input: input
+            .filter(|v| !v.is_null())
+            .map_or_else(|| json!({}), object_input),
+    })
 }
 
 fn raw_tool_results(raw: &Value) -> Vec<RawToolResult> {
@@ -606,9 +648,14 @@ fn chat_steps(events: &[StoredEvent]) -> Vec<ChatStep> {
                     });
                 }
                 for (i, result) in results.into_iter().enumerate() {
+                    let place_of = |id: &str| open_calls.iter().position(|o| o == id);
                     let open = match &result.call_id {
-                        Some(id) => open_calls.iter().position(|o| o == id),
-                        None => (!open_calls.is_empty()).then_some(0),
+                        Some(id) => place_of(id),
+                        None => raw
+                            .as_ref()
+                            .and_then(|r| str_field(r, &["tool_call_id", "tool_use_id"]))
+                            .and_then(|id| place_of(&id))
+                            .or_else(|| (!open_calls.is_empty()).then_some(0)),
                     };
                     let id = match open {
                         Some(pos) => open_calls.remove(pos),
@@ -897,7 +944,8 @@ fn tool_facts(detail: &SessionDetail, text_max_chars: usize) -> Vec<ToolFacts<'_
             };
             for (i, call) in raw_tool_calls(&raw).into_iter().enumerate() {
                 let command = command_from_input(&call.input);
-                if i == 0 {
+                // why: an imported line can say something and call a tool, and what it says is no tool step
+                if i == 0 && !matches!(ev.event_kind.as_str(), "assistant_msg" | "thinking") {
                     facts.name = call.name.clone().or(facts.name);
                     facts.command = command.clone();
                 }
@@ -1213,8 +1261,9 @@ fn write_ustar_entry<W: Write>(writer: &mut W, name: &str, data: &[u8]) -> std::
 mod tests {
     use super::*;
     use chrono::Utc;
+    use tapekeep_harnesses::json_lines::JsonLines;
     use tapekeep_harnesses::parsers::parse_claude_code_line;
-    use tapekeep_schema::Visibility;
+    use tapekeep_schema::{EventRecord, Visibility};
     use tapekeep_store::SessionSummary;
 
     fn fixture_detail() -> SessionDetail {
@@ -1531,15 +1580,27 @@ mod tests {
         include_str!("../tests/fixtures/claude-code-2.1-tools.jsonl");
 
     fn stored_session(lines: &str) -> SessionDetail {
+        let parsed = lines.lines().enumerate().filter_map(|(i, line)| {
+            let n = i64::try_from(i).unwrap() + 1;
+            parse_claude_code_line("default", "ext-1", None, n, line, Utc::now(), None)
+        });
+        stored_events(parsed.flat_map(|frag| frag.events).collect())
+    }
+
+    fn imported_session(lines: &[Value]) -> SessionDetail {
+        let mut reader = JsonLines::new("default", None);
+        for line in lines {
+            reader.add_line(line.to_string().as_bytes());
+        }
+        reader.add_waiting(std::time::Duration::ZERO);
+        assert!(reader.skipped.is_empty());
+        stored_events(reader.take().1)
+    }
+
+    fn stored_events(events: Vec<EventRecord>) -> SessionDetail {
         let mut d = fixture_detail();
-        d.events = lines
-            .lines()
-            .enumerate()
-            .filter_map(|(i, line)| {
-                let n = i64::try_from(i).unwrap() + 1;
-                parse_claude_code_line("default", "ext-1", None, n, line, Utc::now(), None)
-            })
-            .flat_map(|frag| frag.events)
+        d.events = events
+            .into_iter()
             .map(|ev| StoredEvent {
                 started_session_uid: None,
                 event_uid: ev.event_uid,
@@ -1662,6 +1723,138 @@ mod tests {
                 .unwrap()
                 .contains("No such file")
         );
+    }
+
+    // why: the id, the name and the arguments of one call, then what its result says
+    type CallInChat = (String, String, Value, String);
+
+    fn calls_in_both_chats(lines: &[Value]) -> [Vec<CallInChat>; 2] {
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        let openai = export_one(imported_session(lines), ExportFormat::ChatOpenAi);
+        let messages = openai["messages"].as_array().unwrap();
+        let answer = |id: &Value| {
+            let found = messages.iter().find(|m| &m["tool_call_id"] == id);
+            found.map_or_else(String::new, |m| text(&m["content"]))
+        };
+        let calls = messages.iter().filter_map(|m| m["tool_calls"].as_array());
+        let openai = calls.flatten().map(|c| {
+            let input = serde_json::from_str(c["function"]["arguments"].as_str().unwrap());
+            let name = text(&c["function"]["name"]);
+            (text(&c["id"]), name, input.unwrap(), answer(&c["id"]))
+        });
+        let openai = openai.collect();
+
+        let anthropic = export_one(imported_session(lines), ExportFormat::ChatAnthropic);
+        let messages = anthropic["messages"].as_array().unwrap();
+        let blocks = messages
+            .iter()
+            .flat_map(|m| m["content"].as_array().unwrap());
+        let blocks: Vec<&Value> = blocks.collect();
+        let answer = |id: &Value| {
+            let found = blocks.iter().find(|b| &b["tool_use_id"] == id);
+            found.map_or_else(String::new, |b| text(&b["content"]))
+        };
+        let calls = blocks.iter().filter(|b| b["type"] == "tool_use");
+        let anthropic = calls.map(|b| {
+            let name = text(&b["name"]);
+            (text(&b["id"]), name, b["input"].clone(), answer(&b["id"]))
+        });
+        [openai, anthropic.collect()]
+    }
+
+    #[test]
+    fn both_chats_keep_the_arguments_of_an_imported_call() {
+        let input = json!({ "cmd": "git status", "limits": { "seconds": 5 }, "paths": ["a", "b"] });
+        let as_text = input.to_string();
+        let block = json!({ "type": "tool_use", "id": "c1", "name": "shell", "input": input });
+        for (shape, message) in [
+            (
+                "input",
+                json!({ "tool_calls": [{ "id": "c1", "name": "shell", "input": input }] }),
+            ),
+            (
+                "function",
+                json!({ "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "shell", "arguments": input } }] }),
+            ),
+            (
+                "function text",
+                json!({ "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "shell", "arguments": as_text } }] }),
+            ),
+            (
+                "said first",
+                json!({ "content": "Looking.", "tool_calls": [{ "id": "c1", "function": { "name": "shell", "arguments": as_text } }] }),
+            ),
+            ("block", json!({ "content": [block] })),
+            (
+                "wrapped",
+                json!({ "message": { "role": "assistant", "tool_calls": [{ "id": "c1", "name": "shell", "input": input }] } }),
+            ),
+        ] {
+            let mut line =
+                json!({ "session_id": "s", "timestamp": 1_797_768_000, "role": "assistant" });
+            line.as_object_mut()
+                .unwrap()
+                .extend(message.as_object().unwrap().clone());
+            let expected: CallInChat = ("c1".into(), "shell".into(), input.clone(), String::new());
+            for calls in calls_in_both_chats(&[line]) {
+                assert_eq!(calls, std::slice::from_ref(&expected), "{shape}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_imported_call_without_an_id_gets_one_that_its_result_names() {
+        let line = |role: &str, more: Value| {
+            let mut line = json!({ "session_id": "s", "timestamp": 1_797_768_000, "role": role });
+            line.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            line
+        };
+        let lines = [
+            line(
+                "assistant",
+                json!({ "tool_calls": [{ "name": "shell", "input": { "cmd": "ls" } }] }),
+            ),
+            line("tool", json!({ "name": "shell", "content": "a.txt" })),
+        ];
+        for calls in calls_in_both_chats(&lines) {
+            let [(id, name, input, answer)] = &calls[..] else {
+                panic!("{calls:?}");
+            };
+            assert!(!id.is_empty());
+            assert_eq!((name.as_str(), answer.as_str()), ("shell", "a.txt"));
+            assert_eq!(input, &json!({ "cmd": "ls" }));
+        }
+    }
+
+    #[test]
+    fn several_imported_calls_in_one_line_appear_once_each_with_their_own_result() {
+        let lines = [
+            json!({ "session_id": "s", "timestamp": 1_797_768_000, "role": "assistant", "tool_calls": [
+                { "id": "c1", "name": "shell", "input": { "cmd": "ls" } },
+                { "id": "c2", "function": { "name": "Read", "arguments": "{\"path\":\"a.txt\"}" } },
+            ] }),
+            json!({ "session_id": "s", "timestamp": 1_797_768_001, "role": "tool", "tool_call_id": "c2", "content": "text of a" }),
+            json!({ "session_id": "s", "timestamp": 1_797_768_002, "role": "tool", "tool_call_id": "c1", "content": "a.txt" }),
+        ];
+        let expected: [CallInChat; 2] = [
+            (
+                "c1".into(),
+                "shell".into(),
+                json!({ "cmd": "ls" }),
+                "a.txt".into(),
+            ),
+            (
+                "c2".into(),
+                "Read".into(),
+                json!({ "path": "a.txt" }),
+                "text of a".into(),
+            ),
+        ];
+        for calls in calls_in_both_chats(&lines) {
+            assert_eq!(calls, expected);
+        }
     }
 
     #[test]

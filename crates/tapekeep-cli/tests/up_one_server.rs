@@ -313,6 +313,44 @@ esac
     }
 
     #[test]
+    fn json_stays_one_object_when_the_server_moves_or_is_replaced() {
+        let home = Home::new(2);
+        let (old, new) = (home.ports[0], home.ports[1]);
+        fs::write(home.path("tapekeepd"), format!("{DAEMON}# old\n")).unwrap();
+        home.up_on(old, &[]);
+        let up = |port: u16| -> serde_json::Value {
+            let out = home.up(&["--json", "--port", &port.to_string()]);
+            assert!(out.status.success(), "{}", text(&out));
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let moved = up(new);
+        assert_eq!(
+            moved["server"]["moved_from"],
+            format!("http://127.0.0.1:{old}")
+        );
+        fs::write(home.path("tapekeepd"), DAEMON).unwrap();
+        let replaced = up(new);
+        assert_eq!(replaced["server"]["was_outdated"], true);
+        assert_eq!(up(new)["server"]["was_outdated"], false);
+    }
+
+    #[test]
+    fn json_of_a_background_start_is_one_object() {
+        let home = Home::new(1);
+        let port = home.ports[0].to_string();
+        let daemon = home.path("tapekeepd");
+        let daemon = daemon.to_str().unwrap();
+        let args = ["up", "--background", "--json", "--port", &port];
+        let out = home.run(&[&args[..], &["--tapekeepd", daemon]].concat());
+        assert!(out.status.success(), "{}", text(&out));
+        let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["completed"], true);
+        assert_eq!(answer["server"]["is_service"], true);
+        assert_eq!(answer["services"].as_array().unwrap().len(), 2);
+        assert!(answer["sign_in"]["password"].is_string(), "{answer}");
+    }
+
+    #[test]
     fn the_service_takes_over_from_a_plain_up() {
         let home = Home::new(1);
         let port = home.ports[0];
@@ -405,7 +443,7 @@ esac
                 "{}",
                 text(&refused)
             );
-            assert_eq!(home.serving(), []);
+            assert_eq!(home.serving(), [0_u16; 0]);
 
             let shown = home.up_on(new, &[]);
             assert!(!shown.contains("Moved"), "{shown}");
@@ -615,7 +653,7 @@ esac
         home.up_on(old, &[]);
         assert_eq!(home.serving(), [old]);
         text_of_success(&home.run(&["down"]));
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
         drop(listen(old));
     }
 
@@ -631,7 +669,7 @@ esac
             "{}",
             text(&out)
         );
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
         fs::remove_file(home.path("no-server-file")).unwrap();
         home.up_on(port, &[]);
         assert_eq!(home.serving(), [port]);
@@ -691,7 +729,7 @@ esac
             text(&out)
         );
         text_of_success(&home.run(&["down"]));
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
     }
 
     #[test]
@@ -903,7 +941,7 @@ esac
             home.up_on(home.ports[0], more);
             let shown = text_of_success(&home.run(&["down"]));
             assert_eq!(shown.contains("at your next login"), is_service, "{shown}");
-            assert_eq!(home.serving(), []);
+            assert_eq!(home.serving(), [0_u16; 0]);
         }
     }
 
@@ -1039,7 +1077,7 @@ esac
         let nowhere = home.path("empty");
         let out = home.command(&["down"]).env("PATH", nowhere).output();
         text_of_success(&out.unwrap());
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
     }
 
     #[test]

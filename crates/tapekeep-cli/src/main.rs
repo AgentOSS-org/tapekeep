@@ -817,6 +817,11 @@ impl ClientConfig {
         Ok(dropped)
     }
 
+    // why: the archive on this computer takes every repo, unless somebody chose which ones
+    fn take_all_repos_without_a_list(&mut self) {
+        self.capture_all_repos |= self.allowed_repos.is_empty();
+    }
+
     // why: configs from before `local_archive` name an archive made by `up` only by its address
     fn is_unnamed_local_archive(&self) -> bool {
         self.local_archive.is_none()
@@ -1559,6 +1564,21 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
         && let Some(raw) = harness
     {
         *raw = canonical_harness(raw)?;
+    }
+    let keeps_running = matches!(
+        &cmd,
+        Command::Up {
+            once: false,
+            background: false,
+            ..
+        }
+    );
+    if json_mode && keeps_running {
+        return Err(CliError::new(
+            E_INVALID_INPUT,
+            "`tapekeep up --json` prints one JSON object when it is done, so it needs `--once` or `--background`",
+            "Run `tapekeep up --once --json` for one import, or `tapekeep up --background --json` to keep recording.",
+        ));
     }
     // why: a usage error must not depend on which server has the archive port
     let telemetry_without_watcher = match &cmd {
@@ -3455,6 +3475,9 @@ async fn run_legacy_commands(
             leave_team: _,
         } => {
             let port = port.unwrap_or(DEFAULT_PORT);
+            if json_mode {
+                first_run::keep_stdout_for_json();
+            }
             if background && cfg!(windows) {
                 bail!(NO_WINDOWS_SERVICE);
             }
@@ -3496,10 +3519,12 @@ async fn run_legacy_commands(
             let user_name = system_user_name();
             // why: after a question that got no answer, nobody sits there to answer another one
             let has_answered = program.is_none() || !is_new_question || amp_answer.is_some();
+            let untold = UntoldSignIn::default();
             let sign_in = SignIn {
                 user_name: &user_name,
                 typed: handle.as_deref(),
                 may_ask: !json_mode && has_answered && open::is_person_there(),
+                untold: json_mode.then_some(&untold),
             };
             let local_url = format!("http://127.0.0.1:{port}");
             let mut cfg = load_config(&config_dir)?;
@@ -3512,7 +3537,7 @@ async fn run_legacy_commands(
                 finish_old_queue_first(&state_dir, &server_id(&cfg), &server_id(&local))?;
             }
             let is_shown = first_run::is_shown(has_person);
-            if !is_shown && !sign_in.may_ask && !db_path.exists() {
+            if !is_shown && !json_mode && !sign_in.may_ask && !db_path.exists() {
                 eprintln!("{FIRST_IMPORT}");
             }
             let new_handle = create_local_archive(&daemon_bin, &db_path, &sign_in)?;
@@ -3544,7 +3569,7 @@ async fn run_legacy_commands(
             }
             local.server_url = Some(local_url.clone());
             local.send_from = None;
-            local.capture_all_repos = true;
+            local.take_all_repos_without_a_list();
             if amp_answer.is_some() {
                 local.amp_chats = amp_answer;
                 local.amp_program = amp::installed();
@@ -3565,7 +3590,8 @@ async fn run_legacy_commands(
                 command: UP,
             };
             let mut use_service = background || places.starts_elsewhere_at_login(port);
-            if let Some(old) = places.move_to(&http, port).await? {
+            let moved_from = places.move_to(&http, port).await?;
+            if let Some(old) = moved_from {
                 first_run::tell(&moved(old, port));
             }
             let outdated = places.stop_outdated(&http, port, &daemon_bin).await?;
@@ -3630,6 +3656,7 @@ async fn run_legacy_commands(
                 };
                 spawned_pid = Some(start.run(&http).await?);
             }
+            let was_outdated = outdated.is_some();
             if let Some(started_by) = outdated {
                 first_run::tell(restarted(started_by));
             }
@@ -3680,12 +3707,14 @@ async fn run_legacy_commands(
                     let mut said = ImportProgress::new(&local_url);
                     let has_ended = Arc::clone(&amp_server.has_ended);
                     let receiver = otlp_task.as_ref().map(|(_, serving)| serving.receiver());
+                    let untold = Arc::clone(&untold.0);
                     amp_server.stop_with(
                         format!("Import stopped, `tapekeep up` continues it later. The server keeps running at {local_url} (`tapekeep down` stops it)."),
                         move || {
                             if let Some(receiver) = receiver {
                                 receiver.store_the_rest();
                             }
+                            tell_unfinished(&untold);
                         },
                     );
                     let import = collecting.run(&cfg, collector, &mut amp_server, |p| {
@@ -3693,6 +3722,7 @@ async fn run_legacy_commands(
                         if !*ended {
                             match &show {
                                 Some(show) => show.progress(p),
+                                None if json_mode => {}
                                 None => said.show(p),
                             }
                         }
@@ -3730,6 +3760,9 @@ async fn run_legacy_commands(
             if let Some(show) = &show {
                 let services = bg_service.iter().chain(&watcher_service);
                 let mut notes: Vec<_> = services.filter_map(service_note).collect();
+                if !cfg.capture_all_repos {
+                    notes.push(format!("Repos: {}", describe_capture_policy(&cfg)));
+                }
                 let amp = load_amp_status(&state_dir);
                 notes.extend(amp::describe(&cfg, amp.as_ref()).map(|line| format!("Amp: {line}")));
                 notes.extend(claude_folders_hint(&claude_folders_not_read(
@@ -3751,6 +3784,41 @@ async fn run_legacy_commands(
                     is_once: once || background,
                 })
                 .await;
+            } else if json_mode {
+                let queue = QueueStatus::read(&state_dir, &server_id(&cfg))?;
+                let is_enabled = |s: &ServiceInstallOutcome| s.enabled;
+                let records_in_background = watcher_service.as_ref().is_some_and(is_enabled);
+                let services: Vec<_> = bg_service.iter().chain(&watcher_service).collect();
+                let answer = serde_json::json!({
+                    "completed": watcher_service.as_ref().is_none_or(is_enabled),
+                    "url": local_url,
+                    "console": format!("{local_url}/sessions"),
+                    "database": db_path,
+                    "server": {
+                        "started_pid": spawned_pid,
+                        "log": spawned_pid.map(|_| &log_path),
+                        "is_service": bg_service.as_ref().is_some_and(is_enabled),
+                        "was_outdated": was_outdated,
+                        "moved_from": moved_from.map(|old| format!("http://{old}")),
+                    },
+                    "services": services,
+                    "stops_at_logout": records_in_background && background::stops_at_logout(),
+                    "capture_all_repos": cfg.capture_all_repos,
+                    "allowed_repos": cfg.allowed_repos,
+                    "import": collected.as_ref().map(|c| serde_json::json!({
+                        "events": c.events,
+                        "logs": c.logs,
+                        "still_being_written": c.waiting,
+                        "errors": c.errors,
+                        "closed_folders": c.closed,
+                        "without_folder": c.without_folder,
+                    })),
+                    "queue": queue,
+                    "amp": amp::describe(&cfg, load_amp_status(&state_dir).as_ref()),
+                    "claude_folders_not_read": claude_folders_not_read(&cfg, cli_harness_dirs),
+                    "sign_in": untold.take(),
+                });
+                println!("{}", serde_json::to_string_pretty(&answer)?);
             } else {
                 println!("Tapekeep local archive is live:");
                 println!("  Console  : {local_url}/sessions");
@@ -3790,6 +3858,7 @@ async fn run_legacy_commands(
                         "  OTLP RX  : http://{bound} (POST /v1/logs, /v1/traces, /v1/metrics, /v1/events)"
                     );
                 }
+                println!("  Repos    : {}", describe_capture_policy(&cfg));
                 print_import(
                     collected.as_ref(),
                     &QueueStatus::read(&state_dir, &server_id(&cfg))?,
@@ -3820,10 +3889,13 @@ async fn run_legacy_commands(
                             refresh_live_watch_config(
                                 &config_dir,
                                 cfg,
-                                Some(&own_server_id),
+                                None,
                                 cli_harness_dirs,
                                 &mut last_cfg_mtime,
                             );
+                            if server_id(cfg) == own_server_id {
+                                cfg.take_all_repos_without_a_list();
+                            }
                             if let Some((_, serving)) = &otlp_task {
                                 serving.take_over(capture_settings(cfg));
                             }
@@ -3839,7 +3911,7 @@ async fn run_legacy_commands(
                 serving.stop();
             }
             if let Some(service) = &watcher_service {
-                background::after_the_start(service.enabled)?;
+                background::after_the_start(service.enabled, json_mode)?;
             }
         }
 
@@ -3893,6 +3965,7 @@ async fn run_legacy_commands(
                         user_name: &user_name,
                         typed: None,
                         may_ask: !json_mode && open::is_person_there(),
+                        untold: None,
                     };
                     if create_local_archive(&daemon_bin, &db_path, &sign_in)?.is_some() {
                         println!("Run `{UP_CMD}` to collect your sessions into this archive.\n");
@@ -5505,6 +5578,35 @@ struct SignIn<'a> {
     user_name: &'a str,
     typed: Option<&'a str>,
     may_ask: bool,
+    untold: Option<&'a UntoldSignIn>,
+}
+
+// why: nothing can show a new password again, so with `--json` it is printed even if `up` fails later
+#[derive(Default)]
+struct UntoldSignIn(Arc<Mutex<Option<serde_json::Value>>>);
+
+impl UntoldSignIn {
+    fn keep(&self, sign_in: serde_json::Value) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(sign_in);
+    }
+
+    fn take(&self) -> Option<serde_json::Value> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+impl Drop for UntoldSignIn {
+    fn drop(&mut self) {
+        tell_unfinished(&self.0);
+    }
+}
+
+fn tell_unfinished(untold: &Mutex<Option<serde_json::Value>>) {
+    let sign_in = untold.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(sign_in) = sign_in {
+        let answer = serde_json::json!({ "completed": false, "sign_in": sign_in });
+        println!("{answer:#}");
+    }
 }
 
 const FIRST_IMPORT: &str = "Creating the archive and importing your existing sessions. With hundreds of sessions this takes a few minutes.";
@@ -5604,9 +5706,6 @@ fn create_local_archive(
     if has_own {
         println!("Your sign-in: {handle}, with the password you chose.\n");
     } else {
-        println!("Sign-in for the web app (save it now, it is shown only once):");
-        println!("  handle   : {handle}");
-        println!("  password : {password}");
         let reset = quoting::command(&[
             &daemon_bin.to_string_lossy(),
             "--db",
@@ -5617,10 +5716,21 @@ fn create_local_archive(
             "--password",
             quoting::NEW_PASSWORD,
         ]);
-        println!("  (Reset anytime via: {reset})\n");
+        if let Some(untold) = sign_in.untold {
+            untold.keep(serde_json::json!({
+                "handle": handle,
+                "password": password,
+                "reset_command": reset,
+            }));
+        } else {
+            println!("Sign-in for the web app (save it now, it is shown only once):");
+            println!("  handle   : {handle}");
+            println!("  password : {password}");
+            println!("  (Reset anytime via: {reset})\n");
+        }
     }
     fs::rename(&unfinished, db_path)?;
-    if !was_asked && sign_in.typed.is_none() {
+    if sign_in.untold.is_none() && !was_asked && sign_in.typed.is_none() {
         explain_handle(sign_in.user_name, &handle);
     }
     Ok(Some(handle))
@@ -5684,6 +5794,7 @@ fn capture_settings(cfg: &ClientConfig) -> otlp_rx::CaptureSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use tapekeep_schema::{BatchEnvelope, IngestAck, WIRE_SCHEMA_VERSION};
 
     #[test]
@@ -6101,6 +6212,55 @@ allowed_repos = []
         );
         own.feedback_enabled = true;
         assert!(reload(&own));
+    }
+
+    #[test]
+    fn the_own_archive_takes_every_repo_only_without_a_list() {
+        for (listed, saved_all, takes_all) in [
+            (&[][..], false, true),
+            (&[], true, true),
+            (&["acme/app"], false, false),
+            (&["acme/app"], true, true),
+        ] {
+            let mut cfg = ClientConfig {
+                capture_all_repos: saved_all,
+                allowed_repos: listed.iter().map(ToString::to_string).collect(),
+                ..ClientConfig::default()
+            };
+            cfg.take_all_repos_without_a_list();
+            assert_eq!(cfg.capture_all_repos, takes_all, "{listed:?} {saved_all}");
+        }
+    }
+
+    #[test]
+    fn completions_name_every_command() {
+        let cli = <Cli as clap::CommandFactory>::command();
+        let shown = cli.get_subcommands().filter(|c| !c.is_hide_set());
+        let expected: BTreeSet<&str> = shown.map(clap::Command::get_name).collect();
+        let between = |script: &'static str, start: &str, end: &str| {
+            let (_, rest) = script.split_once(start).unwrap();
+            rest.split_once(end).unwrap().0
+        };
+        let bash = between(render_completions("bash").unwrap(), "local cmds=\"", "\"");
+        let fish = between(render_completions("fish").unwrap(), "for cmd in ", "\n");
+        let zsh = between(render_completions("zsh").unwrap(), "cmds=(\n", "\n  )");
+        let zsh = zsh.lines().map(|line| {
+            let (name, about) = line.trim().trim_matches('\'').split_once(':').unwrap();
+            assert!(!about.is_empty(), "{line}");
+            name
+        });
+        for (shell, names) in [
+            ("bash", bash.split_whitespace().collect::<Vec<_>>()),
+            ("fish", fish.split_whitespace().collect()),
+            ("zsh", zsh.collect()),
+        ] {
+            assert_eq!(names.len(), expected.len(), "{shell}: {names:?}");
+            assert_eq!(
+                names.into_iter().collect::<BTreeSet<_>>(),
+                expected,
+                "{shell}"
+            );
+        }
     }
 
     #[test]

@@ -544,7 +544,7 @@ pub fn render_completions(shell: &str) -> Result<&'static str, CliError> {
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(r#"_tapekeep_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
-  local cmds="discover audit harnesses preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions uninstall"
+  local cmds="discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions update uninstall"
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
   fi
@@ -558,6 +558,7 @@ _tapekeep() {
     'discover:Scan read-only for installed local harnesses'
     'audit:Local forensics for expiring files, tokens, cache savings, and secrets'
     'harnesses:List standard harness paths and interactively add or remove custom profile folders'
+    'amp:Get your Amp chats with your own amp program, or stop getting them'
     'preview:Dry-run client-side secret redactor'
     'init:Initialize local opt-in config'
     'connect:One-command team onboarding with token verify, backfill, and background watcher'
@@ -578,6 +579,7 @@ _tapekeep() {
     'feedback:Opt-in default-OFF redacted feedback reporting'
     'doctor:Secret-redacted local and remote diagnostics'
     'completions:Generate shell completion scripts'
+    'update:Install the newest signed release'
     'uninstall:Remove installed binaries, completions, and service units'
   )
   _describe 'command' cmds
@@ -585,7 +587,7 @@ _tapekeep() {
 compdef _tapekeep tapekeep
 "#),
         "fish" => Ok(r#"complete -c tapekeep -f
-for cmd in discover audit harnesses preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions uninstall
+for cmd in discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions update uninstall
   complete -c tapekeep -n "__fish_use_subcommand" -a $cmd
 end
 "#),

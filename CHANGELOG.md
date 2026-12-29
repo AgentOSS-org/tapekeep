@@ -16,6 +16,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - More ways to write a secret are hidden: `--token X`, `--secret X`, `docker login -p`, `redis-cli -a`, `http -a`, `DB_PASS`, `MYSQL_PWD`, `pass` and `pwd` in JSON, any `Authorization` value, `PRIVATE-TOKEN`, `X-Vault-Token` and other `*-Token` or `*-Secret` headers, tokens and unescaped passwords in URLs, `.netrc`, Azure `AccountKey`, YAML blocks, SQL passwords, age keys, Telegram bot tokens, `otpauth://` links and some passwords and keys under 8 characters. Working folders such as `PWD=/home/me` and placeholders such as `--token <TOKEN>` stay readable. Chats that are already in the archive stay as they are.
 - An unknown name in `redact.toml`, such as `[[custom_rule]]` for `[[custom_rules]]`, or an empty `pattern` stops with an error. Before, the rule was silently left out.
 - A `.traceignore` rule with an accent matches a folder however its name stores the accent.
+- `tapekeep up` keeps the repositories you chose with `tapekeep init --allow-repo`, imports only those, and shows which ones it collects. Before, it switched your saved choice to all repositories without saying so. If you ran `up` with a list before, run `tapekeep init --allow-repo` with your repositories once more. What is already in the archive stays there. Without a list, `up` still imports everything.
 
 ### Security
 
@@ -64,6 +65,10 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - An OpenTelemetry request with a wrong gzip checksum is refused. Before, its content was stored.
 - An OpenTelemetry request with damaged chunked encoding gets a 400 at once. Before, it waited 10 seconds and closed without an answer.
 - `install.sh` says that a proxy, VPN or firewall may be the reason when a download is refused with 403, and where to download by hand. If a sign-in page comes back instead of a release file, it says so and no longer reports a wrong signature.
+- `tapekeep export --format chat-openai` and `chat-anthropic` keep the tool arguments, names and ids of sessions that came in through `tapekeep ingest`. Before, the arguments could become one line of text under `summary`.
+- `tapekeep up --once --json` and `tapekeep up --background --json` print one JSON object, also at the first start, where it holds the new password. `tapekeep up --json` alone stops with `E_INVALID_INPUT`, because it would never finish. Before, all of them printed text.
+- `tapekeep ingest --json` says when your repository list held everything back, with `E_INVALID_INPUT` and exit code 2. Before, it was `E_INTERNAL` with a hint about `tapekeep doctor`. Without `--json` the exit code is now 2 as well.
+- Shell completions for bash, zsh and fish know `amp` and `update`.
 
 ## [1.0.5] - 2026-12-28
 
