@@ -1596,6 +1596,7 @@ const NOT_TEAM_DATA: &[(&str, &str)] = &[
     ),
     ("verify_operator_session", "decides who the caller is"),
     ("verify_bearer_token", "decides who the caller is"),
+    ("find_stopped_token", "needs the secret of that token"),
     (
         "revoke_operator_session",
         "needs the secret of that session",

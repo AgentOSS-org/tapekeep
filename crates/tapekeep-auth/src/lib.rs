@@ -434,6 +434,8 @@ pub struct AuthRateLimiter {
 struct RateLimiterState {
     ip_hits: HashMap<String, IpTracker>,
     handle_failures: HashMap<String, FailureTracker>,
+    signed_in_from: HashMap<String, HashMap<String, Instant>>,
+    refused_tokens: HashMap<String, Instant>,
     cleaned_at: Option<Instant>,
 }
 
@@ -449,6 +451,7 @@ struct FailureTracker {
     locked_until: Option<Instant>,
     last_try: Instant,
     refusals: Refusals,
+    tried_against: Option<Vec<u8>>,
 }
 
 // why: the audit log gets one line for each lock, or a flood of refused tries could fill the disk
@@ -468,6 +471,10 @@ impl Refusals {
 
 const CLEAN_EVERY: Duration = Duration::from_secs(60);
 const MAX_TRACKED_HANDLES: usize = 100_000;
+const KNOWN_ADDRESS_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const MAX_KNOWN_ADDRESSES: usize = 16;
+const REPORT_TOKEN_EVERY: Duration = Duration::from_secs(60);
+const MAX_TOKEN_REPORTS: usize = 20;
 
 impl RateLimiterState {
     fn forget_old(&mut self, now: Instant, window: Duration) {
@@ -487,6 +494,26 @@ impl RateLimiterState {
         // why: forgetting sooner than the longest lock would give more tries than waiting it out
         self.handle_failures
             .retain(|_, t| now.duration_since(t.last_try) <= LONGEST_LOCKOUT);
+        self.signed_in_from.retain(|_, addresses| {
+            addresses.retain(|_, &mut last| now.duration_since(last) <= KNOWN_ADDRESS_FOR);
+            !addresses.is_empty()
+        });
+    }
+
+    fn is_known_address(&self, bucket: &str, handle: &str) -> bool {
+        self.signed_in_from
+            .get(handle)
+            .is_some_and(|addresses| addresses.contains_key(bucket))
+    }
+
+    // why: strangers can lock a name for everybody, so an address its owner signs in from has a count of its own
+    fn failures_key(&self, bucket: &str, handle: &str) -> String {
+        if self.is_known_address(bucket, handle) {
+            // why: no handle contains an @, so this never equals another name
+            format!("{handle}@{bucket}")
+        } else {
+            handle.to_string()
+        }
     }
 
     fn count_failure(&mut self, handle: &str, now: Instant, base_lockout: Duration) {
@@ -503,6 +530,7 @@ impl RateLimiterState {
                 locked_until: None,
                 last_try: now,
                 refusals: Refusals::default(),
+                tried_against: None,
             });
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         entry.last_try = now;
@@ -554,14 +582,17 @@ impl AuthRateLimiter {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.forget_old(now, self.window);
 
-        if let Some(tracker) = handle.and_then(|h| guard.handle_failures.get_mut(h))
+        let bucket = rate_limit_key(ip);
+        let key = handle.map(|h| guard.failures_key(&bucket, h));
+        if let Some(tracker) = key
+            .as_ref()
+            .and_then(|key| guard.handle_failures.get_mut(key))
             && let Some(until) = tracker.locked_until
             && until > now
         {
             return Err(tracker.refusals.refuse(until - now));
         }
 
-        let bucket = rate_limit_key(ip);
         let from_ip = guard.ip_hits.entry(bucket).or_default();
         while let Some(&front) = from_ip.hits.front() {
             if now.duration_since(front) > self.window {
@@ -578,15 +609,71 @@ impl AuthRateLimiter {
         from_ip.hits.push_back(now);
         from_ip.refusals = Refusals::default();
 
-        if let Some(handle) = handle {
-            guard.count_failure(handle, now, self.base_lockout);
+        if let Some(key) = key {
+            guard.count_failure(&key, now, self.base_lockout);
         }
         Ok(())
     }
 
-    pub fn record_success(&self, handle: &str) {
+    // why: a person who just got a new password must not wait for a lock that wrong tries at the old one caused
+    pub fn forget_tries_at_old_password(
+        &self,
+        ip: &str,
+        handle: &str,
+        password_hash: &str,
+    ) -> bool {
+        let current = hash_opaque_secret(password_hash);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.handle_failures.remove(handle);
+        let key = guard.failures_key(&rate_limit_key(ip), handle);
+        let Some(tracker) = guard.handle_failures.get_mut(&key) else {
+            return false;
+        };
+        let is_new = tracker
+            .tried_against
+            .as_ref()
+            .is_some_and(|old| *old != current);
+        if is_new {
+            tracker.consecutive_failures = 0;
+            tracker.locked_until = None;
+            tracker.refusals = Refusals::default();
+        }
+        tracker.tried_against = Some(current);
+        is_new
+    }
+
+    pub fn record_success(&self, ip: &str, handle: &str) {
+        let now = Instant::now();
+        let bucket = rate_limit_key(ip);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = guard.failures_key(&bucket, handle);
+        guard.handle_failures.remove(&key);
+        let addresses = guard.signed_in_from.entry(handle.to_string()).or_default();
+        addresses.insert(bucket, now);
+        if addresses.len() > MAX_KNOWN_ADDRESSES
+            && let Some(oldest) = addresses
+                .iter()
+                .min_by_key(|(_, last)| **last)
+                .map(|(address, _)| address.clone())
+        {
+            addresses.remove(&oldest);
+        }
+    }
+
+    // why: requests from many addresses could fill the disk too, so the number of addresses is limited as well
+    pub fn should_report_token(&self, ip: &str) -> bool {
+        self.should_report_token_at(ip, Instant::now())
+    }
+
+    fn should_report_token_at(&self, ip: &str, now: Instant) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let reported = &mut guard.refused_tokens;
+        reported.retain(|_, &mut at| now.duration_since(at) < REPORT_TOKEN_EVERY);
+        let bucket = rate_limit_key(ip);
+        if reported.len() >= MAX_TOKEN_REPORTS || reported.contains_key(&bucket) {
+            return false;
+        }
+        reported.insert(bucket, now);
+        true
     }
 }
 
@@ -666,8 +753,76 @@ mod tests {
             rl.start_attempt("192.0.2.5", Some("dev")).unwrap();
         }
         assert!(is_refused(&rl.start_attempt("192.0.2.6", Some("dev"))));
-        rl.record_success("dev");
+        rl.record_success("192.0.2.5", "dev");
         assert!(rl.start_attempt("192.0.2.6", Some("dev")).is_ok());
+    }
+
+    #[test]
+    fn strangers_cannot_lock_an_address_the_person_signs_in_from() {
+        let rl = AuthRateLimiter::new(Duration::from_secs(60), 50, Duration::from_secs(10));
+        let home = "2001:db8:abcd:1::1";
+        rl.start_attempt(home, Some("dev")).unwrap();
+        rl.record_success(home, "dev");
+        for n in 0..5 {
+            rl.start_attempt(&format!("192.0.2.{n}"), Some("dev"))
+                .unwrap();
+        }
+        assert!(is_refused(&rl.start_attempt("192.0.2.9", Some("dev"))));
+        assert!(rl.start_attempt("2001:db8:abcd:1::2", Some("dev")).is_ok());
+        rl.record_success(home, "dev");
+        assert!(is_refused(&rl.start_attempt("192.0.2.9", Some("dev"))));
+
+        for _ in 0..5 {
+            rl.start_attempt(home, Some("dev")).unwrap();
+        }
+        assert!(is_refused(&rl.start_attempt(home, Some("dev"))));
+        assert!(rl.start_attempt(home, Some("ops")).is_ok());
+    }
+
+    #[test]
+    fn only_a_changed_password_ends_a_lock() {
+        let rl = AuthRateLimiter::new(Duration::from_secs(60), 50, Duration::from_secs(10));
+        for known in [false, true] {
+            if known {
+                rl.record_success("192.0.2.5", "dev");
+            }
+            for _ in 0..5 {
+                rl.start_attempt("192.0.2.5", Some("dev")).unwrap();
+                assert!(!rl.forget_tries_at_old_password("192.0.2.5", "dev", "old"));
+            }
+            assert!(is_refused(&rl.start_attempt("192.0.2.5", Some("dev"))));
+            assert!(!rl.forget_tries_at_old_password("192.0.2.5", "dev", "old"));
+            assert!(is_refused(&rl.start_attempt("192.0.2.5", Some("dev"))));
+            assert!(rl.forget_tries_at_old_password("192.0.2.5", "dev", "new"));
+            assert!(rl.start_attempt("192.0.2.5", Some("dev")).is_ok());
+            assert!(!rl.forget_tries_at_old_password("192.0.2.5", "dev", "new"));
+        }
+    }
+
+    #[test]
+    fn known_addresses_are_few_and_forgotten_after_a_month() {
+        let rl = AuthRateLimiter::default_production();
+        for n in 0..=MAX_KNOWN_ADDRESSES {
+            rl.record_success(&format!("192.0.2.{n}"), "dev");
+        }
+        let mut state = rl.inner.lock().unwrap();
+        assert_eq!(state.signed_in_from["dev"].len(), MAX_KNOWN_ADDRESSES);
+        assert!(!state.is_known_address("192.0.2.0", "dev"));
+        state.forget_old(Instant::now() + KNOWN_ADDRESS_FOR * 2, rl.window);
+        assert!(state.signed_in_from.is_empty());
+    }
+
+    #[test]
+    fn a_refused_token_is_reported_once_a_minute_for_each_address() {
+        let rl = AuthRateLimiter::default_production();
+        let now = Instant::now();
+        assert!(rl.should_report_token_at("2001:db8::1", now));
+        assert!(!rl.should_report_token_at("2001:db8::2", now));
+        let reported = (0..500)
+            .filter(|n| rl.should_report_token_at(&format!("10.0.{}.{}", n / 250, n % 250), now))
+            .count();
+        assert_eq!(reported, MAX_TOKEN_REPORTS - 1);
+        assert!(rl.should_report_token_at("2001:db8::1", now + REPORT_TOKEN_EVERY));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::empty_archive;
+use common::{Database, empty_archive};
 use reqwest::Client;
 use tapekeep_auth::{
     AuthRateLimiter, HashParams, McpSessionSigner, OperatorRole, PasswordHasher, hash_password_sync,
@@ -152,4 +152,46 @@ async fn a_username_nobody_can_have_is_refused_and_not_written_down() {
     }
     assert_eq!(server.sign_in("192.0.2.99", &long, PASSWORD).await, 429);
     assert_eq!(server.sign_in("192.0.2.1", "zoe", PASSWORD).await, 303);
+}
+
+#[tokio::test]
+async fn strangers_cannot_lock_someone_out_where_they_signed_in_before() {
+    let archive = empty_archive().await;
+    let server = Server::start(Arc::clone(&archive.store)).await;
+    assert_eq!(server.sign_in("198.51.100.7", "zoe", PASSWORD).await, 303);
+    for n in 1..=5 {
+        let address = format!("192.0.2.{n}");
+        assert_eq!(server.sign_in(&address, "zoe", "wrong-password").await, 401);
+    }
+    assert_eq!(server.sign_in("203.0.113.9", "zoe", PASSWORD).await, 429);
+    assert_eq!(server.sign_in("198.51.100.7", "zoe", PASSWORD).await, 303);
+    assert_eq!(server.sign_in("203.0.113.9", "zoe", PASSWORD).await, 429);
+}
+
+#[tokio::test]
+async fn a_reset_password_works_at_once_on_a_running_server() {
+    let archive = empty_archive().await;
+    let server = Server::start(Arc::clone(&archive.store)).await;
+    for n in 1..=5 {
+        let address = format!("192.0.2.{n}");
+        assert_eq!(server.sign_in(&address, "zoe", "wrong-password").await, 401);
+    }
+    assert_eq!(server.sign_in("203.0.113.9", "zoe", PASSWORD).await, 429);
+
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tapekeepd"));
+    match &archive.database {
+        Database::Sqlite(path) => command.arg("--db").arg(path),
+        Database::Postgres(url) => command.arg("--postgres-url").arg(url),
+    };
+    let new = "another-made-up-password-43";
+    let done = command
+        .args(["reset-password", "--handle", "zoe", "--password", new])
+        .env_clear()
+        .env("HOME", archive.dir.path())
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+
+    assert_eq!(server.sign_in("203.0.113.9", "zoe", PASSWORD).await, 401);
+    assert_eq!(server.sign_in("203.0.113.9", "zoe", new).await, 303);
 }

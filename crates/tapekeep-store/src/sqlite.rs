@@ -1766,6 +1766,30 @@ impl ArchiveStore for SqliteStore {
         Ok(Some(caller))
     }
 
+    async fn find_stopped_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<crate::StoppedToken>, StoreError> {
+        let token_hash = token_hash.to_vec();
+        let now = Utc::now().to_rfc3339();
+        self.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT token_id, actor_handle FROM tokens
+                     WHERE token_hash = ?1 AND (revoked_at IS NOT NULL OR expires_at <= ?2)",
+                    params![token_hash, now],
+                    |r| {
+                        Ok(crate::StoppedToken {
+                            token_id: r.get(0)?,
+                            actor_handle: r.get(1)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
+
     async fn revoke_token(&self, token_id: &str, actor: &CallerContext) -> Result<(), StoreError> {
         let token_id = token_id.to_string();
         let actor = actor.clone();
@@ -1875,21 +1899,6 @@ impl ArchiveStore for SqliteStore {
                 team_default_vis_s,
             )) = tok_row
             else {
-                append_audit_in_tx(
-                    &tx,
-                    &NewAuditEntry {
-                        actor_type: "token".into(),
-                        actor_id: "unknown".into(),
-                        actor_handle: "unknown".into(),
-                        action: "ingest.batch".into(),
-                        target_type: Some("batch".into()),
-                        target_id: Some(idem_key),
-                        outcome: "deny_auth".into(),
-                        detail_json: r#"{"reason":"unknown_token"}"#.into(),
-                    },
-                    &now,
-                )?;
-                tx.commit()?;
                 return Err(StoreError::Unauthorized("invalid bearer token".into()));
             };
 
