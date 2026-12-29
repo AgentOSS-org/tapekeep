@@ -224,6 +224,8 @@ fn unreadable_body(refused: &JsonRejection) -> Response {
 }
 
 const MAX_BODY_OF_UNKNOWN_SENDER: usize = 2 * 1024 * 1024;
+const DISCARD_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 200;
 
 fn check_protocol_version(headers: &HeaderMap) -> Result<(), Response> {
     if let Some(raw) = headers
@@ -583,6 +585,9 @@ async fn login_submit(
     headers: HeaderMap,
     form: Result<Form<LoginForm>, FormRejection>,
 ) -> Response {
+    if let Err(r) = check_same_origin(&state, &headers) {
+        return r;
+    }
     let form = match form {
         Ok(Form(form)) => form,
         Err(e) => {
@@ -602,10 +607,21 @@ async fn login_submit(
     let handle = is_valid_handle(&handle_norm).then_some(handle_norm.as_str());
     let shown_handle = handle.unwrap_or("(not a valid username)");
 
+    let mut attempt = state.rate_limiter.start_attempt(&ip, handle);
+    // why: `tapekeepd reset-password` runs in another process, and only the stored password shows it here
+    if attempt.is_err()
+        && let Some(handle) = handle
+        && let Ok(Some(op)) = state.store.find_operator_by_handle(handle).await
+        && state
+            .rate_limiter
+            .forget_tries_at_old_password(&ip, handle, &op.password_hash)
+    {
+        attempt = state.rate_limiter.start_attempt(&ip, Some(handle));
+    }
     if let Err(tapekeep_auth::AuthError::RateLimited {
         retry_after_secs,
         is_first_refusal,
-    }) = state.rate_limiter.start_attempt(&ip, handle)
+    }) = attempt
     {
         if is_first_refusal {
             let _ = state
@@ -672,6 +688,9 @@ async fn login_submit(
         }
     };
 
+    state
+        .rate_limiter
+        .forget_tries_at_old_password(&ip, &op.handle, &op.password_hash);
     let verified = state
         .hasher
         .verify_password(form.password, op.password_hash.clone())
@@ -725,7 +744,7 @@ async fn login_submit(
     }
 
     // why: the password was right, so a full disk must not count as a wrong try
-    state.rate_limiter.record_success(&handle_norm);
+    state.rate_limiter.record_success(&ip, &handle_norm);
     if let Err(e) = signed_in {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -765,6 +784,9 @@ async fn login_submit(
 }
 
 async fn logout_submit(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_same_origin(&state, &headers) {
+        return r;
+    }
     if let Some(raw) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
         let hash = hash_opaque_secret(&raw);
         let _ = state.store.revoke_operator_session(&hash).await;
@@ -890,7 +912,11 @@ async fn api_mint_token(
     if let Err(r) = check_protocol_version(&headers) {
         return r;
     }
-    let Some(caller) = authenticate_any(&state, &headers).await else {
+    let caller = match authenticate_change(&state, &headers).await {
+        Ok(caller) => caller,
+        Err(r) => return r,
+    };
+    let Some(caller) = caller else {
         return api_error(
             StatusCode::UNAUTHORIZED,
             E_AUTH_REQUIRED,
@@ -1001,8 +1027,64 @@ fn unreadable_batch(why: String) -> Response {
     )
 }
 
+async fn discard(mut body: Body, max_bytes: usize) {
+    let mut left = max_bytes;
+    let read = async {
+        while let Some(Ok(frame)) = body.frame().await {
+            let size = frame.data_ref().map_or(0, Bytes::len);
+            if size > left {
+                break;
+            }
+            left -= size;
+        }
+    };
+    let _ = tokio::time::timeout(DISCARD_FOR, read).await;
+}
+
+// why: anybody can send a made-up token, so nothing else from the request is written down, and not every time
+async fn report_refused_token(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    token_hash: &[u8],
+) {
+    let address = extract_client_ip(headers, peer_ip, &state.trusted_proxies);
+    if !state.rate_limiter.should_report_token(&address) {
+        return;
+    }
+    let stopped = state.store.find_stopped_token(token_hash).await;
+    let (actor_id, actor_handle, outcome, reason) = match stopped {
+        Ok(Some(token)) => (
+            token.token_id,
+            token.actor_handle,
+            "deny_revoked",
+            "token_revoked_or_expired",
+        ),
+        _ => (
+            "unknown".into(),
+            "unknown".into(),
+            "deny_auth",
+            "unknown_token",
+        ),
+    };
+    let _ = state
+        .store
+        .append_audit(NewAuditEntry {
+            actor_type: "token".into(),
+            actor_id,
+            actor_handle,
+            action: "ingest.batch".into(),
+            target_type: None,
+            target_id: None,
+            outcome: outcome.into(),
+            detail_json: json!({ "reason": reason, "address": address }).to_string(),
+        })
+        .await;
+}
+
 async fn api_ingest_batch(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -1018,42 +1100,62 @@ async fn api_ingest_batch(
         );
     };
     let token_hash = hash_opaque_secret(&bearer);
-    let idem_key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("")
-        .to_string();
-    if idem_key.is_empty() {
-        return api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            E_INVALID_INPUT,
-            "missing Idempotency-Key header",
-            "Include an Idempotency-Key header on every POST /v1/ingest/batches request.",
-        );
-    }
-
-    let known_sender = matches!(
-        state.store.verify_bearer_token(&token_hash).await,
-        Ok(Some(_))
-    );
-    let max_body = if known_sender {
-        MAX_BATCH_BYTES
-    } else {
-        MAX_BODY_OF_UNKNOWN_SENDER
-    };
-    let Ok(body) = to_bytes(body, max_body).await else {
-        return if known_sender {
-            too_large()
-        } else {
-            api_error(
+    match state.store.verify_bearer_token(&token_hash).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            report_refused_token(&state, &headers, peer_ip, &token_hash).await;
+            // why: while the sender is still writing, closing would show it a broken connection and not this answer
+            discard(body, MAX_BODY_OF_UNKNOWN_SENDER).await;
+            return api_error(
                 StatusCode::UNAUTHORIZED,
                 E_AUTH_REQUIRED,
-                "invalid bearer token",
+                "this upload token is unknown, revoked or expired",
                 "Run `tapekeep login --url <server> --token <new-token>` to supply an active ingest token.",
-            )
-        };
+            );
+        }
+        // why: a 401 would make every computer pause its uploads because the database had a problem
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                E_INTERNAL,
+                e.to_string(),
+                "Run `tapekeepd doctor` on the archive host to inspect storage health.",
+            );
+        }
+    }
+
+    let idem_key = match headers.get("idempotency-key").map(HeaderValue::as_bytes) {
+        Some(raw) if !raw.trim_ascii().is_empty() => raw.trim_ascii(),
+        _ => {
+            return api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                E_INVALID_INPUT,
+                "missing Idempotency-Key header",
+                "Include an Idempotency-Key header on every POST /v1/ingest/batches request.",
+            );
+        }
+    };
+    let idem_key = match std::str::from_utf8(idem_key) {
+        Ok(key)
+            if key.len() <= MAX_IDEMPOTENCY_KEY_BYTES
+                && key.bytes().all(|b| matches!(b, b' '..=b'~')) =>
+        {
+            key
+        }
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                E_INVALID_INPUT,
+                format!(
+                    "the Idempotency-Key header must be at most {MAX_IDEMPOTENCY_KEY_BYTES} printable ASCII characters"
+                ),
+                "Use a short unique id, such as a ULID or a hash.",
+            );
+        }
+    };
+
+    let Ok(body) = to_bytes(body, MAX_BATCH_BYTES).await else {
+        return too_large();
     };
 
     let is_zstd = headers
@@ -1078,7 +1180,7 @@ async fn api_ingest_batch(
 
     match state
         .store
-        .ingest_batch(&token_hash, &idem_key, &batch)
+        .ingest_batch(&token_hash, idem_key, &batch)
         .await
     {
         Ok(ack) => with_protocol_header((StatusCode::OK, Json(ack)).into_response()),
@@ -1601,7 +1703,11 @@ async fn api_revoke_token(
     if let Err(r) = check_protocol_version(&headers) {
         return r;
     }
-    let Some(caller) = authenticate_any(&state, &headers).await else {
+    let caller = match authenticate_change(&state, &headers).await {
+        Ok(caller) => caller,
+        Err(r) => return r,
+    };
+    let Some(caller) = caller else {
         return api_error(
             StatusCode::UNAUTHORIZED,
             E_AUTH_REQUIRED,
@@ -1729,16 +1835,87 @@ async fn authenticate_browser(state: &AppState, headers: &HeaderMap) -> Option<C
         .flatten()
 }
 
+async fn authenticate_reader_token(state: &AppState, headers: &HeaderMap) -> Option<CallerContext> {
+    let hash = hash_opaque_secret(&extract_bearer(headers)?);
+    let caller = state
+        .store
+        .verify_bearer_token(&hash)
+        .await
+        .ok()
+        .flatten()?;
+    caller
+        .token_scope
+        .is_some_and(|s| s.allows_read())
+        .then_some(caller)
+}
+
 async fn authenticate_any(state: &AppState, headers: &HeaderMap) -> Option<CallerContext> {
-    if let Some(bearer) = extract_bearer(headers) {
-        let hash = hash_opaque_secret(&bearer);
-        if let Some(caller) = state.store.verify_bearer_token(&hash).await.ok().flatten()
-            && caller.token_scope.is_some_and(|s| s.allows_read())
-        {
-            return Some(caller);
-        }
+    if let Some(caller) = authenticate_reader_token(state, headers).await {
+        return Some(caller);
     }
     authenticate_browser(state, headers).await
+}
+
+// why: a browser adds the cookie by itself, also to a request another page makes, but never a token
+async fn authenticate_change(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<CallerContext>, Response> {
+    if let Some(caller) = authenticate_reader_token(state, headers).await {
+        return Ok(Some(caller));
+    }
+    if extract_cookie(headers, SESSION_COOKIE_NAME).is_some() {
+        check_same_origin(state, headers)?;
+    }
+    Ok(authenticate_browser(state, headers).await)
+}
+
+fn check_same_origin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if is_same_origin(headers, state.public_url.as_deref()) {
+        return Ok(());
+    }
+    Err(api_error(
+        StatusCode::FORBIDDEN,
+        E_FORBIDDEN,
+        "this request comes from another website",
+        "Open Tapekeep at its own address and try again. Behind a reverse proxy, start `tapekeepd serve` with --public-url and the address people open.",
+    ))
+}
+
+fn is_same_origin(headers: &HeaderMap, public_url: Option<&str>) -> bool {
+    match headers.get("sec-fetch-site").map(HeaderValue::as_bytes) {
+        // why: only the browser itself can set this, and a proxy that changes Host does not disturb it
+        Some(b"same-origin" | b"none") => return true,
+        // why: `same-site` includes other ports of the same computer
+        Some(_) => return false,
+        None => {}
+    }
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    headers.get_all(header::ORIGIN).iter().all(|origin| {
+        let Some((scheme, address)) = origin.to_str().ok().and_then(origin_of) else {
+            return false;
+        };
+        host.and_then(|host| address_of(&scheme, host)) == Some(address.clone())
+            || public_url.and_then(origin_of) == Some((scheme, address))
+    })
+}
+
+fn origin_of(url: &str) -> Option<(String, (String, u16))> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let address = address_of(&scheme, rest.split('/').next()?)?;
+    Some((scheme, address))
+}
+
+fn address_of(scheme: &str, host: &str) -> Option<(String, u16)> {
+    let usual_port = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let host = host.parse::<axum::http::uri::Authority>().ok()?;
+    let port = host.port_u16().unwrap_or(usual_port);
+    Some((host.host().to_ascii_lowercase(), port))
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {

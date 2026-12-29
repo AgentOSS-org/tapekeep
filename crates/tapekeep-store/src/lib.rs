@@ -1053,6 +1053,12 @@ pub struct NewTokenParams<'a> {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct StoppedToken {
+    pub token_id: String,
+    pub actor_handle: String,
+}
+
 #[async_trait]
 pub trait ArchiveStore: Send + Sync {
     async fn ensure_team(
@@ -1133,6 +1139,12 @@ pub trait ArchiveStore: Send + Sync {
         &self,
         token_hash: &[u8],
     ) -> Result<Option<CallerContext>, StoreError>;
+
+    // why: the audit log names the person behind a token that stopped working
+    async fn find_stopped_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<StoppedToken>, StoreError>;
 
     async fn revoke_token(&self, token_id: &str, actor: &CallerContext) -> Result<(), StoreError>;
 

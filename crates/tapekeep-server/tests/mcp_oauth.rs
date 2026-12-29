@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use common::{TestArchive, empty_archive};
+use common::{Database, TestArchive, empty_archive};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -260,6 +260,20 @@ impl Server {
             .await
             .unwrap();
         came_back_with(&answer)["code"].clone()
+    }
+
+    async fn sign_in_on_page(&self, client_id: &str, address: &str, password: &str) -> Response {
+        let page = self.open(&self.question(client_id), "").await;
+        let approve = [
+            ("handle", "zoe"),
+            ("password", password),
+            ("decision", "approve"),
+        ];
+        self.submit(&with(page.hidden(), &approve), &page.cookie())
+            .header("x-forwarded-for", address)
+            .send()
+            .await
+            .unwrap()
     }
 
     fn exchange(&self, client_id: &str, code: &str) -> HashMap<String, String> {
@@ -838,4 +852,97 @@ async fn behind_https_the_cookies_are_secure() {
         .await
         .unwrap();
     assert_eq!(came_back_with(&answer)["error"], "access_denied");
+}
+
+#[tokio::test]
+async fn strangers_cannot_lock_the_page_where_someone_signed_in_and_a_reset_ends_a_lock() {
+    let server = Server::start_with(None, vec!["127.0.0.1".into()]).await;
+    let client_id = server.new_client("Claude Code").await;
+    let home = "198.51.100.7";
+    let elsewhere = "203.0.113.9";
+    let answer = server.sign_in_on_page(&client_id, home, PASSWORD).await;
+    assert!(came_back_with(&answer).contains_key("code"));
+    for n in 1..=5 {
+        let address = format!("192.0.2.{n}");
+        let answer = server
+            .sign_in_on_page(&client_id, &address, "wrong-password")
+            .await;
+        assert_eq!(answer.status(), 401);
+    }
+    let answer = server
+        .sign_in_on_page(&client_id, elsewhere, PASSWORD)
+        .await;
+    assert_eq!(answer.status(), 429);
+    let answer = server.sign_in_on_page(&client_id, home, PASSWORD).await;
+    assert!(came_back_with(&answer).contains_key("code"));
+
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tapekeepd"));
+    match &server.archive.database {
+        Database::Sqlite(path) => command.arg("--db").arg(path),
+        Database::Postgres(url) => command.arg("--postgres-url").arg(url),
+    };
+    let new = "another-made-up-password-43";
+    let done = command
+        .args(["reset-password", "--handle", "zoe", "--password", new])
+        .env_clear()
+        .env("HOME", server.archive.dir.path())
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let answer = server
+        .sign_in_on_page(&client_id, elsewhere, PASSWORD)
+        .await;
+    assert_eq!(answer.status(), 401);
+    let answer = server.sign_in_on_page(&client_id, elsewhere, new).await;
+    assert!(came_back_with(&answer).contains_key("code"));
+}
+
+#[tokio::test]
+async fn a_password_on_the_page_counts_only_from_the_servers_own_address() {
+    let public = "https://tapekeep.example";
+    let server = Server::start_with(Some(public.into()), Vec::new()).await;
+    let client_id = server.new_client("Claude Code").await;
+    let resource = format!("{public}/mcp");
+    let question = with(server.question(&client_id), &[("resource", &resource)]);
+    let own = server.url.as_str();
+    let table: [(&[(&str, &str)], bool); 8] = [
+        (&[("origin", public)], true),
+        (&[("origin", own)], true),
+        (
+            &[("origin", public), ("sec-fetch-site", "same-origin")],
+            true,
+        ),
+        (&[("origin", "https://evil.example")], false),
+        (&[("origin", "http://127.0.0.1:3000")], false),
+        (&[("origin", "null")], false),
+        (
+            &[("origin", public), ("sec-fetch-site", "same-site")],
+            false,
+        ),
+        (&[], false),
+    ];
+    for (headers, is_ours) in table {
+        let page = server.open(&question, "").await;
+        let approve = [
+            ("handle", "zoe"),
+            ("password", PASSWORD),
+            ("decision", "approve"),
+        ];
+        let mut request = server
+            .http
+            .post(format!("{}/oauth/authorize", server.url))
+            .header("cookie", page.cookie())
+            .body(form(&with(page.hidden(), &approve)));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let answer = request.send().await.unwrap();
+        if is_ours {
+            assert!(came_back_with(&answer).contains_key("code"), "{headers:?}");
+        } else {
+            assert_eq!(answer.status(), 403, "{headers:?}");
+            assert!(set_cookies(&answer).is_empty(), "{headers:?}");
+        }
+    }
+    assert_eq!(server.audit("auth.login").await.len(), 3);
 }

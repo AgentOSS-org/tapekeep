@@ -1346,6 +1346,26 @@ impl ArchiveStore for PostgresStore {
         }))
     }
 
+    async fn find_stopped_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<crate::StoppedToken>, StoreError> {
+        let client = self.client().await?;
+        let now = Utc::now().to_rfc3339();
+        let row = client
+            .query_opt(
+                "SELECT token_id, actor_handle FROM tokens
+                 WHERE token_hash = $1 AND (revoked_at IS NOT NULL OR expires_at <= $2)",
+                &[&token_hash, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(row.map(|r| crate::StoppedToken {
+            token_id: r.get(0),
+            actor_handle: r.get(1),
+        }))
+    }
+
     async fn revoke_token(&self, token_id: &str, actor: &CallerContext) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
