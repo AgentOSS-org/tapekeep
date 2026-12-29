@@ -108,3 +108,43 @@ pub fn gemini(data: &[u8]) {
 pub fn goose_jsonl(data: &[u8]) {
     read_file(HarnessKind::Goose, "goose/20251221_1.jsonl", data);
 }
+
+pub fn copilot(data: &[u8]) {
+    let kind = HarnessKind::Copilot;
+    read_file(kind, "copilot/chatSessions/s1.jsonl", data);
+    let _ = std::fs::remove_file(in_folder("copilot/chatSessions/s1.jsonl"));
+    read_file(kind, "copilot/chatSessions/s1.json", data);
+    let _ = std::fs::remove_file(in_folder("copilot/chatSessions/s1.json"));
+    read_file(kind, "copilot/session-state/s1/events.jsonl", data);
+    let _ = std::fs::remove_file(in_folder("copilot/session-state/s1/events.jsonl"));
+}
+
+pub fn cline(data: &[u8]) {
+    let kind = HarnessKind::Cline;
+    read_file(kind, "cline/sessions/s1/messages.json", data);
+    read_file(kind, "cline/tasks/t1/api_conversation_history.json", data);
+}
+
+pub fn amp(data: &[u8]) {
+    read_file(HarnessKind::Amp, "amp/threads/T-1.json", data);
+}
+
+pub fn grok_log(data: &[u8]) {
+    read_file(
+        HarnessKind::Grok,
+        "grok/sessions/proj/s1/updates.jsonl",
+        data,
+    );
+}
+
+pub fn antigravity(data: &[u8]) {
+    read_file(
+        HarnessKind::Antigravity,
+        "antigravity/brain/c1/.system_generated/logs/transcript_full.jsonl",
+        data,
+    );
+}
+
+pub fn aider(data: &[u8]) {
+    read_file(HarnessKind::Aider, "aider/.aider.chat.history.md", data);
+}
