@@ -379,7 +379,15 @@ async fn register(State(state): State<AppState>, body: Result<Bytes, BytesReject
         Ok(body) => body,
         Err(e) => return oauth_error(e.status(), "invalid_client_metadata", &e.body_text()),
     };
-    let Ok(Value::Object(asked)) = serde_json::from_slice(&body) else {
+    // why: enforce the byte cap here as well, not only in the router layer
+    if body.len() > MAX_BODY {
+        return oauth_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_client_metadata",
+            "the registration body is too large",
+        );
+    }
+    let Ok(Json(Value::Object(asked))) = Json::<Value>::from_bytes(&body) else {
         return refuse("the body must be a JSON object");
     };
     let name = match asked.get("client_name") {
@@ -460,8 +468,12 @@ impl Fields {
     }
 
     fn from_json(raw: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(raw)
-            .map(Self)
+        // why: enforce the byte cap here as well, not only in the router layer
+        if raw.len() > MAX_BODY {
+            return Err("the request body is too large".to_string());
+        }
+        Json::<HashMap<String, String>>::from_bytes(raw)
+            .map(|Json(fields)| Self(fields))
             .map_err(|_| "the body must be a JSON object with text values".to_string())
     }
 
@@ -1311,5 +1323,13 @@ mod tests {
             csp("https://good.example/cb").replace(" https://good.example", ""),
             console::CONSOLE_STRICT_CSP
         );
+    }
+
+    #[test]
+    fn json_fields_refuse_bodies_above_the_byte_cap() {
+        let huge = format!("{{\"code\":\"{}\"}}", "a".repeat(MAX_BODY));
+        assert!(Fields::from_json(huge.as_bytes()).is_err());
+        let ok = Fields::from_json(br#"{"grant_type":"authorization_code"}"#).unwrap();
+        assert_eq!(ok.get("grant_type"), Some("authorization_code"));
     }
 }
