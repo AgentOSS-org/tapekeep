@@ -13,7 +13,8 @@ use tapekeep_auth::{
 use tapekeep_schema::{DEFAULT_WORKSPACE_ID, PROTOCOL_VERSION, Visibility, new_ulid};
 use tapekeep_server::own_server::{Connection, OnlyServer, prove_in};
 use tapekeep_server::{
-    AppState, build_router, current_binary_sha256, seed_demo_archive, tokens_css::render_tokens_css,
+    AppState, build_router, check_trusted_proxies, current_binary_sha256, is_https,
+    seed_demo_archive, tokens_css::render_tokens_css,
 };
 use tapekeep_store::{
     ArchiveStore, CallerContext, OperatorRecord, PostgresStore, SqliteStore, TeamRecord,
@@ -59,7 +60,7 @@ enum Command {
         listen: SocketAddr,
         #[arg(
             long,
-            help = "Set Secure attribute on session cookies (enable behind HTTPS)"
+            help = "Set Secure attribute on session cookies (always on with an https:// --public-url)"
         )]
         secure_cookies: bool,
         #[arg(
@@ -70,7 +71,7 @@ enum Command {
         trusted_proxies: Vec<String>,
         #[arg(
             long,
-            help = "Canonical external HTTPS base URL when served behind a reverse proxy"
+            help = "Canonical external HTTPS base URL when served behind a reverse proxy. With https://, browsers send the sign-in cookie only over HTTPS"
         )]
         public_url: Option<String>,
     },
@@ -81,6 +82,7 @@ enum Command {
         #[arg(
             long,
             env = "TAPEKEEP_INIT_PASSWORD",
+            hide_env_values = true,
             help = "Owner console password (also reads TAPEKEEP_INIT_PASSWORD)"
         )]
         password: String,
@@ -101,6 +103,7 @@ enum Command {
         #[arg(
             long,
             env = "TAPEKEEP_NEW_PASSWORD",
+            hide_env_values = true,
             help = "New console password (also reads TAPEKEEP_NEW_PASSWORD)"
         )]
         password: String,
@@ -161,7 +164,7 @@ enum UserAction {
         #[arg(
             long,
             default_value = "member",
-            help = "Role: owner, member, or auditor"
+            help = "Role: owner, admin, member, or auditor"
         )]
         role: String,
         #[arg(
@@ -173,6 +176,8 @@ enum UserAction {
         password: String,
         #[arg(long, default_value = "engineering", help = "Team slug")]
         team: String,
+        #[arg(long, help = "Create the team if it does not exist yet")]
+        create_team: bool,
     },
     #[command(about = "Disable a person: sign out their login and revoke all their tokens")]
     Disable {
@@ -218,6 +223,8 @@ enum TokenAction {
         scope: String,
         #[arg(long, default_value = "engineering", help = "Team slug")]
         team: String,
+        #[arg(long, help = "Create the team if it does not exist yet")]
+        create_team: bool,
         #[arg(
             long,
             help = "Optional allowed repository slug restriction (repeatable)"
@@ -270,6 +277,23 @@ fn known_team<'a>(teams: &'a [TeamRecord], slug: Option<&str>) -> anyhow::Result
     }
     let known: Vec<&str> = teams.iter().map(|t| t.slug.as_str()).collect();
     bail!("there is no team '{slug}', only: {}", known.join(", "))
+}
+
+async fn team_for(store: &dyn ArchiveStore, slug: &str, may_create: bool) -> Result<TeamRecord> {
+    let teams = store.list_teams().await?;
+    // why: `ensure_team` reads the name this way too
+    let slug = slug.trim().to_ascii_lowercase();
+    if may_create || teams.iter().any(|t| t.slug == slug) {
+        return Ok(store.ensure_team(&slug, &slug, Visibility::Team).await?);
+    }
+    if teams.is_empty() {
+        bail!("there is no team yet. Run `tapekeepd init` first, or add --create-team");
+    }
+    let known: Vec<&str> = teams.iter().map(|t| t.slug.as_str()).collect();
+    bail!(
+        "there is no team '{slug}', only: {}. Nothing was created. Name one of them with --team, or add --create-team for a new team",
+        known.join(", ")
+    )
 }
 
 fn first_owner(people: &[OperatorRecord]) -> Option<&OperatorRecord> {
@@ -391,6 +415,13 @@ async fn main() -> Result<()> {
         );
     }
 
+    if let Command::Serve {
+        trusted_proxies, ..
+    } = &cli.cmd
+    {
+        check_trusted_proxies(trusted_proxies).map_err(anyhow::Error::msg)?;
+    }
+
     let is_local_server = cli.postgres_url.is_none() && matches!(cli.cmd, Command::Serve { .. });
     // why: an archive opened before the lock could be the old one that a restore is just replacing
     let mut only = if is_local_server && cli.db.exists() {
@@ -433,7 +464,7 @@ async fn main() -> Result<()> {
                 mcp_signer: McpSessionSigner::random(),
                 backend_label: backend_label.clone(),
                 binary_sha256: current_binary_sha256(),
-                secure_cookies,
+                secure_cookies: secure_cookies || public_url.as_deref().is_some_and(is_https),
                 tokens_css: render_tokens_css(),
                 trusted_proxies,
                 public_url,
@@ -479,10 +510,11 @@ async fn main() -> Result<()> {
                 role,
                 password,
                 team,
+                create_team,
             } => {
                 let role_enum = OperatorRole::parse_str(&role)
                     .ok_or_else(|| anyhow::anyhow!("invalid role '{role}'"))?;
-                let tm = store.ensure_team(&team, &team, Visibility::Team).await?;
+                let tm = team_for(store.as_ref(), &team, create_team).await?;
                 let phc = hash_password_sync(password, HashParams::default())?;
                 let op = store
                     .create_operator(&handle, &phc, role_enum, &tm.team_id)
@@ -576,11 +608,12 @@ async fn main() -> Result<()> {
                 handle,
                 scope,
                 team,
+                create_team,
                 repo,
             } => {
                 let scope_enum = TokenScope::parse_str(&scope)
                     .ok_or_else(|| anyhow::anyhow!("invalid scope '{scope}'"))?;
-                let tm = store.ensure_team(&team, &team, Visibility::Team).await?;
+                let tm = team_for(store.as_ref(), &team, create_team).await?;
                 let ops = store.list_operators(None).await?;
                 let (Some(owner), Some(first)) = (ops.first(), first_owner(&ops)) else {
                     bail!("no operators exist yet: run `tapekeepd init` first");

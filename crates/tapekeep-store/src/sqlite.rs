@@ -131,7 +131,8 @@ CREATE TABLE IF NOT EXISTS ingest_batches (
     redaction_counts_json TEXT NOT NULL,
     accepted_count        INTEGER NOT NULL,
     dedup_count           INTEGER NOT NULL,
-    received_at           TEXT NOT NULL
+    received_at           TEXT NOT NULL,
+    content_sha256        BLOB
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -238,7 +239,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_occurred ON audit_log(occurred_at DESC, audit_seq DESC);
 ";
 
-pub const CURRENT_SQLITE_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SQLITE_SCHEMA_VERSION: i64 = 6;
 
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, StoreError> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -265,6 +266,9 @@ fn missing_columns(conn: &Connection) -> Result<Vec<&'static str>, StoreError> {
     }
     if !table_has_column(conn, "tool_calls", "started_session_uid")? {
         pending_sql.push("ALTER TABLE tool_calls ADD COLUMN started_session_uid TEXT");
+    }
+    if !table_has_column(conn, "ingest_batches", "content_sha256")? {
+        pending_sql.push("ALTER TABLE ingest_batches ADD COLUMN content_sha256 BLOB");
     }
     for (table, alter) in [
         (
@@ -1812,6 +1816,7 @@ impl ArchiveStore for SqliteStore {
         batch: &BatchEnvelope,
     ) -> Result<IngestAck, StoreError> {
         batch.validate()?;
+        let content_sha256 = crate::upload_sha256(batch)?;
         let (batch, hidden) = crate::without_canaries(batch)?;
 
         let mut compressed_raws = Vec::with_capacity(batch.events.len());
@@ -1965,14 +1970,15 @@ impl ArchiveStore for SqliteStore {
                 stored_key = owner.private_id("bat", &idem_key);
             }
 
-            if let Some((prev_acc, prev_dedup)) = tx
+            if let Some((prev_acc, prev_dedup, prev_sha256)) = tx
                 .query_row(
-                    "SELECT accepted_count, dedup_count FROM ingest_batches WHERE batch_idempotency_key = ?1",
+                    "SELECT accepted_count, dedup_count, content_sha256 FROM ingest_batches WHERE batch_idempotency_key = ?1",
                     params![stored_key],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<Vec<u8>>>(2)?)),
                 )
                 .optional()?
             {
+                crate::check_same_upload(&idem_key, prev_sha256.as_deref(), &content_sha256)?;
                 tx.commit()?;
                 return Ok(IngestAck {
                     batch_idempotency_key: idem_key,
@@ -1988,8 +1994,8 @@ impl ArchiveStore for SqliteStore {
                 "INSERT INTO ingest_batches
                  (batch_idempotency_key, token_id, team_id, actor_handle, client_id,
                   redactor_version, ruleset_sha256, redaction_counts_json,
-                  accepted_count, dedup_count, received_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,0,?9)",
+                  accepted_count, dedup_count, received_at, content_sha256)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,0,?9,?10)",
                 params![
                     stored_key,
                     token_id,
@@ -2000,6 +2006,7 @@ impl ArchiveStore for SqliteStore {
                     batch.redaction_proof.ruleset_sha256,
                     counts_json,
                     now,
+                    content_sha256,
                 ],
             )?;
 
@@ -2443,9 +2450,10 @@ impl ArchiveStore for SqliteStore {
         caller: &CallerContext,
         filter: &SessionFilter,
     ) -> Result<Vec<SessionSummary>, StoreError> {
+        let (reader, asked) = (caller, filter);
         let caller = caller.clone();
         let filter = filter.clone();
-        self.read(move |conn| {
+        let found = self.read(move |conn| {
             if caller.team_ids.is_empty() {
                 return Ok(vec![]);
             }
@@ -2490,7 +2498,7 @@ impl ArchiveStore for SqliteStore {
                    AND (:repo IS NULL OR s.repo_slug = :repo)
                    AND (:actor IS NULL OR s.actor_handle = :actor)
                    AND (:model IS NULL OR s.primary_model = :model)
-                   AND (NOT :has_error OR s.error_count > 0 {or_below})
+                   AND (:has_error IS NULL OR (s.error_count > 0 {or_below}) = :has_error)
                    AND (:since IS NULL OR s.ended_at >= :since)
                    AND (:until IS NULL OR s.started_at <= :until)
                    AND {found}
@@ -2513,7 +2521,7 @@ impl ArchiveStore for SqliteStore {
                     ":repo": filter.repo_slug,
                     ":actor": filter.actor_handle,
                     ":model": filter.model,
-                    ":has_error": filter.has_error == Some(true),
+                    ":has_error": filter.has_error,
                     ":since": filter.since.map(|d| d.to_rfc3339()),
                     ":until": filter.until.map(|d| d.to_rfc3339()),
                     ":query": query,
@@ -2527,7 +2535,11 @@ impl ArchiveStore for SqliteStore {
             )?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
-        .await
+        .await?;
+        if let Some(entry) = crate::private_search_audit(reader, asked, &found) {
+            self.append_audit(entry).await?;
+        }
+        Ok(found)
     }
 
     async fn get_session_page(
@@ -2548,7 +2560,7 @@ impl ArchiveStore for SqliteStore {
 
         let detail = self.read(move |conn| {
             let ses = session_row(conn, &reader, &sid)?
-                .ok_or_else(|| StoreError::NotFound(format!("session '{sid}'")))?;
+                .ok_or_else(|| crate::no_such_session(&sid))?;
 
             if !can_read_session(
                 &reader,
@@ -2557,7 +2569,7 @@ impl ArchiveStore for SqliteStore {
                 ses.visibility,
                 ses.repo_slug.as_deref(),
             ) {
-                return Err(StoreError::Forbidden(crate::NOT_READABLE.into()));
+                return Err(crate::no_such_session(&sid));
             }
             let from: (i64, String, String) = match after {
                 None => (i64::MIN, String::new(), String::new()),
@@ -3706,7 +3718,7 @@ mod tests {
         assert!(revoked.is_none());
 
         let refused = store.get_session_detail(&bob, "ses_p", false, 10, 0).await;
-        assert!(matches!(refused, Err(StoreError::Forbidden(_))));
+        assert!(matches!(refused, Err(StoreError::NotFound(_))));
         store
             .get_session_detail(&owner, "ses_p", false, 10, 0)
             .await
@@ -3967,7 +3979,7 @@ mod tests {
             .get_session_detail(&bob_ctx, "ses_priv", false, 50, 0)
             .await
             .unwrap_err();
-        assert!(matches!(err, StoreError::Forbidden(_)));
+        assert!(matches!(err, StoreError::NotFound(_)));
     }
 
     #[tokio::test]

@@ -1093,7 +1093,8 @@ async fn read_answer(resp: HttpResponse) -> Answer {
             "the server does not accept the upload token ({reason}). Get a new one from your admin and run `tapekeep login --token <new-token>`"
         )),
         403 => Answer::NotAllowed(reason),
-        413 | 422 => Answer::Refused(reason),
+        // why: the server already has other content under this key, so sending it again never works
+        409 | 413 | 422 => Answer::Refused(reason),
         _ => Answer::TryLater { reason, after },
     }
 }

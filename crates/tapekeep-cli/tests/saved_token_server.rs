@@ -190,6 +190,88 @@ mod saved_token_server {
     }
 
     #[test]
+    fn login_keeps_the_working_token_when_the_server_refuses_the_new_one() {
+        let home = tempfile::tempdir().unwrap();
+        let own = Server::answering("401 Unauthorized".into()).unwrap();
+        save(home.path(), &own.url).unwrap();
+        let saved = || fs::read_to_string(config(home.path())).unwrap();
+        let before = saved();
+        for option in ["--token", "--read-token"] {
+            let (out, said) = run(home.path(), &["login", option, "garbage"], "").unwrap();
+            assert_eq!(out.status.code(), Some(3), "{said}");
+            assert!(said.contains("Nothing was changed"), "{said}");
+            assert!(said.contains("--force"), "{said}");
+            assert_eq!(saved(), before, "{option}");
+        }
+        assert!(own.requests().contains("garbage"));
+        assert!(
+            !own.requests().contains("saved"),
+            "only the new token is asked about"
+        );
+
+        let (out, said) = run(home.path(), &["login", "--token", "later", "--force"], "").unwrap();
+        assert!(out.status.success(), "{said}");
+        assert!(saved().contains("token = \"later\""), "{}", saved());
+        assert!(!own.requests().contains("later"), "{}", own.requests());
+    }
+
+    #[test]
+    fn login_saves_a_token_while_the_server_is_away_and_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let nobody = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", nobody.local_addr().unwrap());
+        drop(nobody);
+        save(home.path(), &url).unwrap();
+        let (out, said) = run(home.path(), &["login", "--token", "later"], "").unwrap();
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("the token was not checked"), "{said}");
+        let saved = fs::read_to_string(config(home.path())).unwrap();
+        assert!(saved.contains("token = \"later\""), "{saved}");
+    }
+
+    #[test]
+    fn login_and_ingest_print_one_json_value_when_asked_for_json() {
+        let home = tempfile::tempdir().unwrap();
+        let (own, team) = (
+            Server::answering("200 OK".into()).unwrap(),
+            Server::answering("200 OK".into()).unwrap(),
+        );
+        save(home.path(), &own.url).unwrap();
+        let printed = |args: &[&str], stdin: &str| {
+            let (out, said) = run(home.path(), args, stdin).unwrap();
+            let json = serde_json::from_slice::<serde_json::Value>(&out.stdout);
+            (
+                out.status.code(),
+                json.unwrap_or_else(|e| panic!("{e}: {said}")),
+            )
+        };
+        let login = ["login", "--json", "--token", "tk_ing_x", "--url", &team.url];
+        let (code, login) = printed(&login, "");
+        assert_eq!(code, Some(0));
+        assert_eq!(login["saved_ingest_token"], true);
+        assert_eq!(login["saved_read_token"], false);
+        assert_eq!(login["token_checked"], true);
+        assert_eq!(login["removed_tokens_for"], own.url);
+        assert!(
+            !login.to_string().contains("tk_ing_x"),
+            "no secret: {login}"
+        );
+
+        let ingest = ["ingest", "--json", "--all-repos", "--flush"];
+        let (code, done) = printed(&ingest, EVENT);
+        assert_eq!(code, Some(0));
+        assert_eq!(
+            (&done["queued_events"], &done["sent_uploads"]),
+            (&1.into(), &1.into())
+        );
+        let (code, partly) = printed(&ingest[..3], &format!("{{\n{EVENT}"));
+        assert_eq!(code, Some(2));
+        assert_eq!(partly["skipped"], 1);
+        assert_eq!(partly["skipped_lines"][0]["line"], 1);
+        assert!(partly["sent_uploads"].is_null());
+    }
+
+    #[test]
     fn a_saved_token_goes_to_its_own_server_but_follows_no_redirect() {
         for (args, stdin) in COMMANDS {
             if ["login", "init", "watch", "connect"].contains(&args[0]) {

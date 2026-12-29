@@ -17,6 +17,7 @@ use crate::onboarding::CliError;
 use crate::tables::for_reader;
 
 const SKIPPED_LINES_SHOWN: usize = 5;
+const SKIPPED_LINES_IN_JSON: usize = 100;
 const ONE_PER_LINE: &str = "Write one JSON object per line, not one spread over several lines, each with a message such as {\"role\":\"user\",\"content\":\"Fix the parser\"}. `tapekeep ingest --help` shows an example.";
 
 pub struct ImportTarget<'a> {
@@ -221,6 +222,25 @@ impl ImportReport {
                 self.untimed
             );
         }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let skipped = self.skipped.iter().take(SKIPPED_LINES_IN_JSON);
+        serde_json::json!({
+            "queued_events": self.events,
+            "sessions": self.sessions,
+            "queued_uploads": self.chunks,
+            "imported_before": self.stored_before,
+            "repeated": self.repeated,
+            "held_back": self.held_back,
+            "in_logs": self.in_logs,
+            "not_messages": self.not_messages,
+            "without_time": self.untimed,
+            "skipped": self.skipped.len(),
+            "skipped_lines": skipped
+                .map(|s| serde_json::json!({ "line": s.line, "reason": s.reason }))
+                .collect::<Vec<_>>(),
+        })
     }
 
     pub fn fail_if_incomplete(&self) -> Result<()> {

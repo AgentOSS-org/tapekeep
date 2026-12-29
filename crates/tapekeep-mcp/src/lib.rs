@@ -12,7 +12,11 @@ const FAMILY_IN_TRACE: u32 = 50;
 
 pub const DEFAULT_TOKEN_BUDGET: usize = 4_000;
 pub const HARD_MAX_TOKEN_BUDGET: usize = 16_000;
-const CHARS_PER_TOKEN: usize = 4;
+// why: English and code need about a quarter of a token per character, Chinese, Japanese and emoji about a whole one
+const QUARTERS_PER_TOKEN: usize = 4;
+const QUARTERS_FOR_THE_FENCE: usize = 512;
+const MAX_MESSAGES_IN_A_BATCH: usize = 50;
+const INVALID_REQUEST: i32 = -32600;
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
@@ -33,13 +37,25 @@ pub struct JsonRpcResponse {
     pub error: Option<Value>,
 }
 
-fn budget_chars(max_tokens: usize) -> usize {
-    max_tokens.clamp(256, HARD_MAX_TOKEN_BUDGET) * CHARS_PER_TOKEN
+fn budget_quarters(max_tokens: usize) -> usize {
+    let hard = HARD_MAX_TOKEN_BUDGET * QUARTERS_PER_TOKEN - QUARTERS_FOR_THE_FENCE;
+    (max_tokens.clamp(256, HARD_MAX_TOKEN_BUDGET) * QUARTERS_PER_TOKEN).min(hard)
+}
+
+fn quarters_of(c: char) -> usize {
+    if c.is_ascii() { 1 } else { QUARTERS_PER_TOKEN }
+}
+
+fn cut_to(text: &str, quarters: usize) -> Option<&str> {
+    let mut used = 0;
+    let (end, _) = text.char_indices().find(|(_, c)| {
+        used += quarters_of(*c);
+        used > quarters
+    })?;
+    Some(&text[..end])
 }
 
 pub fn frame_untrusted_trace(payload: &str, max_tokens: usize) -> (String, String, bool) {
-    let max_chars = budget_chars(max_tokens);
-
     let mut nonce_bytes = [0u8; 16];
     if let Err(err) = getrandom::fill(&mut nonce_bytes) {
         panic!("OS CSPRNG unavailable: {err}");
@@ -50,13 +66,13 @@ pub fn frame_untrusted_trace(payload: &str, max_tokens: usize) -> (String, Strin
         .replace("<<<TAPEKEEP_UNTRUSTED_TRACE_DATA", "[ESCAPED_FENCE_START")
         .replace("<<<END_TAPEKEEP_UNTRUSTED_TRACE_DATA", "[ESCAPED_FENCE_END");
 
-    let mut truncated = false;
-    let body: String = if sanitized.chars().count() > max_chars {
-        truncated = true;
-        let kept: String = sanitized.chars().take(max_chars).collect();
-        format!("{kept}\n[CUT OFF HERE: more data was left out to stay within max_tokens]")
-    } else {
-        sanitized
+    let kept = cut_to(&sanitized, budget_quarters(max_tokens));
+    let truncated = kept.is_some();
+    let body = match kept {
+        Some(kept) => {
+            format!("{kept}\n[CUT OFF HERE: more data was left out to stay within max_tokens]")
+        }
+        None => sanitized,
     };
 
     let framed = format!(
@@ -66,6 +82,101 @@ pub fn frame_untrusted_trace(payload: &str, max_tokens: usize) -> (String, Strin
          <<<END_TAPEKEEP_UNTRUSTED_TRACE_DATA:{nonce}>>>"
     );
     (framed, nonce, truncated)
+}
+
+#[derive(Debug)]
+pub enum McpAnswer {
+    // why: JSON-RPC forbids any reply to a message that has no id
+    Nothing,
+    One(JsonRpcResponse),
+    Batch(Vec<JsonRpcResponse>),
+    Refused(JsonRpcResponse),
+}
+
+enum Message {
+    Request(JsonRpcRequest),
+    NeedsNoAnswer,
+    Invalid(JsonRpcResponse),
+}
+
+fn invalid_request(id: Value, message: &str) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0",
+        id,
+        result: None,
+        error: Some(json!({ "code": INVALID_REQUEST, "message": message })),
+    }
+}
+
+fn read_message(message: &Value) -> Message {
+    let id = message.get("id");
+    let usable_id = id.filter(|id| id.is_string() || id.is_number()).cloned();
+    let invalid =
+        |why: &str| Message::Invalid(invalid_request(usable_id.clone().unwrap_or_default(), why));
+    if !message.is_object() {
+        return invalid("a message must be a JSON object");
+    }
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return invalid("a message must have \"jsonrpc\": \"2.0\"");
+    }
+    let Some(method) = message.get("method") else {
+        let is_answer = message.get("result").is_some() || message.get("error").is_some();
+        return match is_answer {
+            true => Message::NeedsNoAnswer,
+            false => invalid("a message must have a method"),
+        };
+    };
+    let Some(method) = method.as_str() else {
+        return invalid("the method must be text");
+    };
+    if id.is_none() {
+        return Message::NeedsNoAnswer;
+    }
+    if usable_id.is_none() {
+        return invalid("the id must be text or a number");
+    }
+    Message::Request(JsonRpcRequest {
+        jsonrpc: Some("2.0".into()),
+        id: usable_id,
+        method: method.into(),
+        params: message.get("params").cloned().unwrap_or_default(),
+    })
+}
+
+pub async fn answer_mcp(
+    store: Arc<dyn ArchiveStore>,
+    caller: &CallerContext,
+    body: &Value,
+) -> McpAnswer {
+    let Some(batch) = body.as_array() else {
+        return match read_message(body) {
+            Message::Request(req) => McpAnswer::One(handle_mcp_request(store, caller, req).await),
+            Message::NeedsNoAnswer => McpAnswer::Nothing,
+            Message::Invalid(why) => McpAnswer::Refused(why),
+        };
+    };
+    if batch.is_empty() || batch.len() > MAX_MESSAGES_IN_A_BATCH {
+        let why = format!("a batch must have 1 to {MAX_MESSAGES_IN_A_BATCH} messages");
+        return McpAnswer::Refused(invalid_request(Value::Null, &why));
+    }
+    let mut answers = Vec::new();
+    for message in batch {
+        match read_message(message) {
+            Message::Request(req) if req.method == "initialize" => answers.push(invalid_request(
+                req.id.unwrap_or_default(),
+                "initialize must be sent alone, not in a batch",
+            )),
+            Message::Request(req) => {
+                answers.push(handle_mcp_request(Arc::clone(&store), caller, req).await);
+            }
+            Message::NeedsNoAnswer => {}
+            Message::Invalid(why) => answers.push(why),
+        }
+    }
+    if answers.is_empty() {
+        return McpAnswer::Nothing;
+    }
+    McpAnswer::Batch(answers)
 }
 
 pub async fn handle_mcp_request(
@@ -116,7 +227,7 @@ pub async fn handle_mcp_request(
                 },
                 Err((code, msg)) => {
                     let (err_code, hint) = match code {
-                        -32602 => (
+                        -32602 | -32601 => (
                             tapekeep_store::E_INVALID_INPUT,
                             "Check the tool input schema via tools/list and pass valid arguments.",
                         ),
@@ -422,10 +533,10 @@ async fn dispatch_tool(
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             // why: escaping a fence shortens the text by up to a third, so load twice the budget before stopping
-            let enough = budget_chars(max_tokens) * 2;
+            let enough = budget_quarters(max_tokens) * 2;
             let mut buf = Vec::new();
             for s in sessions {
-                if text_chars(&buf) > enough {
+                if text_quarters(&buf) > enough {
                     break;
                 }
                 export_until_enough(
@@ -467,8 +578,8 @@ async fn dispatch_tool(
     }
 }
 
-fn text_chars(buf: &[u8]) -> usize {
-    String::from_utf8_lossy(buf).chars().count()
+fn text_quarters(buf: &[u8]) -> usize {
+    String::from_utf8_lossy(buf).chars().map(quarters_of).sum()
 }
 
 async fn export_until_enough(
@@ -504,7 +615,7 @@ async fn export_until_enough(
             export_sessions(one, format, buf)
         };
         exported.map_err(|e| (-32000, e.to_string()))?;
-        if page_size.is_none_or(|n| last_page < n as usize) || text_chars(buf) > enough {
+        if page_size.is_none_or(|n| last_page < n as usize) || text_quarters(buf) > enough {
             return Ok(());
         }
         let start = PageStart::after_last(&detail.events);
@@ -549,5 +660,21 @@ mod tests {
         let (framed, _, truncated) = frame_untrusted_trace(&huge, 512);
         assert!(truncated);
         assert!(framed.len() < 3_000);
+    }
+
+    #[test]
+    fn no_script_gets_past_the_hard_limit() {
+        for text in ["x", "漢字仮名交じり文", "🙂", "code and 漢字 🙂 "] {
+            let (framed, _, truncated) = frame_untrusted_trace(&text.repeat(100_000), usize::MAX);
+            assert!(truncated, "{text}");
+            let quarters: usize = framed.chars().map(quarters_of).sum();
+            let tokens = quarters.div_ceil(QUARTERS_PER_TOKEN);
+            assert!(tokens <= HARD_MAX_TOKEN_BUDGET, "{text}: {tokens}");
+            assert!(tokens > HARD_MAX_TOKEN_BUDGET - 200, "{text}: {tokens}");
+        }
+        let (_, _, truncated) = frame_untrusted_trace(&"漢".repeat(256), 256);
+        assert!(!truncated, "it fits exactly");
+        let (_, _, truncated) = frame_untrusted_trace(&"漢".repeat(257), 256);
+        assert!(truncated);
     }
 }

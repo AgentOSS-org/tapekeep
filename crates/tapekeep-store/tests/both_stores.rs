@@ -1049,6 +1049,12 @@ async fn a_sub_agent_without_a_chat_to_open_has_a_row_of_its_own() {
                 uids(&[failed]),
                 "{label}"
             );
+            let fine: Vec<&str> = main.into_iter().filter(|s| *s != failed).collect();
+            assert_eq!(
+                listed(SessionKind::Main, Some(false)).await,
+                uids(&fine),
+                "{label}"
+            );
             let counts = b.store.session_counts(who, None).await.unwrap();
             assert_eq!(
                 (
@@ -1941,6 +1947,78 @@ const BEFORE_LINKS: &str = "DROP INDEX idx_tool_calls_started;
 
 const BEFORE_SEEN_FROM: &str = "ALTER TABLE sessions DROP COLUMN seen_from;";
 
+const BEFORE_CONTENT_HASH: &str = "ALTER TABLE ingest_batches DROP COLUMN content_sha256;";
+
+async fn upload_as_example(b: &Bench, title: &str, text: &str) -> Result<bool, StoreError> {
+    let batch = upload_of(
+        vec![b.session("keyed", title, 1)],
+        vec![b.event("keyed", 1, text)],
+    );
+    let key = b.uid("key");
+    let ack = b.store.ingest_batch(&b.ingest_hash, &key, &batch).await?;
+    Ok(ack.batch_replayed)
+}
+
+// why: an upload from before the check has no hash, and its repeat must not be refused
+async fn check_old_key_still_repeats(b: &Bench) {
+    assert!(upload_as_example(b, "", "first").await.unwrap());
+    assert!(upload_as_example(b, "", "second").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_key_used_again_for_other_content_is_refused() {
+    for b in stores().await {
+        assert!(!upload_as_example(&b, "", "first").await.unwrap());
+        assert!(upload_as_example(&b, "", "first").await.unwrap());
+        let newer_title = upload_as_example(&b, "A title", "first").await;
+        assert!(newer_title.unwrap(), "{}: `tapekeep` does this", b.name);
+        let other = upload_as_example(&b, "", "second").await;
+        assert!(matches!(other, Err(StoreError::Conflict(_))), "{}", b.name);
+        assert!(upload_as_example(&b, "", "first").await.unwrap());
+
+        let key = b.uid("no-events");
+        let only = async |title: &str| {
+            let batch = upload_of(vec![b.session("bare", title, 1)], vec![]);
+            b.store.ingest_batch(&b.ingest_hash, &key, &batch).await
+        };
+        assert!(!only("one").await.unwrap().batch_replayed);
+        assert!(only("one").await.unwrap().batch_replayed);
+        let other = only("two").await;
+        assert!(matches!(other, Err(StoreError::Conflict(_))), "{}", b.name);
+    }
+}
+
+#[tokio::test]
+async fn sessions_without_errors_can_be_listed_alone() {
+    for b in stores().await {
+        let mut failed = b.event("bad", 1, "x");
+        failed = tool(
+            failed,
+            EventKind::ToolResult,
+            None,
+            "Bash",
+            ToolStatus::Error,
+        );
+        b.ingest(
+            vec![b.session("bad", "", 1), b.session("good", "", 2)],
+            vec![failed, b.event("good", 1, "x")],
+        )
+        .await;
+        for (has_error, expected) in [
+            (None, vec!["good", "bad"]),
+            (Some(true), vec!["bad"]),
+            (Some(false), vec!["good"]),
+        ] {
+            let filter = SessionFilter {
+                has_error,
+                limit: 200,
+                ..SessionFilter::default()
+            };
+            assert_eq!(b.find(filter).await, expected, "{} {has_error:?}", b.name);
+        }
+    }
+}
+
 async fn check_old_session_stays(b: &Bench) {
     let before = first_session(b).await;
     let mut again = b.session("old", "", 1);
@@ -2058,6 +2136,13 @@ async fn upgrading_an_older_archive_corrects_its_counts() {
     b.store = Arc::new(SqliteStore::open(&path).unwrap());
     check_links(&b).await;
     check_old_session_stays(&b).await;
+    upload_as_example(&b, "", "first").await.unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("{BEFORE_CONTENT_HASH} PRAGMA user_version = 5;"))
+        .unwrap();
+    b.store = Arc::new(SqliteStore::open(&path).unwrap());
+    check_old_key_still_repeats(&b).await;
 }
 
 #[tokio::test]
@@ -2105,6 +2190,13 @@ async fn upgrading_an_older_postgres_archive_corrects_its_counts() {
     b.store = Arc::new(PostgresStore::connect(&url).await.unwrap());
     check_links(&b).await;
     check_old_session_stays(&b).await;
+    upload_as_example(&b, "", "first").await.unwrap();
+    old.batch_execute(BEFORE_CONTENT_HASH).await.unwrap();
+    old.batch_execute("DELETE FROM tapekeep_schema_migrations WHERE version >= 9")
+        .await
+        .unwrap();
+    b.store = Arc::new(PostgresStore::connect(&url).await.unwrap());
+    check_old_key_still_repeats(&b).await;
 }
 
 #[tokio::test]

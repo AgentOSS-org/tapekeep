@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::{Body, Bytes, to_bytes};
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{FormRejection, JsonRejection};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -29,7 +29,7 @@ use tapekeep_auth::{
     mint_session_cookie_token,
 };
 use tapekeep_export::{ExportFormat, export_sessions};
-use tapekeep_mcp::{JsonRpcRequest, handle_mcp_request};
+use tapekeep_mcp::{McpAnswer, answer_mcp};
 use tapekeep_schema::account::is_valid_handle;
 use tapekeep_schema::{
     ApiErrorEnvelope, BatchEnvelope, DAMAGED_ENTRIES_HEADER, DEFAULT_WORKSPACE_ID, E_AUTH_REQUIRED,
@@ -82,6 +82,42 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerIp {
             .map(|ci| ci.0.ip());
         Ok(Self(ip))
     }
+}
+
+struct PathPart(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for PathPart {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
+        match Path::<String>::from_request_parts(parts, state).await {
+            Ok(Path(part)) => Ok(Self(part)),
+            Err(e) => Err(api_error(
+                e.status(),
+                E_INVALID_INPUT,
+                e.body_text(),
+                "Copy the id from `/v1/sessions` or `/settings/admin` again.",
+            )),
+        }
+    }
+}
+
+async fn unknown_path() -> Response {
+    api_error(
+        StatusCode::NOT_FOUND,
+        E_NOT_FOUND,
+        "there is nothing at this address",
+        "See /v1/openapi.json for the API, or open /sessions in a browser.",
+    )
+}
+
+async fn wrong_method() -> Response {
+    api_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        E_INVALID_INPUT,
+        "this address does not take this HTTP method",
+        "The Allow header names the methods it takes. See /v1/openapi.json.",
+    )
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -159,6 +195,8 @@ fn routes() -> Router<AppState> {
         .route("/v1/export", get(api_export))
         .route("/v1/admin/tokens/{id}/revoke", post(api_revoke_token))
         .route("/mcp", post(mcp_endpoint))
+        .fallback(unknown_path)
+        .method_not_allowed_fallback(wrong_method)
 }
 
 fn with_protocol_header(mut resp: Response) -> Response {
@@ -329,7 +367,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/healthz": { "get": { "summary": "Liveness check" } },
             "/readyz": { "get": { "summary": "Storage readiness check" } },
             "/metrics": { "get": { "summary": "OpenMetrics usage and storage counters" } },
-            "/v1/openapi.json": { "get": { "summary": "OpenAPI 3.1 contract" } },
+            "/v1/openapi.json": { "get": { "summary": "This list of paths, as OpenAPI 3.1" } },
             "/v1/me": { "get": { "summary": "Who the token or the signed-in browser belongs to, and what it may do" } },
             "/v1/ingest/batches": { "post": { "summary": "Idempotently ingest a zstd-compressed redacted batch" } },
             "/v1/sessions": { "get": { "summary": "Search and list archived sessions; `kind` keeps main sessions or sub-agents, `family=true` adds how many sub-agents each has and the chats it belongs to" } },
@@ -531,8 +569,19 @@ async fn login_submit(
     State(state): State<AppState>,
     OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
-    Form(form): Form<LoginForm>,
+    form: Result<Form<LoginForm>, FormRejection>,
 ) -> Response {
+    let form = match form {
+        Ok(Form(form)) => form,
+        Err(e) => {
+            return api_error(
+                e.status(),
+                E_INVALID_INPUT,
+                e.body_text(),
+                "Send `handle` and `password` as a form (application/x-www-form-urlencoded), or sign in at /login.",
+            );
+        }
+    };
     let handle_norm = form.handle.trim().to_ascii_lowercase();
     let ip = extract_client_ip(&headers, peer_ip, &state.trusted_proxies);
     let json_client = wants_json(&headers);
@@ -1033,6 +1082,12 @@ async fn api_ingest_batch(
             m,
             "Mint a token with `--scope ingest` allowed for this repository.",
         ),
+        Err(StoreError::Conflict(m)) => api_error(
+            StatusCode::CONFLICT,
+            E_CONFLICT,
+            m,
+            "Nothing was stored. Send this batch with an Idempotency-Key of its own.",
+        ),
         Err(StoreError::Schema(e)) => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             E_INVALID_INPUT,
@@ -1054,6 +1109,8 @@ async fn api_ingest_batch(
     }
 }
 
+const MAX_LISTED_SESSIONS: u32 = 5000;
+
 async fn api_list_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1074,7 +1131,14 @@ async fn api_list_sessions(
         Ok(f) => f,
         Err(r) => return *r,
     };
-    let limit = filter.limit.clamp(1, 5000);
+    let limit = filter.limit;
+    if limit > MAX_LISTED_SESSIONS {
+        return *not_a_number(
+            "limit",
+            &limit.to_string(),
+            &format!("from 1 to {MAX_LISTED_SESSIONS}"),
+        );
+    }
     let store = state.store.as_ref();
     let list = load_session_list(store, &caller, &filter, Some(limit)).await;
     let answer = match list {
@@ -1097,7 +1161,7 @@ async fn api_list_sessions(
 async fn api_get_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(uid): Path<String>,
+    PathPart(uid): PathPart,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if let Err(r) = check_protocol_version(&headers) {
@@ -1115,15 +1179,10 @@ async fn api_get_session(
         .get("raw")
         .or_else(|| q.get("include_raw"))
         .is_some_and(|v| v == "1" || v == "true");
-    let limit = q
-        .get("limit")
-        .and_then(|v| v.parse::<u32>().ok())
-        .map(|n| n.clamp(1, 5000))
-        .unwrap_or(2500);
-    let offset = q
-        .get("offset")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(0);
+    let (limit, offset) = match (parse_limit(&q), parse_offset(&q)) {
+        (Ok(limit), Ok(offset)) => (limit.unwrap_or(2500).min(5000), offset),
+        (Err(r), _) | (_, Err(r)) => return *r,
+    };
     let start = q
         .get("after")
         .map_or(PageStart::Offset(offset), |uid| PageStart::After(uid));
@@ -1166,7 +1225,10 @@ async fn api_top_failures(
             "Pass `Authorization: Bearer <tk_rd_...>` or sign in at `/login`.",
         );
     };
-    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(20u32);
+    let limit = match parse_limit(&q) {
+        Ok(limit) => limit.unwrap_or(20),
+        Err(r) => return *r,
+    };
     match state
         .store
         .top_failures(
@@ -1217,7 +1279,7 @@ fn with_family(q: &HashMap<String, String>) -> bool {
 async fn api_session_family(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(uid): Path<String>,
+    PathPart(uid): PathPart,
 ) -> Response {
     if let Err(r) = check_protocol_version(&headers) {
         return r;
@@ -1431,7 +1493,10 @@ async fn api_export(
             Ok(f) => f,
             Err(r) => return *r,
         };
-        let limit = q.contains_key("limit").then_some(filter.limit.max(1));
+        let limit = match parse_limit(&q) {
+            Ok(limit) => limit,
+            Err(r) => return *r,
+        };
         match load_session_list(state.store.as_ref(), &caller, &filter, limit).await {
             Ok(list) => list,
             Err(e) => return export_store_error(e),
@@ -1519,7 +1584,7 @@ async fn api_export(
 async fn api_revoke_token(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    PathPart(id): PathPart,
 ) -> Response {
     if let Err(r) = check_protocol_version(&headers) {
         return r;
@@ -1568,7 +1633,7 @@ async fn api_revoke_token(
 async fn mcp_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
-    req: Result<Json<JsonRpcRequest>, JsonRejection>,
+    req: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
     if let Err(r) = check_protocol_version(&headers) {
         return r;
@@ -1605,7 +1670,7 @@ async fn mcp_endpoint(
     let token_id = caller.token_id.as_deref().unwrap_or("");
 
     let mut issued_session_id = None;
-    if req.method == "initialize" {
+    if req["method"] == "initialize" {
         issued_session_id = Some(state.mcp_signer.mint_for_token(token_id));
     } else if let Some(sid_hdr) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
         && state
@@ -1621,8 +1686,15 @@ async fn mcp_endpoint(
         );
     }
 
-    let rpc_resp = handle_mcp_request(Arc::clone(&state.store), &caller, req).await;
-    let mut resp = with_protocol_header((StatusCode::OK, Json(rpc_resp)).into_response());
+    let answer = match answer_mcp(Arc::clone(&state.store), &caller, &req).await {
+        McpAnswer::Nothing => return with_protocol_header(StatusCode::ACCEPTED.into_response()),
+        McpAnswer::Refused(why) => {
+            return with_protocol_header((StatusCode::BAD_REQUEST, Json(why)).into_response());
+        }
+        McpAnswer::One(answer) => Json(answer).into_response(),
+        McpAnswer::Batch(answers) => Json(answers).into_response(),
+    };
+    let mut resp = with_protocol_header(answer);
     if let Some(sid) = issued_session_id
         && let Ok(hv) = HeaderValue::from_str(&sid)
     {
@@ -1656,9 +1728,10 @@ async fn authenticate_any(state: &AppState, headers: &HeaderMap) -> Option<Calle
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    raw.strip_prefix("Bearer ")
-        .map(str::trim)
-        .map(str::to_string)
+    let (scheme, token) = raw.trim().split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim().to_string())
 }
 
 fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -1673,39 +1746,45 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
+fn parse_proxy(entry: &str) -> Option<(IpAddr, u32)> {
+    let entry = entry.trim();
+    let bits = |ip: IpAddr| if ip.is_ipv4() { 32 } else { 128 };
+    let Some((net, prefix)) = entry.split_once('/') else {
+        let ip = entry.parse::<IpAddr>().ok()?.to_canonical();
+        return Some((ip, bits(ip)));
+    };
+    let net = net.trim().parse().ok()?;
+    let prefix = prefix.trim().parse().ok()?;
+    (prefix <= bits(net)).then_some((net, prefix))
+}
+
+pub fn check_trusted_proxies(entries: &[String]) -> Result<(), String> {
+    match entries.iter().find(|e| parse_proxy(e).is_none()) {
+        None => Ok(()),
+        Some(bad) => Err(format!(
+            "--trusted-proxies has '{bad}', which is no IP address and no range such as 10.0.0.0/8. Host names do not work there. The server did not start."
+        )),
+    }
+}
+
+pub fn is_https(url: &str) -> bool {
+    url.trim()
+        .get(..8)
+        .is_some_and(|start| start.eq_ignore_ascii_case("https://"))
+}
+
 fn ip_matches_entry(ip: IpAddr, entry: &str) -> bool {
-    let trimmed = entry.trim();
-    if trimmed.is_empty() {
-        return false;
+    match (ip, parse_proxy(entry)) {
+        (IpAddr::V4(a), Some((IpAddr::V4(b), prefix))) => {
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+            u32::from(a) & mask == u32::from(b) & mask
+        }
+        (IpAddr::V6(a), Some((IpAddr::V6(b), prefix))) => {
+            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+            u128::from(a) & mask == u128::from(b) & mask
+        }
+        _ => false,
     }
-    if let Some((net_str, prefix_str)) = trimmed.split_once('/') {
-        let Ok(net) = net_str.trim().parse::<IpAddr>() else {
-            return false;
-        };
-        let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
-            return false;
-        };
-        return match (ip, net) {
-            (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - prefix)
-                };
-                (u32::from(a) & mask) == (u32::from(b) & mask)
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    !0u128 << (128 - prefix)
-                };
-                (u128::from(a) & mask) == (u128::from(b) & mask)
-            }
-            _ => false,
-        };
-    }
-    trimmed.parse::<IpAddr>().is_ok_and(|exact| exact == ip)
 }
 
 fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
@@ -1786,6 +1865,52 @@ fn parse_time(
     }
 }
 
+fn not_a_number(key: &str, raw: &str, range: &str) -> Box<Response> {
+    Box::new(api_error(
+        StatusCode::BAD_REQUEST,
+        E_INVALID_INPUT,
+        format!("'{raw}' is not a number that `{key}` takes"),
+        &format!("Use a whole number {range}, or leave `{key}` out."),
+    ))
+}
+
+fn parse_number(
+    q: &HashMap<String, String>,
+    key: &str,
+    least: u32,
+) -> Result<Option<u32>, Box<Response>> {
+    let Some(raw) = q.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let number = raw.parse().ok().filter(|n| *n >= least);
+    let range = format!("from {least} to {}", u32::MAX);
+    number
+        .map(Some)
+        .ok_or_else(|| not_a_number(key, raw, &range))
+}
+
+fn parse_limit(q: &HashMap<String, String>) -> Result<Option<u32>, Box<Response>> {
+    parse_number(q, "limit", 1)
+}
+
+fn parse_offset(q: &HashMap<String, String>) -> Result<u32, Box<Response>> {
+    Ok(parse_number(q, "offset", 0)?.unwrap_or(0))
+}
+
+fn parse_has_error(q: &HashMap<String, String>) -> Result<Option<bool>, Box<Response>> {
+    match q.get("has_error").map_or("", |v| v.trim()) {
+        "" => Ok(None),
+        "true" | "1" | "on" => Ok(Some(true)),
+        "false" | "0" | "off" => Ok(Some(false)),
+        raw => Err(Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            E_INVALID_INPUT,
+            format!("'{raw}' is not a value that `has_error` takes"),
+            "Use `true` for sessions with errors, `false` for sessions without, or leave it out.",
+        ))),
+    }
+}
+
 fn parse_filter(q: &HashMap<String, String>) -> Result<SessionFilter, Box<Response>> {
     let end_of_day = NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap_or_default();
     let kind = match q.get("kind").map(|k| k.trim()).filter(|k| !k.is_empty()) {
@@ -1812,14 +1937,12 @@ fn parse_filter(q: &HashMap<String, String>) -> Result<SessionFilter, Box<Respon
         repo_slug: q.get("repo").filter(|s| !s.trim().is_empty()).cloned(),
         actor_handle: q.get("actor").filter(|s| !s.trim().is_empty()).cloned(),
         model: q.get("model").filter(|s| !s.trim().is_empty()).cloned(),
-        has_error: q
-            .get("has_error")
-            .map(|v| v == "true" || v == "1" || v == "on"),
+        has_error: parse_has_error(q)?,
         chat_fails_with_sub_agent: with_family(q),
         since: parse_time(q, "since", NaiveTime::MIN)?,
         until: parse_time(q, "until", end_of_day)?,
-        limit: q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50),
-        offset: q.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0),
+        limit: parse_limit(q)?.unwrap_or(50),
+        offset: parse_offset(q)?,
     })
 }
 
