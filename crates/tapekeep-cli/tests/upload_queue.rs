@@ -358,7 +358,7 @@ mod upload_queue {
         home.append("long", one.as_bytes());
         let said = text(&home.collect_once());
         assert!(
-            said.contains(" 1 message may still be being written"),
+            said.contains(" 1 active message still being written"),
             "{said}"
         );
         assert_eq!(server.count(), 2);

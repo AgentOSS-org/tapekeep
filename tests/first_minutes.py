@@ -41,7 +41,7 @@ PS = f"& ([scriptblock]::Create((irm https://get.tapekeep.dev/install.ps1))) -Ve
 rows = []
 QUESTION = re.compile(r"(\[[Yy]/[Nn]\]|\[[Yy]/[Nn]\]:?|\(y/n\))\s*:?\s*$")
 PASSWORD = "purple giraffe 7 kites"
-KINDS = [("yes", QUESTION), ("name", re.compile(r"Username \[[^\]]*\]:$")), ("password", re.compile(r"makes one for you\):$")), ("again", re.compile(r"password again:$"))]
+KINDS = [("yes", QUESTION), ("name", re.compile(r"Username \[[^\]]*\]:$")), ("password", re.compile(r"(?:makes one for you|Enter to generate)\):$")), ("again", re.compile(r"(?:password again|Confirm password):$"))]
 READY = re.compile(r"^(?:\^C)*(you>|PS [A-Z]:\\.*>|[A-Z]:\\.*>)$")
 
 
@@ -262,9 +262,9 @@ def web_page(shown):
     except OSError as e:
         return row("WRONG", "web page", f"does not answer: {e}")
     name, word = re.search(r"handle\s*:\s*(\S+)", shown), re.search(r"password\s*:\s*(\S+)", shown)
-    own = re.search(r"Your sign-in: (\S+), with the password you chose", shown)
+    own = re.search(r"(?:Your sign-in: (\S+), with the password you chose|Saved login for (\S+)\.)", shown)
     if own:
-        name, word = own, ["", PASSWORD]
+        name, word = [own[0], own[1] or own[2]], ["", PASSWORD]
     if not name or not word:
         return row("look", "sign in", "up printed no password, so this test can't sign in with one")
     jar = http.cookiejar.CookieJar()
@@ -478,7 +478,7 @@ def password_question():
         time.sleep(1)
         note(kind_of(one.last_line()) == "again", "keys typed slowly", "leave no trace on the line", f"{one.last_line()!r}")
         one.type("\r")
-        note(wait(lambda: "not the same" in one.text(), 20), "two different passwords", "are refused, and it asks again")
+        note(wait(lambda: bool(re.search(r"not the same|do not match", one.text())), 20), "two different passwords", "are refused, and it asks again")
         at("password")
         time.sleep(3)
         one.type(f"\r{PASSWORD}\r")

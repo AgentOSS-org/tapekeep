@@ -1117,9 +1117,8 @@ fn entries(n: u64) -> String {
 
 pub(crate) fn still_being_written(count: usize) -> Option<String> {
     let messages = if count == 1 { "message" } else { "messages" };
-    (count > 0).then(|| {
-        format!("{count} {messages} may still be being written, so not saved yet; the next run or the watcher does that")
-    })
+    (count > 0)
+        .then(|| format!("{count} active {messages} still being written (will sync automatically)"))
 }
 
 pub(crate) fn missing_from_archive(
