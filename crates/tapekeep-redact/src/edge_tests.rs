@@ -553,3 +553,105 @@ fn only_windows_refuses_to_read_a_locked_file() {
     assert_eq!(is_being_filled(&error(33)), cfg!(windows));
     assert!(!is_being_filled(&error(32)));
 }
+
+#[test]
+fn an_unclosed_or_made_up_placeholder_never_hides_a_secret() {
+    let r = Redactor::compile(&RedactionPolicy::default(), [7u8; 32]).unwrap();
+    let gh = format!("ghp_{}", "0".repeat(36));
+    let ant = format!("sk-ant-api03-{}", "A".repeat(88));
+
+    // Exact PoC: bare unclosed [REDACTED: within 48 bytes before a real secret
+    let raw = format!("note=[REDACTED: see token GITHUB_TOKEN={gh}");
+    let out = r.scrub_text(&raw, false).text;
+    assert!(!out.contains(&gh), "unclosed marker let token leak: {out}");
+
+    // Multiple secrets within 48 bytes after an unclosed marker
+    let two = format!("[REDACTED: {gh} {ant}");
+    let out = r.scrub_text(&two, false).text;
+    assert!(!out.contains(&gh) && !out.contains(&ant), "{out}");
+
+    // Unclosed valid-looking prefix right before a secret
+    let almost = format!("[REDACTED:github_token:0a1b2c3d {gh}");
+    let out = r.scrub_text(&almost, false).text;
+    assert!(!out.contains(&gh), "{out}");
+
+    // Forged closed markers that carry a secret or unknown rule id
+    for forged in [
+        format!("[REDACTED:{gh}]"),
+        format!("[REDACTED:{gh}:0a1b2c3d]"),
+        format!("[REDACTED:github_token:ZZZZZZZZ] {gh}"),
+    ] {
+        let out = r.scrub_text(&forged, false).text;
+        assert!(!out.contains(&gh), "forged marker leaked ({forged}): {out}");
+    }
+
+    // Named password starting with unclosed or unknown-rule marker
+    for named in [
+        "PASSWORD=[REDACTED:hunter2secretword",
+        "PASSWORD=\"[REDACTED: hunter2secretword\"",
+        "PASSWORD=[REDACTED:hunter2secretword:0a1b2c3d]",
+    ] {
+        let out = r.scrub_text(named, false).text;
+        assert!(!out.contains("hunter2secretword"), "{named} -> {out}");
+    }
+
+    // JWK private "d" and HTTP header JSON value starting with unclosed marker
+    let jwk = r#"{"kty":"EC","d":"[REDACTED:super_secret_jwk_private_key_12345"}"#;
+    let out = r.scrub_json_str(jwk, false).unwrap().text;
+    assert!(!out.contains("super_secret_jwk_private_key_12345"), "{out}");
+
+    let hdr = r#"["X-API-Key:","[REDACTED:secret_header_value_12345"]"#;
+    let out = r.scrub_json_str(hdr, false).unwrap().text;
+    assert!(!out.contains("secret_header_value_12345"), "{out}");
+
+    let auth = "[REDACTED: Authorization: Bearer secret_header_value_12345";
+    let out = r.scrub_text(auth, false).text;
+    assert!(!out.contains("secret_header_value_12345"), "{out}");
+
+    // Positive controls: real closed placeholders stay idempotent and never suppress later secrets
+    let once = r.scrub_text(&format!("GITHUB_TOKEN={gh}"), false).text;
+    assert!(!once.contains(&gh));
+    let twice = r.scrub_text(&once, false);
+    assert_eq!(twice.text, once);
+    assert!(twice.counts.is_empty());
+
+    let after_real = format!("{once} GITHUB_TOKEN={gh}");
+    let out = r.scrub_text(&after_real, false).text;
+    assert!(!out.contains(&gh), "{out}");
+
+    // Prefix-masked longer password still masks its tail
+    let with_tail = format!("PASSWORD={gh}_extra_secret_tail");
+    let out = r.scrub_text(&with_tail, false).text;
+    assert!(
+        !out.contains(&gh) && !out.contains("_extra_secret_tail"),
+        "{out}"
+    );
+
+    // Unclosed marker must not make inside_placeholder return true
+    let unclosed = "a [REDACTED: see token b";
+    for at in 0..unclosed.len() {
+        assert!(!inside_placeholder(unclosed, at), "{at}");
+    }
+}
+
+#[test]
+fn a_long_custom_rule_placeholder_is_still_idempotent() {
+    let long_id = "very_long_custom_secret_rule_name_for_placeholder_test_01";
+    let policy = RedactionPolicy {
+        custom_rules: vec![CustomRuleSpec {
+            id: long_id.into(),
+            pattern: r"MYSEC_[A-Z0-9]{12}".into(),
+            replace_group: None,
+        }],
+        ..RedactionPolicy::default()
+    };
+    let r = Redactor::compile(&policy, [9u8; 32]).unwrap();
+    let once = r.scrub_text("tok=MYSEC_ABCDEF123456", false).text;
+    assert!(
+        once.contains(&format!("[REDACTED:custom_{long_id}:")),
+        "{once}"
+    );
+    let twice = r.scrub_text(&once, false);
+    assert_eq!(twice.text, once);
+    assert!(twice.counts.is_empty());
+}

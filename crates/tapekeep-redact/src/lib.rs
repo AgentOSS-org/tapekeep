@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Seek, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -469,6 +469,8 @@ pub struct Redactor {
     rules: Vec<CompiledRule>,
     words: WordSearch,
     open_header: Regex,
+    known_rule_ids: HashSet<String>,
+    max_placeholder_len: usize,
     ruleset_sha256: String,
     placeholder_key: [u8; 32],
 }
@@ -966,10 +968,23 @@ impl Redactor {
             detail: e.to_string(),
         })?;
 
+        let mut known_rule_ids: HashSet<String> = compiled.iter().map(|r| r.id.clone()).collect();
+        known_rule_ids.insert("jwk_private_d".into());
+        known_rule_ids.insert("api_key_header".into());
+        let max_placeholder_len = known_rule_ids
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(PLACEHOLDER_OPEN.len() + 1 + PLACEHOLDER_TAG_LEN + 1)
+            .max(48);
+
         Ok(Self {
             rules: compiled,
             open_header,
             words: WordSearch::new(words)?,
+            known_rule_ids,
+            max_placeholder_len,
             ruleset_sha256: hex::encode(digest.finalize()),
             placeholder_key,
         })
@@ -983,6 +998,16 @@ impl Redactor {
         let mac = blake3::keyed_hash(&self.placeholder_key, secret.as_bytes());
         let tag8 = hex::encode(&mac.as_bytes()[..4]);
         format!("[REDACTED:{rule_id}:{tag8}]")
+    }
+
+    fn is_own_placeholder(&self, text: &str) -> bool {
+        placeholder_span(text.as_bytes(), 0)
+            .is_some_and(|(id, close)| close + 1 == text.len() && self.known_rule_ids.contains(id))
+    }
+
+    fn inside_own_placeholder(&self, text: &str, at: usize) -> bool {
+        placeholder_enclosing(text.as_bytes(), at, self.max_placeholder_len)
+            .is_some_and(|id| self.known_rule_ids.contains(id))
     }
 
     fn scrub_text_cow<'a>(
@@ -1022,8 +1047,8 @@ impl Redactor {
 
             let mut apply_span = |start: usize, end: usize, matched_str: &str| {
                 if start < last_end
-                    || is_only_placeholder(matched_str)
-                    || inside_placeholder(&current, start)
+                    || self.is_own_placeholder(matched_str)
+                    || self.inside_own_placeholder(&current, start)
                 {
                     return;
                 }
@@ -1056,8 +1081,11 @@ impl Redactor {
                     }
                 }
                 Some(g) => {
+                    let is_placeholder = |s: &str| self.is_own_placeholder(s);
                     for caps in regex.captures_iter(current.as_ref()) {
-                        if let Some(span) = value_of(rule.validator, &current, &caps, g, is_json) {
+                        if let Some(span) =
+                            value_of(rule.validator, &current, &caps, g, is_json, &is_placeholder)
+                        {
                             let (start, end) = (span.start, span.end);
                             apply_span(start, end, &current[span]);
                         }
@@ -1090,12 +1118,14 @@ impl Redactor {
                 .filter(|rule| !matches!(rule.validator, RuleValidator::ContextualEntropy))
                 .filter_map(|rule| Some((rule, rule.replace_group?)))
                 .any(|(rule, group)| {
+                    let is_placeholder = |s: &str| self.is_own_placeholder(s);
                     rule.regex.captures_iter(&text).any(|caps| {
-                        value_of(rule.validator, &text, &caps, group, false).is_some_and(|m| {
-                            m.start == before.len()
-                                && m.end > before.len() + tail.len()
-                                && validate_match(rule.validator, &text[m])
-                        })
+                        value_of(rule.validator, &text, &caps, group, false, &is_placeholder)
+                            .is_some_and(|m| {
+                                m.start == before.len()
+                                    && m.end > before.len() + tail.len()
+                                    && validate_match(rule.validator, &text[m])
+                            })
                     })
                 })
         })
@@ -1227,7 +1257,7 @@ impl Redactor {
                     if k == "d"
                         && let serde_json::Value::String(s) = v
                         && s.len() >= 20
-                        && !s.starts_with("[REDACTED:")
+                        && !self.is_own_placeholder(s)
                     {
                         let ph = self.placeholder("jwk_private_d", s);
                         if record_hits && hits.len() < 64 {
@@ -1283,7 +1313,7 @@ impl Redactor {
             }
             _ => return,
         };
-        if secret.chars().count() < 8 || is_only_placeholder(&secret) {
+        if secret.chars().count() < 8 || self.is_own_placeholder(&secret) {
             return;
         }
         let placeholder = self.placeholder("api_key_header", &secret);
@@ -1430,15 +1460,52 @@ fn begins_in_escape(text: &str, at: usize) -> bool {
     backslashes % 2 == 1 && found.first().is_some_and(|b| b"bfnrtu".contains(b))
 }
 
-// why: earlier rules can mask just the prefix of a longer password
-fn is_only_placeholder(text: &str) -> bool {
-    text.starts_with("[REDACTED:") && text.find(']').is_none_or(|end| end + 1 == text.len())
+const PLACEHOLDER_OPEN: &[u8] = b"[REDACTED:";
+const PLACEHOLDER_TAG_LEN: usize = 8;
+
+// why: only a closed [REDACTED:<rule_id>:<8 lower hex>] marker can be treated as an already-masked span
+fn placeholder_span(bytes: &[u8], open: usize) -> Option<(&str, usize)> {
+    let rest = bytes.get(open..)?;
+    if !rest.starts_with(PLACEHOLDER_OPEN) {
+        return None;
+    }
+    let id_start = open + PLACEHOLDER_OPEN.len();
+    let id_len = bytes[id_start..]
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        .count();
+    if id_len == 0 {
+        return None;
+    }
+    let colon = id_start + id_len;
+    let tag_start = colon + 1;
+    let close = tag_start + PLACEHOLDER_TAG_LEN;
+    if bytes.get(colon) != Some(&b':') || bytes.get(close) != Some(&b']') {
+        return None;
+    }
+    if !bytes[tag_start..close]
+        .iter()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let rule_id = std::str::from_utf8(&bytes[id_start..colon]).ok()?;
+    Some((rule_id, close))
 }
 
+fn placeholder_enclosing(bytes: &[u8], at: usize, lookback: usize) -> Option<&str> {
+    let from = at.saturating_sub(lookback);
+    let rel = bytes[from..at]
+        .windows(PLACEHOLDER_OPEN.len())
+        .rposition(|w| w == PLACEHOLDER_OPEN)?;
+    let open = from + rel;
+    let (id, close) = placeholder_span(bytes, open)?;
+    (at >= open + PLACEHOLDER_OPEN.len() && at <= close).then_some(id)
+}
+
+#[cfg(test)]
 fn inside_placeholder(text: &str, at: usize) -> bool {
-    let before = &text.as_bytes()[at.saturating_sub(48)..at];
-    let open = before.windows(10).rposition(|w| w == b"[REDACTED:");
-    open.is_some_and(|i| !before[i..].contains(&b']'))
+    placeholder_enclosing(text.as_bytes(), at, 48).is_some()
 }
 
 // why: a key can lose its END line, so without one this takes only what still looks like key lines, not the rest of the text
@@ -1842,6 +1909,7 @@ fn value_of(
     caps: &regex::Captures<'_>,
     group: usize,
     is_json: bool,
+    is_placeholder: &dyn Fn(&str) -> bool,
 ) -> Option<Range<usize>> {
     let found = caps.get(group)?.range();
     match validator {
@@ -1849,11 +1917,11 @@ fn value_of(
             named_value::in_quotes(text, found, caps.get(0)?.end(), is_json)
         }
         RuleValidator::Named { .. } => {
-            named_value::find(text, caps.get(1)?.range(), found, is_json)
+            named_value::find(text, caps.get(1)?.range(), found, is_json, is_placeholder)
         }
         // why: in a JSON entry the rule finds the whole value, elsewhere only its first part or its quote
         RuleValidator::Pass { .. } if caps.get(0)?.end() == found.end => {
-            named_value::find(text, caps.get(1)?.range(), found, is_json)
+            named_value::find(text, caps.get(1)?.range(), found, is_json, is_placeholder)
         }
         RuleValidator::Block => Some(named_value::block(text, found.start)),
         _ => Some(found),

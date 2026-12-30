@@ -6,7 +6,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
-## [1.0.6] - 2026-12-29
+## [1.0.6] - 2026-12-30
 
 If you run a team server or upgrade from an earlier version, please update.
 
@@ -24,6 +24,7 @@ If you run a team server or upgrade from an earlier version, please update.
 
 ### Security
 
+- A bare or made-up `[REDACTED:` marker in session text no longer causes secret redaction to skip secrets after it. Only a closed `[REDACTED:<rule_id>:<8 hex>]` marker matching a compiled rule is treated as already redacted (GHSA-vj6v-76rx-gf5h).
 - A team server checks the upload token before it unpacks or reads an upload. Before, requests with a made-up token could fill its disk and use over 1 GB of memory. It now notes refused tokens in the audit log at most once a minute for each address, and at most 20 times a minute in total. An `Idempotency-Key` may have at most 200 printable ASCII characters.
 - Wrong passwords tried by others no longer lock you out at an address you signed in from in the last 30 days, as long as the server has not restarted since. `tapekeepd reset-password` now also ends a lock at once, while the server is running.
 - The server refuses sign-in, sign-out and token changes that another website, or another port of the same computer, sends through your browser. Behind a reverse proxy that changes the `Host` header, set `--public-url` to the address people open.
@@ -76,6 +77,10 @@ If you run a team server or upgrade from an earlier version, please update.
 - `tapekeep up --once --json` and `tapekeep up --background --json` print one JSON object, also at the first start, where it holds the new password. `tapekeep up --json` alone stops with `E_INVALID_INPUT`, because it would never finish. Before, all of them printed text.
 - `tapekeep ingest --json` says when your repository list held everything back, with `E_INVALID_INPUT` and exit code 2. Before, it was `E_INTERNAL` with a hint about `tapekeep doctor`. Without `--json` the exit code is now 2 as well.
 - Shell completions for bash, zsh and fish know `amp` and `update`.
+
+### Thanks
+
+@Pierre-Gronau-ndaal reported the redaction placeholder bypass (GHSA-vj6v-76rx-gf5h) fixed in this release.
 
 ## [1.0.5] - 2026-12-28
 
