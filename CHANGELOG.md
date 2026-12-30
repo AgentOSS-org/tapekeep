@@ -6,6 +6,24 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-12-30
+
+### Changed
+
+- `tapekeep --help` now groups subcommands into four sections (Quick Start, Search & Export, Collect & Connect, and Manage & Diagnostics) for faster scanning.
+- `tapekeep demo` automatically picks an open loopback port when `--port` is omitted and default port `7620` is already occupied (for example by a running `tapekeep up`). Explicit `--port <N>` still requires that port.
+- `tapekeep search` now notes when results are capped by `--limit` and suggests passing a higher `--limit` (or narrowing filters at the server maximum), while keeping `--json` output unchanged.
+- `tapekeep export --out -` now streams exported bytes directly to stdout without creating a `-` file or printing status text to stdout. Combining `--out -` with `--json` returns a structured `E_INVALID_INPUT` error.
+- `tapekeep export --repo <slug>` and `tapekeep search --repo <slug>` now suggest matching host-prefixed repository slugs from the archive (such as `github.com/acme/orders-api` when you pass `acme/orders-api`) when 0 sessions match.
+
+### Fixed
+
+- `tapekeep ingest --flush` now wakes a running background watcher and waits for queued uploads to drain before returning instead of leaving entries pending.
+- `tapekeep init --json` now prints valid JSON instead of plain text, and `tapekeep watch --once --json` emits JSON while `completions --json`, `demo --json`, and continuous `watch --json` return structured `E_INVALID_INPUT` errors instead of silently ignoring `--json`.
+- Re-running `tapekeep init` without `--all-repos` or `--allow-repo` (for example `tapekeep init --namespace ...`) now preserves the existing `capture_all_repos` setting instead of resetting it to `false`.
+- One-shot read-only commands such as `tapekeep discover --claude-dir <missing>` now report that the missing directory was skipped instead of promising to read it when it appears.
+- Clarified in `tapekeep up --help` and `tapekeep up --once` output that `--once` keeps the local `tapekeepd` archive server running without starting a background recorder.
+
 ## [1.0.7] - 2026-12-30
 
 ### Changed

@@ -49,9 +49,10 @@ With the archive running, open a second terminal.
 tapekeep search --harness claude-code --json
 tapekeep failures --limit 10 --json
 tapekeep export --format parquet --out ./traces.parquet
+tapekeep export --format chat-openai --out - | jq .
 ```
 
-You can search full prompts and replies. For tool output, search and Parquet include the first 512 characters for Claude Code and Codex and the first 2,048 for Cline. To see the rest, open the console or run `tapekeep show --raw`. JSONL and `raw-bundle` exports include the full saved output.
+You can search full prompts and replies. For tool output, search and Parquet include the first 512 characters for Claude Code and Codex and the first 2,048 for Cline. To see the rest, open the console or run `tapekeep show --raw`. JSONL and `raw-bundle` exports include the full saved output. Pass `--out -` to stream an export to stdout instead of writing a file.
 
 Tapekeep redacts recognized secrets locally. On Unix, `tapekeep export --out` writes owner-only (`0600`) files. Review exports before sharing. Prompts, paths, code and unrecognized credentials can still be private.
 

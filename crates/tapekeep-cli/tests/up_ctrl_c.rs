@@ -186,7 +186,12 @@ mod up_ctrl_c {
     fn once_leaves_the_server_and_no_recorder() {
         let home = Home::new();
         let shown = home.up(&["--once"]);
-        assert!(!shown.contains("Recording:"), "{shown}");
+        assert!(
+            shown.contains(
+                "Recording: off (--once; local archive server stays running until `tapekeep down`)"
+            ),
+            "{shown}"
+        );
         assert!(is_alive(&home.server()));
         assert!(!home.state("watcher.lock").exists());
         assert!(home.run(&["status"]).contains("Recording        : no."));

@@ -312,6 +312,9 @@ pub(crate) struct Collecting<'a> {
 }
 
 // why: a Tapekeep that is just stopping keeps the lock for a moment, and it is no reason to refuse
+pub(crate) const FLUSH_REQUEST: &str = "flush.req";
+const FLUSH_POLL: Duration = Duration::from_millis(100);
+
 pub(crate) async fn open_collector(state_dir: &Path, limits: Limits) -> Result<Option<Collector>> {
     let began = Instant::now();
     loop {
@@ -533,6 +536,8 @@ impl Collecting<'_> {
             if !refresh(cfg) {
                 return Ok(());
             }
+            let flush_req = self.state_dir.join(FLUSH_REQUEST);
+            let flush_seen = fs::read_to_string(&flush_req).ok();
             let round = async {
                 if collector.is_none() {
                     collector = self.start(limits).await?;
@@ -548,6 +553,11 @@ impl Collecting<'_> {
                 biased;
                 () = &mut shutdown => return Ok(()),
                 done = round => {
+                    if let Some(token) = flush_seen
+                        && fs::read_to_string(&flush_req).ok().as_deref() == Some(token.as_str())
+                    {
+                        let _ = fs::remove_file(&flush_req);
+                    }
                     let now = done.err().map(|e| e.to_string()).unwrap_or_default();
                     if !now.is_empty() && now != said {
                         first_run::say(&format!("tapekeep: {now}"));
@@ -556,9 +566,19 @@ impl Collecting<'_> {
                 }
             }
             installed.check(cfg).await?;
-            tokio::select! {
-                () = &mut shutdown => return Ok(()),
-                () = tokio::time::sleep(every) => {}
+            let wake_at = Instant::now() + every;
+            loop {
+                if flush_req.exists() {
+                    break;
+                }
+                let Some(left) = wake_at.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => return Ok(()),
+                    () = tokio::time::sleep(left.min(FLUSH_POLL)) => {}
+                }
             }
         }
     }
