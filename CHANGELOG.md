@@ -6,6 +6,8 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-30
+
 ### Changed
 
 - `tapekeep up` gives your prompt back when the import is done and goes on recording in the background. On macOS, and on Linux with `systemd --user`, it uses the user services. On Windows, in containers and wherever those services don't work, it starts a background process of its own, which you start again with `tapekeep up` after a restart of the computer. `tapekeep down`, `tapekeep update` and `tapekeep uninstall` take care of that process too.
