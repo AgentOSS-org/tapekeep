@@ -59,7 +59,7 @@ impl Window {
         })
     }
 
-    pub fn search(&self, body: &Value) -> String {
+    pub fn search(&self, body: &Value, has_more: bool) -> String {
         let Some(rows) = body.as_array().filter(|rows| !rows.is_empty()) else {
             return for_reader(&format_search_table(body));
         };
@@ -117,7 +117,7 @@ impl Window {
                 out.push_str(&line);
             }
         }
-        out.push_str(&how_to_inspect(rows));
+        out.push_str(&how_to_inspect(rows, has_more));
         out
     }
 
@@ -297,19 +297,24 @@ mod tests {
         }]);
         for columns in [80, 81, 100, 112, 113, 120, 200] {
             let window = window(columns);
-            let search = without_colours(&window.search(&sessions()));
-            let failures = without_colours(&window.failures(&failures));
-            for line in search.lines().chain(failures.lines()) {
-                assert!(width(line) < columns, "{columns}: {line}");
+            for has_more in [false, true] {
+                let search = without_colours(&window.search(&sessions(), has_more));
+                let failures = without_colours(&window.failures(&failures));
+                for line in search.lines().chain(failures.lines()) {
+                    assert!(
+                        width(line) < columns,
+                        "{columns} (has_more={has_more}): {line}"
+                    );
+                }
+                for uid in ["a", "b", "c"] {
+                    assert!(search.contains(&format!("ses_{} ", uid.repeat(32))));
+                }
+                assert!(search.contains("acme/a-long-name"), "{columns}");
+                for name in SEARCH_NAMES {
+                    assert!(search.contains(name), "{columns}: {name}");
+                }
+                assert!(!search.contains('\x07') && !search.contains("\x1b[2J"));
             }
-            for uid in ["a", "b", "c"] {
-                assert!(search.contains(&format!("ses_{} ", uid.repeat(32))));
-            }
-            assert!(search.contains("acme/a-long-name"), "{columns}");
-            for name in SEARCH_NAMES {
-                assert!(search.contains(name), "{columns}: {name}");
-            }
-            assert!(!search.contains('\x07') && !search.contains("\x1b[2J"));
         }
     }
 
@@ -332,7 +337,7 @@ mod tests {
             crate::format_session_detail(&detail, true, true),
         ];
         let window = window(80);
-        let fitted = [window.search(&sessions), window.failures(&failures)];
+        let fitted = [window.search(&sessions, false), window.failures(&failures)];
         assert!(fitted[0].contains("(untitled)"));
         let on_screen = plain.iter().map(|text| for_reader(text));
         for text in on_screen.chain(fitted.iter().map(|t| without_colours(t))) {
@@ -370,7 +375,7 @@ mod tests {
     #[test]
     fn a_wide_window_shows_more_of_the_title() {
         let title_at = |columns| {
-            let table = without_colours(&window(columns).search(&sessions()));
+            let table = without_colours(&window(columns).search(&sessions(), false));
             let row = table.lines().find(|l| l.contains("Fix the")).unwrap();
             row.matches("Fix the").count()
         };
