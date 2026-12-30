@@ -9,6 +9,7 @@ pub(crate) fn find(
     name: Range<usize>,
     found: Range<usize>,
     is_json: bool,
+    is_placeholder: &dyn Fn(&str) -> bool,
 ) -> Option<Range<usize>> {
     let bytes = text.as_bytes();
     let has_quote = matches!(bytes.get(found.end.checked_sub(1)?)?, b'"' | b'\'');
@@ -16,7 +17,7 @@ pub(crate) fn find(
     let whole = if has_quote {
         in_quotes(text, found, start, is_json)
     } else {
-        without_quotes(text, name, found)
+        without_quotes(text, name, found, is_placeholder)
     };
     let first_part = || start..plain_end(bytes, start);
     whole
@@ -301,8 +302,13 @@ fn is_plain(b: u8) -> bool {
 }
 
 // why: a rule finds the value up to the first sign that can end it, and in many passwords that sign is a part of them
-fn without_quotes(text: &str, name: Range<usize>, first: Range<usize>) -> Option<Range<usize>> {
-    if crate::is_only_placeholder(&text[first.clone()]) {
+fn without_quotes(
+    text: &str,
+    name: Range<usize>,
+    first: Range<usize>,
+    is_placeholder: &dyn Fn(&str) -> bool,
+) -> Option<Range<usize>> {
+    if is_placeholder(&text[first.clone()]) {
         return None;
     }
     let bytes = text.as_bytes();
