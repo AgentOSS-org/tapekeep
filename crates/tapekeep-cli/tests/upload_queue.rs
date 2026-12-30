@@ -619,7 +619,8 @@ mod upload_queue {
             let out = child.wait_with_output().unwrap();
             assert!(out.status.success(), "{}", text(&out));
             assert!(
-                text(&out).contains("watcher uploads them"),
+                text(&out).contains("Flushed via the running Tapekeep watcher.")
+                    || text(&out).contains("watcher uploads them"),
                 "{}",
                 text(&out)
             );

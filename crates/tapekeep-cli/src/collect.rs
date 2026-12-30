@@ -575,6 +575,7 @@ impl Collecting<'_> {
                     break;
                 };
                 tokio::select! {
+                    biased;
                     () = &mut shutdown => return Ok(()),
                     () = tokio::time::sleep(left.min(FLUSH_POLL)) => {}
                 }
