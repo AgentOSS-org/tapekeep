@@ -11,6 +11,7 @@ use tapekeep_schema::{BatchEnvelope, HarnessKind, PROTOCOL_HEADER, PROTOCOL_VERS
 use tapekeep_spool::QueueStatus;
 
 use crate::audit::{Expiry, Requests};
+use crate::background::Recorder;
 use crate::collect::{Collected, Progress, missing_from_archive, still_being_written};
 use crate::prices::PRICES_AS_OF;
 use crate::{Client, open};
@@ -693,7 +694,7 @@ pub(crate) struct Finished<'a> {
     pub http: &'a Client,
     pub url: &'a str,
     pub read_token: Option<&'a str>,
-    pub is_background: bool,
+    pub recorder: Recorder,
     pub is_once: bool,
 }
 
@@ -911,9 +912,7 @@ fn card(
     let is_all_there = end.queue.all_archived();
 
     if end.collected.is_none() {
-        lines.extend(good(
-            "Another Tapekeep on this computer is recording already.",
-        ));
+        lines.extend(good("Tapekeep is recording on this computer already."));
     } else if is_resumed {
         // why: what an interrupted import had saved already is not in the facts of this one
         if is_all_there && errors.is_empty() && closed.is_empty() {
@@ -996,27 +995,22 @@ fn card(
             lines.push(line);
         }
     };
-    if end.is_background {
+    if end.recorder.is_in_background() {
         paragraph(
             Paint::Text,
             "Recording in the background. You can close this terminal.",
         );
         paragraph(Paint::Side, "Stop anytime: tapekeep down");
-    } else if end.collected.is_none() {
+        if end.recorder.pid().is_some() {
+            paragraph(Paint::Side, "After a restart of this computer: tapekeep up");
+        }
+    } else if end.recorder == Recorder::Elsewhere {
         paragraph(
             Paint::Text,
             "Already recording in another session. You can close this terminal.",
         );
     } else if end.is_once {
         paragraph(Paint::Side, "Keep recording live: tapekeep up");
-    } else {
-        paragraph(
-            Paint::Text,
-            "Recording while this terminal stays open (Ctrl+C to stop).",
-        );
-        if !cfg!(windows) {
-            paragraph(Paint::Side, "Run in background: tapekeep up --background");
-        }
     }
     lines
 }
@@ -1335,7 +1329,7 @@ mod tests {
             http: &http,
             url: "http://127.0.0.1:7620",
             read_token: None,
-            is_background: false,
+            recorder: Recorder::Detached(7),
             is_once: false,
         };
         let lines = text(&card(
@@ -1382,6 +1376,15 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.contains("Username")),
             "footer should not repeat Username: {lines:#?}"
+        );
+        let last = lines.iter().rev().take(3).rev().map(String::as_str);
+        assert_eq!(
+            last.collect::<Vec<_>>(),
+            [
+                "  Recording in the background. You can close this terminal.",
+                "  Stop anytime: tapekeep down",
+                "  After a restart of this computer: tapekeep up",
+            ]
         );
     }
 }

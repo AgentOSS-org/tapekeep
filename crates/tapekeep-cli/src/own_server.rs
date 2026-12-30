@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use tapekeep_schema::own_server::{Life, ServerFile, StartedBy, life, random_hex};
 
-use crate::{Client, HttpResponse, UP_CMD, Url};
+use crate::local_server::UP;
+use crate::{Client, HttpResponse, Url};
 
 const PROOF_WAIT: Duration = Duration::from_secs(5);
 const MAX_HEALTH_BYTES: usize = 8 * 1024;
@@ -89,11 +90,11 @@ pub(crate) async fn proven_url(
                 "your archive's server runs at http://{}, but the saved port is {port}",
                 own.address
             ),
-            hint: format!("Run `{UP_CMD}` to use one address again."),
+            hint: format!("Run `{UP}` to use one address again."),
         }),
         None => Err(NotOurs {
             what: format!("your archive's server is not running on port {port}"),
-            hint: format!("Run `{UP_CMD}` to start it."),
+            hint: format!("Run `{UP}` to start it."),
         }),
     }
 }

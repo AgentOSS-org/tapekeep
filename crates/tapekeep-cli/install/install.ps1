@@ -51,7 +51,7 @@ function Assert-NotRunning {
     try {
       [System.IO.File]::Open($path, "Open", "ReadWrite", "None").Close()
     } catch {
-      throw "$path is in use. Close the window running '$Slug up' or '$Slug watch', run '$Slug down', then try again. ($($_.Exception.Message))"
+      throw "$path is in use. Run '$Slug down', close any window running '$Slug watch', then try again. ($($_.Exception.Message))"
     }
   }
 }
@@ -169,7 +169,7 @@ if ($Uninstall) {
   }
   if ($PurgeData) {
     Remove-DataDir (Get-DataDir $env:XDG_CONFIG_HOME ".config") "config.toml" '^client_id = "cli_[0-9A-Za-z]+"' @("redact.toml", "traceignore", "config.toml.new-*")
-    Remove-DataDir (Get-DataDir $env:XDG_STATE_HOME ".local/state") "redact-placeholder.key" '^[0-9a-f]{64}$' @("allowlist-stops.json", "amp-chats*", "chats-without-folder.json", "client.db*", "closed-folders.json", "collector.lock", "import.lock", "local-archive.db*", "last-update", "last-update-check", "last-poll-errors.json", "mcp-configs.json", "older-chats.json", "tapekeepd.log", "tapekeepd.pid", "traceignore-left-out.json", "up.lock", "update.lock")
+    Remove-DataDir (Get-DataDir $env:XDG_STATE_HOME ".local/state") "redact-placeholder.key" '^[0-9a-f]{64}$' @("allowlist-stops.json", "amp-chats*", "chats-without-folder.json", "client.db*", "closed-folders.json", "collector.lock", "import.lock", "local-archive.db*", "last-update", "last-update-check", "last-poll-errors.json", "mcp-configs.json", "older-chats.json", "tapekeepd.log", "tapekeepd.pid", "traceignore-left-out.json", "up.lock", "update.lock", "watcher.lock", "watcher.log", "watcher.pid")
   } else {
     Write-Host "Left config and archive data in place (pass -PurgeData to remove them)."
   }
@@ -526,7 +526,7 @@ try {
       & (Join-Path $BinDir "$Slug.exe") --version
       Write-Host "`nNext steps:"
       Write-Host "  $Slug audit              # read-only local scan (0 bytes uploaded)"
-      Write-Host "  $Slug up                 # start local vault + watcher (keep this window open)"
+      Write-Host "  $Slug up                 # start local vault + background watcher"
       Write-Host "  $Slug demo               # try an ephemeral seeded team demo"
     }
   }

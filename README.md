@@ -75,7 +75,7 @@ Use the URL and sign-in details printed in your terminal. Search for `SQLITE_BUS
    tapekeep up
    ```
 
-**Ctrl+C** stops recording. `tapekeep down` stops the server. Your archive stays on disk.
+Your prompt comes back when the import is done, and recording goes on in the background. `tapekeep down` stops it. Your archive stays on disk.
 
 `tapekeep update` installs the newest signed version and starts the server again.
 

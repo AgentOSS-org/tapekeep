@@ -10,7 +10,8 @@ use semver::Version;
 use tapekeep_redact::load_or_create_placeholder_key;
 use tapekeep_schema::own_server::{STARTED_BY, StartedBy};
 
-use crate::amp::end_family;
+use crate::amp::{end_family, told_to_stop};
+use crate::background::{Registered, detached, start_detached, stop_detached};
 use crate::first_run;
 use crate::local_server::{Places, Start, UP, stop};
 use crate::onboarding::CliError;
@@ -20,9 +21,8 @@ use crate::save_changes::{Server, save_changes};
 use crate::service_manager;
 use crate::uninstall::{RECEIPT, exe_name, read_plain, receipt_lists, sha256_of};
 use crate::{
-    Client, ClientConfig, E_INTERNAL, E_INVALID_INPUT, E_SERVER_UNREACHABLE, NO_WINDOWS_SERVICE,
-    UP_CMD, build_pinned_client, installed_user_service_paths, load_config, lock_the_start,
-    map_anyhow_error, outlive_ctrl_c,
+    Client, ClientConfig, E_INTERNAL, E_INVALID_INPUT, E_SERVER_UNREACHABLE, build_pinned_client,
+    installed_user_service_paths, load_config, lock_the_start, map_anyhow_error, outlive_ctrl_c,
 };
 
 const INSTALL_SH: &str = include_str!("../install/install.sh");
@@ -279,12 +279,12 @@ impl Update<'_> {
         };
     }
 
-    pub fn set_auto(&self, auto: Auto) -> Result<()> {
+    pub async fn set_auto(&self, auto: Auto) -> Result<()> {
         let is_on = auto == Auto::On;
         if is_on && cfg!(windows) {
             return Err(CliError::new(
                 E_INVALID_INPUT,
-                NO_WINDOWS_SERVICE,
+                "automatic updates need the background service, and Tapekeep has none on Windows yet",
                 "Run `tapekeep update` from time to time.",
             ));
         }
@@ -295,16 +295,17 @@ impl Update<'_> {
         let mut cfg = before.clone();
         cfg.auto_update = is_on;
         save_changes(self.config_dir, &before, &cfg, Server::AsSaved)?;
-        let watcher = self.watcher_unit();
+        let has_watcher =
+            self.watcher_unit().is_some() || detached(self.state_dir).await?.is_some();
         if self.json {
             self.print_json(&serde_json::json!({ "auto_update": is_on }));
         } else if !is_on {
             self.say("Automatic updates are off. `tapekeep update` still works.");
         } else {
-            self.say("Automatic updates are on: the background service looks once a day and installs a newer signed version.");
-            if watcher.is_none() {
+            self.say("Automatic updates are on: what records in the background looks once a day and installs a newer signed version.");
+            if !has_watcher {
                 self.say(&format!(
-                    "The background service is not installed yet, so nothing happens until you run `{UP_CMD}`."
+                    "Nothing records in the background yet, so nothing happens until you run `{UP}`."
                 ));
             }
             self.say_if_service_is_old();
@@ -323,7 +324,7 @@ impl Update<'_> {
         let unit = self.watcher_unit().and_then(|unit| read_plain(&unit));
         if unit.is_some_and(|text| !text.contains(STARTED_BY)) {
             self.say(&format!(
-                "The background service was set up by an older Tapekeep and goes on with that version. Renew it once: `tapekeep down`, then `{UP_CMD}`."
+                "The background service was set up by an older Tapekeep and goes on with that version. Renew it once: `tapekeep down`, then `{UP}`."
             ));
         }
     }
@@ -366,6 +367,7 @@ impl Update<'_> {
             "Automatic updates leave v{latest} out, because you went back to v{}. They go on with the next version.",
             installed.version
         );
+        let mut records_again = false;
         // why: an old signed list could otherwise bring back a version with a known fault
         if latest < installed.version {
             self.say(&format!(
@@ -386,7 +388,7 @@ impl Update<'_> {
                 self.say(&left_out);
             }
         } else if installs {
-            self.install(&installed, &latest)?;
+            records_again = self.install_and_record(&installed, &latest).await?;
             self.say(&whats_new(&latest));
         } else if !last.is_said {
             self.say(&left_out);
@@ -413,9 +415,52 @@ impl Update<'_> {
                 "newer": is_newer,
                 "updated": installs,
                 "server_restarted": restarted,
+                "watcher_restarted": records_again,
             }));
         }
         Ok(())
+    }
+
+    // why: Windows can't replace a program that runs, and an old recorder would go on beside the new server
+    async fn install_and_record(&self, installed: &Installed, latest: &Version) -> Result<bool> {
+        // why: an automatic update is a child of the recorder, which starts itself again
+        let running = match self.in_service {
+            true => None,
+            false => detached(self.state_dir).await?,
+        };
+        let Some(watcher) = running else {
+            return self.install(installed, latest).map(|()| false);
+        };
+        // why: Ctrl+C ends the download, and must not end this program before it records again
+        let interrupted = tokio::spawn(told_to_stop());
+        tokio::task::yield_now().await;
+        stop_detached(self.state_dir).await?;
+        let done = self.install(installed, latest);
+        let started = start_detached(
+            &installed.program,
+            self.config_dir,
+            self.state_dir,
+            watcher.every,
+        )
+        .await;
+        if interrupted.is_finished() {
+            std::process::exit(130);
+        }
+        tokio::spawn(async move {
+            let _ = interrupted.await;
+            std::process::exit(130);
+        });
+        match (done, started) {
+            (Err(e), Err(not_started)) => {
+                self.say(&not_started.message);
+                Err(e)
+            }
+            (Err(e), Ok(_)) | (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Ok(_)) => {
+                self.say("The recording in the background goes on with the new version.");
+                Ok(true)
+            }
+        }
     }
 
     fn install(&self, installed: &Installed, latest: &Version) -> Result<()> {
@@ -612,12 +657,12 @@ impl Update<'_> {
                 &copy,
             ]));
         }
-        steps.push(UP_CMD.into());
+        steps.push(UP.into());
         CliError::new(
             E_SERVER_UNREACHABLE,
             format!("v{latest} is installed, but its server did not start: {why:#}"),
             format!(
-                "Try `{UP_CMD}` first. To go back to the version before, run these in order:\n  {}",
+                "Try `{UP}` first. To go back to the version before, run these in order:\n  {}",
                 steps.join("\n  ")
             ),
         )
@@ -655,7 +700,7 @@ pub(crate) struct Watcher<'a> {
     state_dir: &'a Path,
     program: PathBuf,
     started_as: Option<Stamp>,
-    is_service: bool,
+    runs_as: StartedBy,
     is_updated: bool,
     update: Option<Child>,
 }
@@ -677,7 +722,7 @@ impl<'a> Watcher<'a> {
             state_dir,
             started_as: stamp(&program),
             program,
-            is_service: StartedBy::of_this_process() == StartedBy::Service,
+            runs_as: StartedBy::of_this_process(),
             is_updated: false,
             update: None,
         }
@@ -690,7 +735,7 @@ impl<'a> Watcher<'a> {
                 return true;
             }
             self.update = None;
-        } else if self.is_service && cfg.auto_update && self.is_due() {
+        } else if self.runs_as != StartedBy::Hand && cfg.auto_update && self.is_due() {
             self.start_update();
             return true;
         }
@@ -699,18 +744,36 @@ impl<'a> Watcher<'a> {
             return true;
         }
         self.is_updated = true;
-        if !self.is_service {
+        if self.runs_as == StartedBy::Hand {
             first_run::say(
                 "\nTapekeep was updated. This window still runs the old version: press Ctrl+C and start it again.",
             );
         }
-        !self.is_service
+        self.runs_as == StartedBy::Hand
     }
 
-    pub fn restart_service_if_updated(&self) {
-        if self.is_service && self.is_updated {
-            eprintln!("tapekeep watch: Tapekeep was updated, starting again with the new version");
+    pub fn restart_if_updated(&self, registered: Option<Registered>) -> io::Result<()> {
+        if !self.is_updated || self.runs_as == StartedBy::Hand {
+            return Ok(());
+        }
+        eprintln!("tapekeep watch: Tapekeep was updated, starting again with the new version");
+        if self.runs_as == StartedBy::Service {
             std::process::exit(RESTART_ME);
+        }
+        let mut again = Command::new(&self.program);
+        again.args(std::env::args_os().skip(1));
+        #[cfg(unix)]
+        drop(registered);
+        #[cfg(unix)]
+        return Err(std::os::unix::process::CommandExt::exec(&mut again));
+        #[cfg(not(unix))]
+        {
+            outlive_ctrl_c(&mut again);
+            let started = again.spawn();
+            // why: `down` must find one of the two at any moment, so the new one is up before this one lets go
+            std::thread::sleep(Duration::from_secs(1));
+            drop(registered);
+            started.map(|_| ())
         }
     }
 

@@ -297,7 +297,7 @@ uninstall() {
   if [ "$PURGE_DATA" -eq 1 ]; then
     purge_dir "${CFG_ROOT}/${SLUG}" config.toml '^client_id = "cli_[0-9A-Za-z]+"' redact.toml traceignore 'config.toml.new-*'
     purge_dir "${STATE_ROOT}/${SLUG}" redact-placeholder.key '^[0-9a-f]{64}$' \
-      allowlist-stops.json 'amp-chats*' chats-without-folder.json 'client.db*' closed-folders.json collector.lock import.lock 'local-archive.db*' last-update last-update-check last-poll-errors.json mcp-configs.json older-chats.json tapekeepd.log tapekeepd.pid traceignore-left-out.json up.lock update.lock 'spool/*.zst' 'spool/*.zst.tmp'
+      allowlist-stops.json 'amp-chats*' chats-without-folder.json 'client.db*' closed-folders.json collector.lock import.lock 'local-archive.db*' last-update last-update-check last-poll-errors.json mcp-configs.json older-chats.json tapekeepd.log tapekeepd.pid traceignore-left-out.json up.lock update.lock watcher.lock watcher.log watcher.pid 'spool/*.zst' 'spool/*.zst.tmp'
   else
     printf 'Left config and archive data in place (pass --purge-data to remove them).\n'
   fi
@@ -884,7 +884,7 @@ restart_help() {
       printf '    launchctl kickstart -k gui/%s/%s\n' "$(id -u)" "$part"
     done
   else
-    printf '    end it with Ctrl+C in its window and with `%s down`, then start it as before\n' "$CLI_PREFIX"
+    printf '    run `%s down`, end a window with `watch` in it with Ctrl+C, then start it as before\n' "$CLI_PREFIX"
   fi
 }
 
@@ -975,6 +975,6 @@ if [ "$RUN_DEMO" -eq 1 ]; then
   "${BIN_DIR}/${SLUG}" --version
   printf '\nNext steps:\n'
   printf '  %s audit              # read-only local scan (0 bytes uploaded)\n' "$CLI_PREFIX"
-  printf '  %s up --background    # start local vault + background watcher\n' "$CLI_PREFIX"
+  printf '  %s up                 # start local vault + background watcher\n' "$CLI_PREFIX"
   printf '  %s demo               # try an ephemeral seeded team demo\n' "$CLI_PREFIX"
 fi

@@ -40,17 +40,7 @@ fi
 cp "$HOME/served/${url#https://get.tapekeep.dev/}" "$out"
 "#;
 
-    const SYSTEMCTL: &str = r#"#!/bin/sh
-unit="$HOME/.config/systemd/user/tapekeepd.service"
-pid="$HOME/service.pid"
-stop() { [ -e "$pid" ] && kill "$(cat "$pid")"; while kill -0 "$(cat "$pid")" 2>/dev/null; do sleep 0.05; done; rm -f "$pid"; }
-start() { env "$(sed -n 's/^Environment=//p' "$unit")" $(sed -n 's/^ExecStart=//p' "$unit") > /dev/null 2>&1 & echo $! > "$pid"; }
-case "$*" in
-*restart*tapekeepd*) stop; start ;;
-*enable*tapekeepd*) start ;;
-*stop*) stop ;;
-esac
-"#;
+    const SYSTEMCTL: &str = include_str!("fake_systemctl.sh");
 
     fn sha(path: &Path) -> String {
         hex::encode(Sha256::digest(fs::read(path).unwrap()))
@@ -248,9 +238,26 @@ esac
 
         fn up(&self, more: &[&str]) {
             let port = self.port.to_string();
-            let mut args = vec!["up", "--once", "--port", &port];
+            let mut args = vec!["up", "--port", &port];
             args.extend(more);
             self.ok(&args);
+        }
+
+        fn no_services(&self) {
+            executable(&self.path("stub/systemctl"), b"#!/bin/sh\nexit 1\n");
+        }
+
+        fn watcher(&self) -> Option<String> {
+            let file = self.path(".local/state/tapekeep/watcher.pid");
+            Some(fs::read_to_string(file).ok()?.lines().next()?.to_string())
+        }
+
+        fn records_with(&self, version: &str) -> bool {
+            let made = sha(&self.path(&format!("made-{version}/tapekeep")));
+            let program = |pid| fs::read(format!("/proc/{pid}/exe")).ok();
+            self.watcher()
+                .and_then(program)
+                .is_some_and(|bytes| hex::encode(Sha256::digest(bytes)) == made)
         }
 
         fn has(&self, version: &str) -> bool {
@@ -274,13 +281,17 @@ esac
 
     impl Drop for Home {
         fn drop(&mut self) {
+            let service = fs::read_to_string(self.path("watch.pid")).ok();
+            for pid in service.into_iter().chain(self.watcher()) {
+                let _ = Command::new("kill").arg(pid.trim()).output();
+            }
             let _ = fs::remove_file(self.path(&format!("serving-{}", self.port)));
         }
     }
 
     #[test]
     fn an_update_installs_the_new_version_and_restarts_the_server() {
-        for more in [&[][..], &["--background"]] {
+        for more in [&["--once"][..], &[]] {
             let home = Home::new();
             home.up(more);
             assert!(home.ok(&["update"]).contains("you have it"));
@@ -306,9 +317,57 @@ esac
     }
 
     #[test]
+    fn an_update_goes_on_recording_without_services() {
+        let home = Home::new();
+        home.no_services();
+        home.up(&[]);
+        let before = home.watcher().unwrap();
+        assert!(home.records_with(OLD));
+        home.release(NEW, DAEMON);
+        home.latest(NEW);
+        let archive = home.path("served").join(Home::archive(NEW));
+        let good = fs::read(&archive).unwrap();
+        fs::write(&archive, "damaged").unwrap();
+        let out = home.run(&["update"]);
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(home.has(OLD) && home.records_with(OLD), "{}", text(&out));
+
+        fs::write(&archive, good).unwrap();
+        let out = home.run(&["update", "--json"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["watcher_restarted"], true, "{answer}");
+        assert_eq!(answer["server_restarted"], true, "{answer}");
+        assert!(home.has(NEW) && home.runs(NEW) && home.records_with(NEW));
+        assert_ne!(home.watcher().unwrap(), before);
+
+        home.ok(&["down"]);
+        home.release(NEXT, DAEMON);
+        home.latest(NEXT);
+        let answer = home.run(&["update", "--json"]);
+        let answer: serde_json::Value = serde_json::from_slice(&answer.stdout).unwrap();
+        assert_eq!(answer["watcher_restarted"], false, "{answer}");
+        assert!(home.has(NEXT) && home.watcher().is_none());
+    }
+
+    #[test]
+    fn a_recorder_without_services_updates_itself_when_asked_to() {
+        let home = Home::new();
+        home.no_services();
+        home.up(&["--interval-secs", "1"]);
+        let before = home.watcher().unwrap();
+        home.new_release();
+        let said = home.ok(&["update", "--auto", "on"]);
+        assert!(!said.contains("nothing happens until"), "{said}");
+        assert!(soon(|| home.has(NEW) && home.records_with(NEW)));
+        assert_eq!(home.watcher().unwrap(), before);
+        assert!(home.ok(&["down"]).contains("Stopped recording"));
+    }
+
+    #[test]
     fn a_background_service_that_1_0_2_set_up_is_restarted_and_its_watcher_is_named() {
         let home = Home::new();
-        home.up(&["--background"]);
+        home.up(&[]);
         assert!(!home.ok(&["update"]).contains("older Tapekeep"));
         for (unit, old) in [
             ("tapekeepd.service", "Environment=TAPEKEEPD_SERVICE=1\n"),
@@ -350,7 +409,7 @@ esac
     #[test]
     fn a_service_manager_that_never_answers_does_not_hold_up_an_update() {
         let home = Home::new();
-        home.up(&["--background"]);
+        home.up(&[]);
         home.new_release();
         executable(&home.path("stub/systemctl"), b"#!/bin/sh\nexec sleep 900\n");
         let began = Instant::now();
@@ -415,7 +474,7 @@ esac
     #[test]
     fn an_update_that_was_stopped_in_between_is_finished_by_the_next_one() {
         let home = Home::new();
-        home.up(&[]);
+        home.up(&["--once"]);
         home.new_release();
         let receipt = home.path("bin/.tapekeep-receipt");
         let old = fs::read_to_string(&receipt).unwrap();
@@ -459,7 +518,7 @@ esac
     #[test]
     fn a_new_server_that_does_not_start_comes_with_the_way_back() {
         let home = Home::new();
-        home.up(&[]);
+        home.up(&["--once"]);
         home.release(NEW, "#!/bin/sh\necho 'Error: disk trouble' >&2; exit 1\n");
         home.latest(NEW);
         let copy = home.path(".local/state/tapekeep/local-archive.db.pre-v9.bak");
@@ -479,7 +538,7 @@ esac
     #[test]
     fn the_background_service_updates_itself_only_when_asked_to() {
         let home = Home::new();
-        home.up(&[]);
+        home.up(&["--once"]);
         home.new_release();
         fs::remove_file(home.path("asked")).unwrap();
         let mut watch = home.service();
@@ -505,7 +564,7 @@ esac
     #[test]
     fn new_chats_arrive_while_the_download_server_hangs() {
         let home = Home::new();
-        home.up(&[]);
+        home.up(&["--once"]);
         home.new_release();
         home.ok(&["update", "--auto", "on"]);
         fs::write(home.path("server-hangs"), "").unwrap();
@@ -567,7 +626,7 @@ esac
         for is_wanted in [true, false] {
             let home = Home::new();
             fs::write(home.path("stubborn"), "").unwrap();
-            home.up(&[]);
+            home.up(&["--once"]);
             home.new_release();
             let mut update = home.tapekeep(&["update"]).spawn().unwrap();
             let note = home.path(".local/state/tapekeep/update.lock");
