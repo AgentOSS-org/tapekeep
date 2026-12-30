@@ -19,6 +19,7 @@ const STATE_FILES: &[&str] = &[
     "chats-without-folder.json",
     "closed-folders.json",
     "collector.lock",
+    "flush.req",
     "import.lock",
     "last-poll-errors.json",
     "last-update",
