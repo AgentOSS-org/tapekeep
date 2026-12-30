@@ -25,7 +25,7 @@ mod service_manager;
 mod tables;
 mod uninstall;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
@@ -121,11 +121,57 @@ const WHEN_IT_IS_READ: &str = "A running Tapekeep takes it over within seconds, 
 
 const HARNESS_HINT: &str = "Use one of: claude-code, codex, cursor, copilot, gemini-cli, opencode, cline, pi, amp, goose, grok, antigravity, aider.";
 
+const MAX_SEARCH_LIST_LIMIT: u32 = 5000;
+
+const ROOT_HELP_TEMPLATE: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Quick Start:
+  audit        Local read-only audit: expiring chats, cache savings, exposed secrets, top failures
+  up           Start the local archive, backfill sessions, and keep recording in the background
+  down         Stop the local tapekeepd server, background recorder, and Tapekeep user services
+  demo         Launch an ephemeral seeded demo archive on loopback (cleaned up on exit)
+
+Search & Export:
+  search       Search archived sessions on tapekeepd
+  show         Inspect one archived session from tapekeepd
+  failures     List top recurring tool failures from tapekeepd
+  stats        Show aggregate archive statistics from tapekeepd
+  export       Export archived slices (jsonl, parquet, chat-openai, chat-anthropic, eval-cases, raw-bundle)
+
+Collect & Connect:
+  discover     Scan read-only for local AI coding harnesses without uploading anything
+  preview      Dry-run the client-side secret redactor on local traces (zero network)
+  harnesses    List supported harnesses or add/remove custom profile folders
+  amp          Get your Amp chats with your own amp program, or stop getting them
+  init         Initialize explicit local opt-in config (repos, harnesses, server URL, token)
+  connect      One-command team onboarding: verify server, backfill, and enable service
+  login        Update stored server URL and scoped ingest/read token(s)
+  watch        Watch local harnesses in the foreground, redact, spool, and upload
+  ingest       Import sessions from your own agent: JSONL or OpenTelemetry on stdin
+  mcp          Stdio MCP bridge or generate coding-harness MCP config (`mcp config`)
+
+Manage & Diagnostics:
+  status       Show local spool queue depth, checkpoints, and remote server health
+  service      Manage user-level background service (systemd --user / launchd)
+  doctor       Run secret-redacted local and remote diagnostic checks
+  completions  Generate shell completion scripts (bash, zsh, fish)
+  update       Install the newest signed release and restart the local archive
+  uninstall    Remove installed binaries, completions, and service units
+  feedback     Opt-in client-side bug or UX feedback reporting (off by default)
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+{options}{after-help}
+";
+
 #[derive(Parser)]
 #[command(
     name = "tapekeep",
     version,
     about = "Thin local trace collector, client-side redactor, offline spooler, and query CLI for Tapekeep",
+    help_template = ROOT_HELP_TEMPLATE,
     after_help = "Examples:\n  tapekeep audit --share\n  tapekeep up\n  tapekeep connect --url https://traces.example.com --token tk_ing_... --read-token tk_rd_...\n  tapekeep harnesses add claude-code ~/claude-work\n  tapekeep mcp config --client claude-code"
 )]
 struct Cli {
@@ -386,10 +432,9 @@ enum Command {
     Demo {
         #[arg(
             long,
-            default_value_t = 7620,
-            help = "Loopback TCP port for ephemeral tapekeepd demo"
+            help = "Loopback TCP port for ephemeral tapekeepd demo (default: 7620, or an open loopback port if 7620 is busy)"
         )]
-        port: u16,
+        port: Option<u16>,
         #[arg(
             long,
             help = "Explicit path to tapekeepd binary (defaults to sibling of tapekeep or PATH)"
@@ -492,7 +537,7 @@ enum Command {
         harness: Option<String>,
         #[arg(long, help = "Only export sessions containing tool errors")]
         has_error: bool,
-        #[arg(long, help = "Destination output path")]
+        #[arg(long, help = "Destination output path (use '-' to write to stdout)")]
         out: PathBuf,
     },
     #[command(
@@ -2301,9 +2346,15 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     "Run `tapekeep demo` without `--json`.",
                 ));
             }
+            let (listen_port, fell_back) = resolve_demo_port(port);
+            if fell_back {
+                eprintln!(
+                    "Port {DEFAULT_PORT} is already in use; starting the demo on another open loopback port."
+                );
+            }
             let daemon_bin = resolve_tapekeepd_bin(tapekeepd);
             let status = ProcessCommand::new(&daemon_bin)
-                .args(["demo", "--listen", &format!("127.0.0.1:{port}")])
+                .args(["demo", "--listen", &format!("127.0.0.1:{listen_port}")])
                 .status()
                 .map_err(|e| {
                     CliError::new(
@@ -2313,10 +2364,16 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     )
                 })?;
             if !status.success() {
+                let hint = match port {
+                    Some(p) => format!(
+                        "Check whether port {p} is already occupied or omit --port to pick a free loopback port."
+                    ),
+                    None => "Check that `tapekeepd` is healthy or pass --port <free-port>.".into(),
+                };
                 return Err(CliError::new(
                     E_INTERNAL,
                     format!("tapekeepd demo exited with status {status}"),
-                    "Check whether port 7620 is already occupied or pass --port <free-port>.",
+                    hint,
                 ));
             }
             Ok(())
@@ -2892,19 +2949,21 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             let http = build_pinned_client().map_err(map_anyhow_error)?;
             let (url, tok) =
                 resolve_remote_for_read(&http, &config_dir, cli.url, cli.token).await?;
+            let probe_more = !json_mode && (1..MAX_SEARCH_LIST_LIMIT).contains(&limit);
+            let request_limit = if probe_more { limit + 1 } else { limit };
             let mut req_url =
                 Url::parse(&format!("{url}/v1/sessions")).map_err(map_anyhow_error)?;
             {
                 let mut qp = req_url.query_pairs_mut();
-                qp.append_pair("limit", &limit.to_string());
+                qp.append_pair("limit", &request_limit.to_string());
                 if let Some(q) = search_text(&words, query) {
                     qp.append_pair("q", &q);
                 }
-                if let Some(h) = harness {
-                    qp.append_pair("harness", &h);
+                if let Some(ref h) = harness {
+                    qp.append_pair("harness", h);
                 }
-                if let Some(r) = repo {
-                    qp.append_pair("repo", &r);
+                if let Some(ref r) = repo {
+                    qp.append_pair("repo", r);
                 }
                 if has_error {
                     qp.append_pair("has_error", "true");
@@ -2912,13 +2971,23 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             }
             let resp = http
                 .get(req_url)
-                .bearer_auth(tok)
+                .bearer_auth(&tok)
                 .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
                 .send()
                 .await
                 .map_err(|e| send_error(&e))?;
             let resp = check_http_response(resp).await?;
-            let body: serde_json::Value = resp.json().await.map_err(map_anyhow_error)?;
+            let mut body: serde_json::Value = resp.json().await.map_err(map_anyhow_error)?;
+            let has_more = if let Some(rows) = body.as_array_mut() {
+                if probe_more && rows.len() > limit as usize {
+                    rows.truncate(limit as usize);
+                    true
+                } else {
+                    !json_mode && limit == MAX_SEARCH_LIST_LIMIT && rows.len() >= limit as usize
+                }
+            } else {
+                false
+            };
             if json_mode {
                 println!(
                     "{}",
@@ -2926,10 +2995,19 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 );
             } else {
                 let shown = match Window::of_a_person() {
-                    Some(window) => window.search(&body),
-                    None => for_reader(&format_search_table(&body)),
+                    Some(window) => window.search(&body, has_more),
+                    None => for_reader(&format_search_table_with_more(&body, has_more)),
                 };
                 print!("{shown}");
+                if body.as_array().is_some_and(Vec::is_empty)
+                    && let Some(ref requested_repo) = repo
+                {
+                    let suggestions =
+                        suggest_matching_repos(&http, &url, &tok, requested_repo).await;
+                    if !suggestions.is_empty() {
+                        println!("{}", format_repo_hint(requested_repo, &suggestions));
+                    }
+                }
             }
             Ok(())
         }
@@ -3075,6 +3153,14 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             has_error,
             out,
         } => {
+            let to_stdout = out == Path::new("-");
+            if to_stdout && json_mode {
+                return Err(CliError::new(
+                    E_INVALID_INPUT,
+                    "`tapekeep export --out -` writes the export stream to stdout and cannot be combined with `--json`",
+                    "Pass a file path to `--out <path>` when using `--json`, or omit `--json` to stream the export to stdout.",
+                ));
+            }
             let http = build_pinned_client().map_err(map_anyhow_error)?;
             let (url, tok) =
                 resolve_remote_for_read(&http, &config_dir, cli.url, cli.token).await?;
@@ -3082,11 +3168,11 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             {
                 let mut qp = req_url.query_pairs_mut();
                 qp.append_pair("format", &format);
-                if let Some(r) = repo {
-                    qp.append_pair("repo", &r);
+                if let Some(ref r) = repo {
+                    qp.append_pair("repo", r);
                 }
-                if let Some(h) = harness {
-                    qp.append_pair("harness", &h);
+                if let Some(ref h) = harness {
+                    qp.append_pair("harness", h);
                 }
                 if has_error {
                     qp.append_pair("has_error", "true");
@@ -3094,7 +3180,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             }
             let resp = http
                 .get(req_url)
-                .bearer_auth(tok)
+                .bearer_auth(&tok)
                 .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
                 .header("te", "trailers")
                 .send()
@@ -3110,29 +3196,65 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             let body = body.map_err(map_anyhow_error)?;
             let damaged = body.trailers().and_then(count_in).or(at_the_start);
             let bytes = body.to_bytes();
-            if let Some(parent) = out.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent).map_err(|e| export_file_error(&out, &e))?;
-            }
-            write_private_file(&out, &bytes).map_err(|e| export_file_error(&out, &e))?;
-            if json_mode {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "format": format,
-                        "bytes": bytes.len(),
-                        "path": out,
-                        "damaged_entries": damaged,
-                    }))
-                    .unwrap_or_default()
-                );
+            if to_stdout {
+                let mut stdout = io::stdout().lock();
+                let written = stdout.write_all(&bytes).and_then(|()| stdout.flush());
+                if let Some(err) = print_failed(&written) {
+                    return Err(CliError::new(
+                        E_INTERNAL,
+                        format!("could not write the export to stdout: {err}"),
+                        "Check that stdout is writable, or pass --out <file>.",
+                    ));
+                }
             } else {
-                println!(
-                    "Exported {} bytes ({format}) to {}",
-                    bytes.len(),
-                    out.display()
-                );
+                if let Some(parent) = out.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| export_file_error(&out, &e))?;
+                }
+                write_private_file(&out, &bytes).map_err(|e| export_file_error(&out, &e))?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "format": format,
+                            "bytes": bytes.len(),
+                            "path": out,
+                            "damaged_entries": damaged,
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "Exported {} bytes ({format}) to {}",
+                        bytes.len(),
+                        out.display()
+                    );
+                }
+            }
+            if !json_mode && let Some(ref requested_repo) = repo {
+                let empty_export = if bytes.is_empty() {
+                    true
+                } else if matches!(format.as_str(), "parquet" | "raw-bundle" | "raw") {
+                    repo_filter_has_zero_sessions(
+                        &http,
+                        &url,
+                        &tok,
+                        requested_repo,
+                        harness.as_deref(),
+                        has_error,
+                    )
+                    .await
+                } else {
+                    false
+                };
+                if empty_export {
+                    let suggestions =
+                        suggest_matching_repos(&http, &url, &tok, requested_repo).await;
+                    if !suggestions.is_empty() {
+                        eprintln!("{}", format_repo_hint(requested_repo, &suggestions));
+                    }
+                }
             }
             match damaged {
                 None | Some(0) => Ok(()),
@@ -3145,7 +3267,11 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                             "{count} entries in this export can't be read. They are damaged in the archive"
                         ),
                     },
-                    "Everything else is in the file, which also names each damaged entry. If you have a backup of the archive, `tapekeepd restore` brings them back.",
+                    if to_stdout {
+                        "Everything else was written to stdout, which also names each damaged entry. If you have a backup of the archive, `tapekeepd restore` brings them back."
+                    } else {
+                        "Everything else is in the file, which also names each damaged entry. If you have a backup of the archive, `tapekeepd restore` brings them back."
+                    },
                 )),
             }
         }
@@ -4809,7 +4935,137 @@ fn trunc_cell(s: &str, max: usize) -> String {
     out
 }
 
+fn resolve_demo_port(requested: Option<u16>) -> (u16, bool) {
+    resolve_demo_port_for(requested, DEFAULT_PORT)
+}
+
+fn resolve_demo_port_for(requested: Option<u16>, default_port: u16) -> (u16, bool) {
+    if let Some(port) = requested {
+        return (port, false);
+    }
+    match std::net::TcpListener::bind(("127.0.0.1", default_port)) {
+        Ok(_) => (default_port, false),
+        Err(_) => (0, true),
+    }
+}
+
+async fn repo_filter_has_zero_sessions(
+    http: &Client,
+    url: &str,
+    tok: &str,
+    repo: &str,
+    harness: Option<&str>,
+    has_error: bool,
+) -> bool {
+    let Ok(mut req_url) = Url::parse(&format!("{url}/v1/sessions")) else {
+        return false;
+    };
+    {
+        let mut qp = req_url.query_pairs_mut();
+        qp.append_pair("limit", "1");
+        qp.append_pair("repo", repo);
+        if let Some(h) = harness {
+            qp.append_pair("harness", h);
+        }
+        if has_error {
+            qp.append_pair("has_error", "true");
+        }
+    }
+    let Ok(resp) = http
+        .get(req_url)
+        .bearer_auth(tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|body| body.as_array().map(Vec::is_empty))
+        .unwrap_or(false)
+}
+
+async fn suggest_matching_repos(
+    http: &Client,
+    url: &str,
+    tok: &str,
+    requested_repo: &str,
+) -> Vec<String> {
+    let Ok(mut req_url) = Url::parse(&format!("{url}/v1/sessions")) else {
+        return Vec::new();
+    };
+    req_url.query_pairs_mut().append_pair("limit", "500");
+    let Ok(resp) = http
+        .get(req_url)
+        .bearer_auth(tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let Some(rows) = body.as_array() else {
+        return Vec::new();
+    };
+    let stored: BTreeSet<String> = rows
+        .iter()
+        .filter_map(|row| row.get("repo_slug").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty())
+        .map(str::to_string)
+        .collect();
+    matching_repo_suggestions(requested_repo, &stored)
+}
+
+fn matching_repo_suggestions(requested: &str, stored_repos: &BTreeSet<String>) -> Vec<String> {
+    let trimmed = requested.trim().trim_matches('/');
+    if trimmed.is_empty() || stored_repos.contains(requested) {
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let suffix = format!("/{lower}");
+    stored_repos
+        .iter()
+        .filter(|repo| {
+            let repo_lower = repo.to_ascii_lowercase();
+            repo_lower == lower || repo_lower.ends_with(&suffix)
+        })
+        .take(5)
+        .cloned()
+        .collect()
+}
+
+fn format_repo_hint(requested: &str, suggestions: &[String]) -> String {
+    let requested = clean(requested);
+    let shown: Vec<String> = suggestions.iter().map(|s| clean(s)).collect();
+    match shown.as_slice() {
+        [] => String::new(),
+        [only] => {
+            format!("Note: 0 sessions matched --repo {requested}. Did you mean --repo {only}?")
+        }
+        many => format!(
+            "Note: 0 sessions matched --repo {requested}. Similar repos in archive: {}",
+            many.join(", ")
+        ),
+    }
+}
+
 fn format_search_table(body: &serde_json::Value) -> String {
+    format_search_table_with_more(body, false)
+}
+
+fn format_search_table_with_more(body: &serde_json::Value, has_more: bool) -> String {
     let Some(rows) = body.as_array() else {
         return format!(
             "{}\n",
@@ -4832,12 +5088,20 @@ fn format_search_table(body: &serde_json::Value) -> String {
             "{uid:<36} {harness:<12} {dev:<10} {repo:<18} {ev:>5} {err:>4} {tokens:>7}  {title}\n"
         ));
     }
-    out.push_str(&how_to_inspect(rows));
+    out.push_str(&how_to_inspect(rows, has_more));
     out
 }
 
-fn how_to_inspect(rows: &[serde_json::Value]) -> String {
+fn how_to_inspect(rows: &[serde_json::Value], has_more: bool) -> String {
     match rows[0].get("session_uid").and_then(|v| v.as_str()) {
+        Some(first_uid) if has_more && rows.len() >= MAX_SEARCH_LIST_LIMIT as usize => format!(
+            "\n{} session(s) shown (max; narrow with --repo, --harness, or a query).\nInspect one: tapekeep show {first_uid}\n",
+            rows.len()
+        ),
+        Some(first_uid) if has_more => format!(
+            "\n{} session(s) shown (more match; pass --limit <N> to see more).\nInspect one: tapekeep show {first_uid}\n",
+            rows.len()
+        ),
         Some(first_uid) => format!(
             "\n{} session(s). Inspect one: tapekeep show {first_uid}\n",
             rows.len()
@@ -6174,6 +6438,139 @@ mod tests {
             { "session_uid": uid, "harness": "codex" },
         ]));
         assert!(table.lines().nth(2).unwrap().starts_with(uid));
+    }
+
+    #[test]
+    fn search_table_notes_when_more_results_match() {
+        let uid = "ses_3af92455514ed975cc6a7a4ceb80227d";
+        let rows = serde_json::json!([
+            { "session_uid": uid, "harness": "codex" },
+            { "session_uid": "ses_2", "harness": "claude-code" },
+        ]);
+        let exact = format_search_table_with_more(&rows, false);
+        assert!(exact.contains("2 session(s). Inspect one: tapekeep show"));
+        assert!(!exact.contains("pass --limit"));
+
+        let capped = format_search_table_with_more(&rows, true);
+        assert!(capped.contains("2 session(s) shown (more match; pass --limit <N> to see more)."));
+        assert!(capped.contains(&format!("Inspect one: tapekeep show {uid}")));
+    }
+
+    #[test]
+    fn root_help_groups_every_visible_command_without_affecting_subcommands() {
+        let mut cli = <Cli as clap::CommandFactory>::command();
+        let rendered = cli.render_help().to_string();
+        for heading in [
+            "Quick Start:",
+            "Search & Export:",
+            "Collect & Connect:",
+            "Manage & Diagnostics:",
+        ] {
+            assert!(
+                rendered.contains(heading),
+                "missing {heading} in:\n{rendered}"
+            );
+        }
+        let visible: BTreeSet<&str> = cli
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(clap::Command::get_name)
+            .collect();
+        let mut listed = BTreeSet::new();
+        let mut in_group = false;
+        for line in rendered.lines() {
+            if matches!(
+                line,
+                "Quick Start:"
+                    | "Search & Export:"
+                    | "Collect & Connect:"
+                    | "Manage & Diagnostics:"
+            ) {
+                in_group = true;
+                continue;
+            }
+            if line.is_empty() || !line.starts_with("  ") {
+                in_group = false;
+                continue;
+            }
+            if in_group {
+                let name = line.split_whitespace().next().unwrap();
+                assert!(
+                    listed.insert(name),
+                    "duplicate command in root help: {name}"
+                );
+            }
+        }
+        assert!(
+            listed.contains("help"),
+            "root help should list built-in help"
+        );
+        assert_eq!(
+            listed, visible,
+            "grouped root help must stay in sync with Command"
+        );
+
+        let export_help = cli
+            .find_subcommand_mut("export")
+            .expect("export subcommand")
+            .render_help()
+            .to_string();
+        assert!(export_help.contains("--out"), "{export_help}");
+        assert!(!export_help.contains("Quick Start:"), "{export_help}");
+    }
+
+    #[test]
+    fn resolve_demo_port_uses_explicit_or_falls_back_when_default_busy() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = held.local_addr().unwrap().port();
+        assert_eq!(resolve_demo_port_for(None, busy_port), (0, true));
+        assert_eq!(
+            resolve_demo_port_for(Some(busy_port), busy_port),
+            (busy_port, false)
+        );
+        drop(held);
+
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        assert_eq!(resolve_demo_port_for(None, free_port), (free_port, false));
+    }
+
+    #[test]
+    fn matching_repo_suggestions_finds_host_prefixed_and_case_variants() {
+        let stored: BTreeSet<String> = [
+            "github.com/acme/orders-api",
+            "github.com/acme/billing",
+            "gitlab.com/acme/orders-api",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(
+            matching_repo_suggestions("acme/orders-api", &stored),
+            vec![
+                "github.com/acme/orders-api".to_string(),
+                "gitlab.com/acme/orders-api".to_string(),
+            ]
+        );
+        assert_eq!(
+            matching_repo_suggestions("billing", &stored),
+            vec!["github.com/acme/billing".to_string()]
+        );
+        assert_eq!(
+            matching_repo_suggestions("GITHUB.COM/ACME/BILLING", &stored),
+            vec!["github.com/acme/billing".to_string()]
+        );
+        assert!(matching_repo_suggestions("github.com/acme/billing", &stored).is_empty());
+        assert!(matching_repo_suggestions("no-such-repo", &stored).is_empty());
+
+        let single = format_repo_hint("billing", &["github.com/acme/billing".into()]);
+        assert_eq!(
+            single,
+            "Note: 0 sessions matched --repo billing. Did you mean --repo github.com/acme/billing?"
+        );
+        let safe = format_repo_hint("bad\x1b[31m", &["github.com/acme/ok\x07".into()]);
+        assert!(!safe.contains(['\x1b', '\x07']), "{safe:?}");
     }
 
     #[test]
