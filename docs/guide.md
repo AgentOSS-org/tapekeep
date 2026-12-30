@@ -31,9 +31,13 @@ Tapekeep relies on logged working directories. A command such as `cat /other/rep
 
 ## Running locally
 
-Open the [console](http://127.0.0.1:7620/sessions) after starting `tapekeep up`. Recent sessions appear first while older ones load. Leave the terminal open while you work. **Ctrl+C** stops collection and preserves your archive. On Linux and macOS, `tapekeep up --background` runs the archive and collector as user services.
+Open the [console](http://127.0.0.1:7620/sessions) after starting `tapekeep up`. Recent sessions appear first while older ones load. When the import is done, `tapekeep up` gives your prompt back and goes on recording in the background. `tapekeep down` stops the recording and the archive's server, and your archive stays.
 
-For scripts, `tapekeep up --once --json` and `tapekeep up --background --json` print one JSON object. On the first start it holds the new password under `sign_in`, so keep that output private.
+On macOS, and on Linux with `systemd --user`, the archive and the recorder run as user services and start again at your next login. On Windows, in containers and wherever those services don't work, the recorder is a background process that writes to `watcher.log` in Tapekeep's state folder. After a restart of the computer, run `tapekeep up` again; it saves what was written in the meantime. `tapekeep status` says whether something records.
+
+`tapekeep up --once` imports once and starts no recorder. To record in an open window instead, run `tapekeep up --once` and then `tapekeep watch`. **Ctrl+C** stops it.
+
+For scripts, `tapekeep up --json` and `tapekeep up --once --json` print one JSON object. On the first start it holds the new password under `sign_in`, so keep that output private.
 
 For missing sessions, check `tapekeep status` for exclusions and run `tapekeep doctor` for diagnostics. If the shell cannot find `tapekeep` after installation, open a new terminal.
 
@@ -212,7 +216,7 @@ Run a local OTLP listener for logs and traces.
 tapekeep watch --otlp-listen 127.0.0.1:4318
 ```
 
-Keep the listener running. It can run alongside `tapekeep up --background`. You can also pass `--otlp-listen` to `tapekeep up`. If the port is busy, the command exits.
+Keep the listener running. It works alongside `tapekeep up`, which goes on recording in the background. If the port is busy, the command exits.
 
 The listener accepts protobuf or JSON over HTTP, with optional gzip compression. It discards metrics and does not support gRPC.
 

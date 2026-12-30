@@ -20,20 +20,7 @@ mod up_one_server {
 
     const DAEMON: &str = include_str!("fake_tapekeepd.py");
 
-    const SYSTEMCTL: &str = r#"#!/bin/sh
-unit="$HOME/.config/systemd/user/tapekeepd.service"
-pid="$HOME/service.pid"
-running() { [ -e "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null; }
-case "$*" in
-*enable*tapekeepd*)
-    running && exit 0
-    eval "exec env $(sed -n 's/^Environment=//p; s/^ExecStart=//p' "$unit" | tr '\n' ' ')" > /dev/null 2>&1 &
-    echo $! > "$pid" ;;
-*watch*) ;;
-*is-active*) running ;;
-*stop*|*disable*) running && kill "$(cat "$pid")"; rm -f "$pid" ;;
-esac
-"#;
+    const SYSTEMCTL: &str = include_str!("fake_systemctl.sh");
 
     struct Home {
         dir: TempDir,
@@ -117,6 +104,25 @@ esac
             text_of_success(&self.up(&args))
         }
 
+        fn record_on(&self, port: u16) -> String {
+            text_of_success(&self.record(port, &[]))
+        }
+
+        fn record(&self, port: u16, more: &[&str]) -> Output {
+            let (port, daemon) = (port.to_string(), self.path("tapekeepd"));
+            let args = ["up", "--port", &port, "--tapekeepd"];
+            self.run(&[&args[..], &[daemon.to_str().unwrap()], more].concat())
+        }
+
+        fn watch_unit(&self) -> PathBuf {
+            self.path(".config/systemd/user/tapekeep-watch.service")
+        }
+
+        fn detached(&self) -> Option<String> {
+            let file = self.path(".local/state/tapekeep/watcher.pid");
+            Some(fs::read_to_string(file).ok()?.lines().next()?.to_string())
+        }
+
         fn serving(&self) -> Vec<u16> {
             let is_serving = |port: &&u16| self.path(&format!("serving-{port}")).exists();
             self.ports.iter().filter(is_serving).copied().collect()
@@ -167,6 +173,13 @@ esac
 
     impl Drop for Home {
         fn drop(&mut self) {
+            let service = fs::read_to_string(self.path("watch.pid")).ok();
+            for pid in service.into_iter().chain(self.detached()) {
+                let _ = Command::new("kill")
+                    .arg(pid.trim())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             for port in &self.ports {
                 let _ = fs::remove_file(self.path(&format!("serving-{port}")));
             }
@@ -301,10 +314,13 @@ esac
         let [first, second, third] = home.ports[..] else {
             unreachable!()
         };
-        home.up_on(first, &["--background"]);
+        home.record_on(first);
         assert_eq!(home.serving(), [first]);
-        for (port, more) in [(second, &["--background"][..]), (third, &[])] {
-            let shown = home.up_on(port, more);
+        for (port, is_once) in [(second, false), (third, true)] {
+            let shown = match is_once {
+                true => home.up_on(port, &[]),
+                false => home.record_on(port),
+            };
             assert!(shown.contains("Moved the server"), "{shown}");
             assert_eq!(home.serving(), [port]);
             assert!(home.unit().contains(&format!("127.0.0.1:{port}\n")));
@@ -340,13 +356,15 @@ esac
         let port = home.ports[0].to_string();
         let daemon = home.path("tapekeepd");
         let daemon = daemon.to_str().unwrap();
-        let args = ["up", "--background", "--json", "--port", &port];
-        let out = home.run(&[&args[..], &["--tapekeepd", daemon]].concat());
+        let args = ["up", "--json", "--port", &port, "--tapekeepd", daemon];
+        let out = home.run(&args);
         assert!(out.status.success(), "{}", text(&out));
         let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(answer["completed"], true);
         assert_eq!(answer["server"]["is_service"], true);
         assert_eq!(answer["services"].as_array().unwrap().len(), 2);
+        assert_eq!(answer["recording_in_background"], true);
+        assert_eq!(answer["watcher_pid"], serde_json::Value::Null);
         assert!(answer["sign_in"]["password"].is_string(), "{answer}");
     }
 
@@ -356,7 +374,7 @@ esac
         let port = home.ports[0];
         home.up_on(port, &[]);
         assert!(!home.path("service.pid").exists());
-        home.up_on(port, &["--background"]);
+        home.record_on(port);
         assert_eq!(home.serving(), [port]);
         let service = fs::read_to_string(home.path("service.pid")).unwrap();
         let serving = fs::read_to_string(home.path(&format!("serving-{port}"))).unwrap();
@@ -393,7 +411,7 @@ esac
         let (mine, other) = (home.ports[0], home.ports[1]);
         let other_db = home.path("other.db");
         let other_db = other_db.to_str().unwrap();
-        home.up_on(mine, &["--background"]);
+        home.record_on(mine);
         home.up_on(other, &["--db", other_db]);
         assert_eq!(home.serving(), [mine, other]);
         assert!(home.unit().contains(&format!("127.0.0.1:{mine}\n")));
@@ -547,7 +565,7 @@ esac
         let home = Home::new(1);
         let port = home.ports[0];
         fs::write(home.path("tapekeepd"), format!("{DAEMON}# old\n")).unwrap();
-        home.up_on(port, &["--background"]);
+        home.record_on(port);
         let before = home.server_pid();
         fs::write(home.path("tapekeepd"), DAEMON).unwrap();
         let shown = home.up_on(port, &[]);
@@ -734,10 +752,13 @@ esac
 
     #[test]
     fn service_install_moves_the_server_and_the_saved_address() {
-        for first in [&["--background"][..], &[]] {
+        for is_once in [false, true] {
             let home = Home::new(2);
             let (old, new) = (home.ports[0], home.ports[1]);
-            home.up_on(old, first);
+            match is_once {
+                true => home.up_on(old, &[]),
+                false => home.record_on(old),
+            };
             let new_port = new.to_string();
             let shown = text_of_success(&home.install(&["--enable", "--port", &new_port]));
             assert!(shown.contains("Moved the server"), "{shown}");
@@ -755,7 +776,7 @@ esac
     fn service_install_without_enable_does_not_change_the_port() {
         let home = Home::new(2);
         let (old, new) = (home.ports[0], home.ports[1]);
-        home.up_on(old, &["--background"]);
+        home.record_on(old);
         let (unit, config) = (home.unit(), home.config());
         let out = home.install(&["--port", &new.to_string()]);
         assert!(!out.status.success());
@@ -773,7 +794,7 @@ esac
         let [old, new, other] = home.ports[..] else {
             unreachable!()
         };
-        home.up_on(old, &["--background"]);
+        home.record_on(old);
         let team: String = home
             .config()
             .lines()
@@ -864,7 +885,7 @@ esac
         ] {
             let home = Home::new(1);
             fs::write(home.path(name), notes).unwrap();
-            let shown = home.up_on(home.ports[0], &["--background"]);
+            let shown = home.record_on(home.ports[0]);
             let is_upgrade = name == "upgrade";
             assert_eq!(shown.contains(STILL_STARTING), !is_upgrade, "{shown}");
             assert_eq!(shown.contains("is upgraded"), is_upgrade, "{shown}");
@@ -876,7 +897,7 @@ esac
     fn a_service_that_ends_is_noticed_and_the_reason_is_shown() {
         let home = Home::new(1);
         fs::write(home.path("slow"), "0\nmade-up reason").unwrap();
-        let out = home.up(&["--background", "--port", &home.ports[0].to_string()]);
+        let out = home.record(home.ports[0], &[]);
         let shown = text(&out);
         assert!(!out.status.success(), "{shown}");
         assert!(shown.contains("background service ended"), "{shown}");
@@ -936,9 +957,12 @@ esac
 
     #[test]
     fn down_says_when_a_stopped_service_starts_again() {
-        for (more, is_service) in [(&["--background"][..], true), (&[], false)] {
+        for is_service in [true, false] {
             let home = Home::new(1);
-            home.up_on(home.ports[0], more);
+            match is_service {
+                true => home.record_on(home.ports[0]),
+                false => home.up_on(home.ports[0], &[]),
+            };
             let shown = text_of_success(&home.run(&["down"]));
             assert_eq!(shown.contains("at your next login"), is_service, "{shown}");
             assert_eq!(home.serving(), [0_u16; 0]);
@@ -963,24 +987,21 @@ esac
     #[test]
     fn a_silent_service_manager_leaves_nothing_half_done() {
         let home = Home::new(1);
-        let port = home.ports[0].to_string();
         home.silence_the_service_manager();
-        for args in [
-            &["up", "--background", "--port", &port][..],
-            &["service", "install", "--enable", "--with-local-daemon"],
-        ] {
-            let out = home.run(args);
-            assert!(!out.status.success(), "{}", text(&out));
-            assert!(text(&out).contains(NO_ANSWER), "{}", text(&out));
-            assert!(
-                text(&out).contains("Keep `tapekeep up` open instead."),
-                "{}",
-                text(&out)
-            );
-            home.asked_once();
-            assert!(!home.path(".config").exists() && !home.path(".local").exists());
-        }
+        let out = home.run(&["service", "install", "--enable", "--with-local-daemon"]);
+        let shown = text(&out);
+        assert!(!out.status.success(), "{shown}");
+        assert!(shown.contains(NO_ANSWER), "{shown}");
+        assert!(shown.contains("Run `tapekeep up` instead"), "{shown}");
+        home.asked_once();
+        assert!(!home.path(".config").exists() && !home.path(".local").exists());
         assert_eq!(home.starts(), 0);
+
+        let shown = home.record_on(home.ports[0]);
+        assert!(shown.contains("Recording: in the background"), "{shown}");
+        assert!(home.detached().is_some());
+        assert!(!home.path(".config/systemd").exists());
+        home.asked_once();
         home.up_on(home.ports[0], &[]);
         assert!(!home.path("asked").exists());
     }
@@ -989,7 +1010,7 @@ esac
     fn a_silent_service_manager_does_not_stop_down_or_a_new_port() {
         let home = Home::new(2);
         let (old, new) = (home.ports[0], home.ports[1]);
-        home.up_on(old, &["--background"]);
+        home.record_on(old);
         home.silence_the_service_manager();
         home.up_on(new, &[]);
         home.asked_once();
@@ -1016,20 +1037,94 @@ esac
     }
 
     #[test]
-    fn up_in_the_background_says_plainly_when_nothing_records() {
+    fn up_records_without_services_where_they_do_not_work() {
+        let only_the_server = SYSTEMCTL.replace(
+            "enable)",
+            "enable) [ \"$pid\" = \"$HOME/watch.pid\" ] && exit 1;",
+        );
+        let ends_at_once = SYSTEMCTL.replace(
+            "start() {",
+            "start() {\n case \"$pid\" in *watch*) return ;; esac",
+        );
+        assert!(only_the_server != SYSTEMCTL && ends_at_once != SYSTEMCTL);
+        for (stub, is_service) in [
+            ("#!/bin/sh\nexit 1\n", false),
+            (&only_the_server, true),
+            (&ends_at_once, true),
+        ] {
+            let home = Home::new(1);
+            with_stub(&home, "systemctl", stub);
+            let shown = home.record_on(home.ports[0]);
+            assert!(
+                shown.contains("Recording: in the background, pid"),
+                "{shown}"
+            );
+            let is_alive = Command::new("kill")
+                .args(["-0", &home.detached().unwrap()])
+                .status();
+            assert!(is_alive.unwrap().success());
+            assert!(!home.watch_unit().exists());
+            assert_eq!(!home.unit().is_empty(), is_service, "{shown}");
+            assert_eq!(home.serving(), home.ports);
+            let shown = text_of_success(&home.run(&["down"]));
+            assert!(shown.contains("Stopped recording"), "{shown}");
+            assert!(home.detached().is_none() && home.serving().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_folder_that_takes_no_service_file_does_not_stop_up() {
         let home = Home::new(1);
-        with_stub(&home, "systemctl", "#!/bin/sh\nexit 1\n");
-        let port = home.ports[0].to_string();
-        let out = home.up(&["--port", &port, "--background"]);
-        let shown = text(&out);
-        assert_eq!(out.status.code(), Some(1), "{shown}");
-        assert!(shown.contains("E_SERVICE_UNAVAILABLE"), "{shown}");
-        assert!(shown.contains("NOT recorded in the background"), "{shown}");
+        fs::create_dir_all(home.path(".config")).unwrap();
+        fs::write(home.path(".config/systemd"), "not a folder").unwrap();
+        home.record_on(home.ports[0]);
+        assert!(home.detached().is_some());
+    }
+
+    #[test]
+    fn a_second_tapekeep_leaves_the_services_of_the_first_alone() {
+        let home = Home::new(3);
+        let [first, second, third] = home.ports[..] else {
+            unreachable!()
+        };
+        home.record_on(first);
+        let units = || (home.unit(), fs::read_to_string(home.watch_unit()).unwrap());
+        let before = units();
+        let other_db = home.path("other.db");
+        home.record(second, &["--db", other_db.to_str().unwrap()]);
+        assert_eq!(home.serving(), [first, second]);
+        assert_eq!(units(), before);
+
+        let (config, state) = (home.path("own/config"), home.path("own/state"));
+        let folders = [
+            "--config-dir",
+            config.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ];
+        text_of_success(&home.record(third, &folders));
+        assert_eq!(home.serving(), [first, second, third]);
+        assert_eq!(units(), before);
+        assert!(!home.path("own/systemd").exists());
+        text_of_success(&home.run(&[&["down"][..], &folders].concat()));
+        assert_eq!(home.serving(), [first, second]);
+        assert!(!state.join("watcher.pid").exists());
+    }
+
+    #[test]
+    fn a_plain_up_after_the_services_run_changes_nothing() {
+        let home = Home::new(1);
+        home.record_on(home.ports[0]);
+        let pids =
+            || ["service.pid", "watch.pid"].map(|p| fs::read_to_string(home.path(p)).unwrap());
+        let before = pids();
+        let shown = home.record_on(home.ports[0]);
         assert!(
-            shown.contains("Run `tapekeep up` and keep it open"),
+            shown.contains("in the background, by user service"),
             "{shown}"
         );
-        assert_eq!(home.serving(), home.ports);
+        assert_eq!(pids(), before);
+        assert!(home.detached().is_none());
     }
 
     #[test]
@@ -1040,7 +1135,7 @@ esac
         for command in ["status", "doctor"] {
             let shown = ask(command);
             assert!(shown.contains("Recording        : no."), "{shown}");
-            assert!(shown.contains("while `tapekeep up` is open"), "{shown}");
+            assert!(shown.contains("`tapekeep up` saves what is new"), "{shown}");
         }
         let lock = fs::File::options()
             .write(true)
@@ -1062,7 +1157,7 @@ esac
                 "#!/bin/sh\n[ \"$*\" = \"show-user tester --property=Linger\" ] && echo Linger={linger}\n"
             );
             with_stub(&home, "loginctl", &stub);
-            let shown = home.up_on(home.ports[0], &["--background"]);
+            let shown = home.record_on(home.ports[0]);
             let told = shown.matches("loginctl enable-linger").count();
             assert_eq!(told, is_told, "{shown}");
             let shown = home.up_on(home.ports[0], &[]);
@@ -1081,7 +1176,7 @@ esac
     }
 
     #[test]
-    fn up_ends_when_tapekeep_is_uninstalled_and_says_why() {
+    fn an_open_window_ends_when_tapekeep_is_uninstalled_and_says_why() {
         let home = Home::new(1);
         let program = home.path("tapekeep");
         // why: if this test held the copy open for writing, a program started beside it would too, and "text file busy" stops the start
@@ -1090,19 +1185,17 @@ esac
             .arg(&program)
             .status();
         assert!(copied.unwrap().success());
-        let port = home.ports[0].to_string();
+        home.up_on(home.ports[0], &[]);
         let open = home.command(&[]);
         let mut window = Command::new(&program);
         let variables = open.get_envs().filter_map(|(k, v)| Some((k, v?)));
         window
             .env_clear()
             .envs(variables)
-            .args(["up", "--port", &port]);
-        window.args(["--interval-secs", "1", "--tapekeepd"]);
-        window.arg(home.path("tapekeepd"));
+            .args(["watch", "--interval-secs", "1"]);
         window.stdout(Stdio::null()).stderr(Stdio::piped());
         let mut window = window.spawn().unwrap();
-        home.wait_for_server(home.ports[0]);
+        thread::sleep(Duration::from_secs(2));
         fs::remove_file(program).unwrap();
         thread::sleep(Duration::from_secs(5));
         let pid = window.id().to_string();

@@ -187,10 +187,6 @@ impl Serving {
         self.task.abort();
         self.receiver.store_the_rest();
     }
-
-    pub fn receiver(&self) -> OtlpReceiver {
-        self.receiver.clone()
-    }
 }
 
 async fn serve_otlp_loopback(listening: Listening, receiver: OtlpReceiver) {

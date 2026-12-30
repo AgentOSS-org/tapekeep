@@ -13,10 +13,17 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 const NOTICE: Duration = Duration::from_secs(2);
 const LOOK_AGAIN: Duration = Duration::from_millis(10);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Works,
+    Refuses,
+    Silent,
+}
+
 // why: after a crash of the desktop it can take every request and answer none, and one question finds that out for all
-pub(crate) fn is_silent() -> bool {
-    static IS_SILENT: OnceLock<bool> = OnceLock::new();
-    *IS_SILENT.get_or_init(|| {
+fn answer() -> Answer {
+    static ANSWER: OnceLock<Answer> = OnceLock::new();
+    *ANSWER.get_or_init(|| {
         let question: &[&str] = if cfg!(target_os = "macos") {
             &["list"]
         } else {
@@ -24,8 +31,20 @@ pub(crate) fn is_silent() -> bool {
         };
         let mut command = command(question);
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        run(command).is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)
+        match run(command) {
+            Ok(out) if out.status.success() => Answer::Works,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Answer::Silent,
+            _ => Answer::Refuses,
+        }
     })
+}
+
+pub(crate) fn is_silent() -> bool {
+    answer() == Answer::Silent
+}
+
+pub(crate) fn works() -> bool {
+    !cfg!(windows) && answer() == Answer::Works
 }
 
 pub(crate) fn ask<S: AsRef<OsStr>>(args: &[S]) -> io::Result<Output> {
@@ -72,20 +91,17 @@ fn run(mut command: Command) -> io::Result<Output> {
     child.wait_with_output()
 }
 
-pub(crate) fn no_background(instead: &str, later: &str) -> CliError {
+pub(crate) fn no_service(has_server: bool) -> CliError {
+    let hint = if has_server {
+        format!(
+            "Run `{UP}` instead: it records in the background without that service. After the next restart of your computer, `{INSTALL}` works again."
+        )
+    } else {
+        "Keep `tapekeep watch` open instead. After the next restart of your computer, `tapekeep service install --enable` works again.".into()
+    };
     CliError::new(
         E_SERVICE_UNAVAILABLE,
-        "your computer's service manager doesn't answer, so Tapekeep can't run in the background",
-        format!(
-            "Keep `{instead}` open instead. After the next restart of your computer, `{later}` works again."
-        ),
+        "your computer's service manager doesn't answer, so the Tapekeep services can't be started",
+        hint,
     )
-}
-
-pub(crate) fn no_service(has_server: bool) -> CliError {
-    if has_server {
-        no_background(UP, INSTALL)
-    } else {
-        no_background("tapekeep watch", "tapekeep service install --enable")
-    }
 }

@@ -240,12 +240,11 @@ impl Places<'_> {
     }
 
     // why: the service cannot take a port that a server started by hand still holds
-    pub async fn hand_over_to_service(&self, http: &Client) {
-        if let Some(own) = self.running(http).await
-            && own.started_by != StartedBy::Service
-        {
-            stop(own, self.db_path).await;
-        }
+    pub async fn hand_over_to_service(&self, http: &Client) -> Option<StartedBy> {
+        let own = self.running(http).await;
+        let own = own.filter(|own| own.started_by != StartedBy::Service)?;
+        stop(own, self.db_path).await;
+        Some(own.started_by)
     }
 }
 
@@ -394,7 +393,7 @@ fn give_up_on(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn end_process(pid: u32) {
+pub(crate) fn end_process(pid: u32) {
     // why: small Linux images have no program `kill`
     #[cfg(unix)]
     tapekeep_schema::own_server::ask_to_stop(pid);
@@ -509,7 +508,7 @@ fn is_upgrading(db: &Path) -> bool {
 }
 
 // why: both systems start a failed service again after some seconds, and `launchctl load` can fail without saying so
-fn service_has_ended(unit: &str) -> bool {
+pub(crate) fn service_has_ended(unit: &str) -> bool {
     if cfg!(target_os = "macos") {
         let label = unit.trim_end_matches(".plist");
         return service_manager::ask(&["list", label]).is_ok_and(|out| {

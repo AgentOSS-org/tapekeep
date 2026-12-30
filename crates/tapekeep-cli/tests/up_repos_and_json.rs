@@ -37,8 +37,16 @@ esac
                 port,
                 _held: held,
             };
-            fs::write(home.path("tapekeepd"), daemon).unwrap();
-            fs::set_permissions(home.path("tapekeepd"), fs::Permissions::from_mode(0o755)).unwrap();
+            // why: a real service manager would start services for the person who runs the tests
+            let refuses = "#!/bin/sh\nexit 1\n";
+            for (name, text) in [
+                ("tapekeepd", daemon),
+                ("systemctl", refuses),
+                ("launchctl", refuses),
+            ] {
+                fs::write(home.path(name), text).unwrap();
+                fs::set_permissions(home.path(name), fs::Permissions::from_mode(0o755)).unwrap();
+            }
             home
         }
 
@@ -72,7 +80,10 @@ esac
                 .env_clear()
                 .env("HOME", self.dir.path())
                 .env("USER", "tester")
-                .env("PATH", "/usr/bin:/bin")
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.dir.path().display()),
+                )
                 .output()
                 .unwrap()
         }
@@ -170,16 +181,39 @@ esac
     }
 
     #[test]
-    fn json_is_refused_while_up_would_keep_running() {
+    fn json_of_a_plain_up_is_one_object_and_names_the_recorder() {
+        let home = Home::with_two_repos();
+        let out = home.up(&["--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["completed"], true);
+        assert_eq!(answer["import"]["events"], 2, "{answer}");
+        assert_eq!(answer["recording_in_background"], true);
+        assert!(answer["watcher_pid"].is_u64(), "{answer}");
+        assert!(answer["sign_in"]["password"].is_string(), "{answer}");
+        assert_eq!(answer["services"], json!([]));
+        let down = home.run(&["down", "--json"]);
+        let down: Value = serde_json::from_slice(&down.stdout).unwrap();
+        assert_eq!(down["stopped_watcher_pid"], answer["watcher_pid"]);
+    }
+
+    #[test]
+    fn json_of_a_failed_plain_up_still_holds_the_password() {
         let home = Home::new(NO_SERVER);
         let out = home.up(&["--json"]);
-        assert_eq!(out.status.code(), Some(2), "{out:?}");
-        assert!(out.stdout.is_empty(), "{out:?}");
-        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(error["error"]["code"], "E_INVALID_INPUT");
-        let said = error["error"].to_string();
-        assert!(said.contains("--once") && said.contains("--background"));
+        assert!(!out.status.success());
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["completed"], false);
+        assert!(answer["sign_in"]["password"].is_string(), "{answer}");
+    }
+
+    #[test]
+    fn the_options_that_are_gone_are_refused() {
+        let home = Home::new(NO_SERVER);
+        for gone in ["--background", "--foreground", "--otlp-listen=127.0.0.1:0"] {
+            let out = home.up(&[gone]);
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+        }
         assert!(!home.path("password-set").exists());
-        assert!(!home.path(".local/state/tapekeep").exists());
     }
 }

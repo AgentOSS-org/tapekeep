@@ -661,41 +661,21 @@ mod upload_queue {
             let addr = other.local_addr().unwrap();
             let listen = format!("127.0.0.1:{}", addr.port());
             let home = Home::new(&server);
-            for args in [
-                &["watch", "--all-repos"][..],
-                &[
-                    "up",
-                    "--leave-team",
-                    "--port",
-                    "1",
-                    "--tapekeepd",
-                    "/nonexistent",
-                ],
-            ] {
-                let out = home.run(&[args, &["--otlp-listen", &listen]].concat());
-                assert!(!out.status.success(), "{}", text(&out));
-                let wanted = format!("another program is already listening on {addr}");
-                assert!(text(&out).contains(&wanted), "{}", text(&out));
-                assert!(!text(&out).contains("doctor"), "{}", text(&out));
-            }
+            let out = home.run(&["watch", "--all-repos", "--otlp-listen", &listen]);
+            assert!(!out.status.success(), "{}", text(&out));
+            let wanted = format!("another program is already listening on {addr}");
+            assert!(text(&out).contains(&wanted), "{}", text(&out));
+            assert!(!text(&out).contains("doctor"), "{}", text(&out));
         }
     }
 
     #[test]
-    fn telemetry_is_refused_by_commands_that_end_at_once() {
+    fn telemetry_is_refused_by_a_command_that_ends_at_once() {
         let server = Server::start();
         let home = Home::new(&server);
-        // why: a wrong set of options has to fail also when another server has the port
-        let (_, port) = server.url.rsplit_once(':').unwrap();
-        for args in [
-            &["watch", "--once"][..],
-            &["up", "--once", "--port", port],
-            &["up", "--background", "--port", port],
-        ] {
-            let out = home.run(&[args, &["--otlp-listen", "127.0.0.1:0"]].concat());
-            assert!(!out.status.success(), "{}", text(&out));
-            assert!(text(&out).contains("keeps running"), "{}", text(&out));
-        }
+        let out = home.run(&["watch", "--once", "--otlp-listen", "127.0.0.1:0"]);
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("keeps running"), "{}", text(&out));
     }
 
     fn hold_the_lock(home: &Home) -> Collector {

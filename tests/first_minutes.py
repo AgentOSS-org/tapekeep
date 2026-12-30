@@ -514,7 +514,7 @@ def path_for_bash():
     remove_all()
 
 
-def update_while_running(one, two, watching):
+def update_while_running(one, two):
     import pretend_downloads as get
     folder, archive, repo = (pathlib.Path(a).resolve() for a in args.shop)
     newer = "v" + ".".join(args.now.split(".")[:2] + [str(int(args.now.split(".")[2]) + 1)])
@@ -522,10 +522,7 @@ def update_while_running(one, two, watching):
     row("look", "an update", f"the same programs offered as {newer}")
     how, text, took, asked = one.run(line_of_the_website(), 120)
     if WINDOWS:
-        note("in use" in text, "update while up is open", "says what to close", f"{text.splitlines()[-6:]}")
-        watching.type("\x03")
-        watching.wait_ready(20)
-        watching.close()
+        note("in use" in text and "tapekeep down" in text, "update while it records", "says what to do", f"{text.splitlines()[-6:]}")
         two.run("tapekeep down")
         other = two.run(line_of_the_website() if args.way != "cmd" else f'powershell -NoLogo -c "{PS}"', 120)
         text, asked = other[1], other[3]
@@ -533,7 +530,14 @@ def update_while_running(one, two, watching):
     note(re.search(rf"updated\s+from {re.escape(old)} to {re.escape(newer[1:])}", text), "update: text", "names both versions", f"{text.splitlines()[1:9]}")
     note(not asked, "update: questions", "none", f"asks {asked}")
     pid = (health() or {}).get("pid")
-    for hint in re.findall(r"^\s+((?:launchctl kickstart|systemctl --user restart) .*)$", text, re.M):
+    hints = re.findall(r"^\s+((?:launchctl kickstart|systemctl --user restart) .*)$", text, re.M)
+    if not WINDOWS and not hints:
+        # why: without a service manager the text names `tapekeep down`, and the start is the one that the user knows
+        note("tapekeep down" in text, "update: how to restart", "names tapekeep down", f"{text.splitlines()[-6:]}")
+        two.run("tapekeep down")
+        two.run("tapekeep up", 90)
+        note(records(two), "update: the recording after the restart", "goes on")
+    for hint in hints:
         code = one.run(f"{hint}; echo code $?")[1]
         if "Failed to connect to bus" in code:
             return row("look", "update: the restart line it prints", "this machine has no session of systemd, so it can't be tried here")
@@ -543,14 +547,15 @@ def update_while_running(one, two, watching):
         note(health() and health().get("pid") != pid, "update: the archive after the restart line", "is a new process and answers", f"before {pid}, now {(health() or {}).get('pid')}")
 
 
-def purge_while_up_is_open(two):
+def purge_while_a_window_is_open(two):
     # why: Windows deletes no file that a running program uses
-    up = Terminal("up stays open")
-    up.run("tapekeep up", 60, until=lambda: health() is not None)
-    time.sleep(6)
+    two.run("tapekeep up --once", 90)
+    up = Terminal("watch stays open")
+    up.send("tapekeep watch")
+    note(wait(lambda: records(two), 30), "tapekeep watch", "records in its window")
     text = " ".join(two.run("tapekeep uninstall --purge-data")[1].split())
     stuck = [f for f in tapekeep_files() if "client.db" in f]
-    note(not stuck or ("could not be deleted" in text and "close its window" in text), "purge while up is open", "says which file is in use and what to close" if stuck else "deletes everything", f"left {stuck}, and says: {text[-500:]}")
+    note(not stuck or ("could not be deleted" in text and "close its window" in text), "purge while a window is open", "says which file is in use and what to close" if stuck else "deletes everything", f"left {stuck}, and says: {text[-500:]}")
     up.type("\x03")
     up.wait_ready(20)
     up.close()
@@ -558,6 +563,10 @@ def purge_while_up_is_open(two):
     two.run(line_of_the_website() if args.way != "cmd" else f'powershell -NoLogo -c "{PS}"', 120, answers={"Start": "n\r"})
     two.close()
     return Terminal("after installing again")
+
+
+def records(terminal):
+    return re.search(r"Recording +: yes", terminal.run("tapekeep status")[1]) is not None
 
 
 def finds_it(one, text):
@@ -611,9 +620,9 @@ def journey():
         row("look", "install asks", asked)
     if not good:
         return
-    if args.way == "cmd" and how == "prompt":
+    by_itself = health() is not None
+    if args.way == "cmd" and not by_itself:
         one.run("exit")
-    by_itself = how == "until"
     if by_itself:
         row("ok", "install starts Tapekeep", f"after Enter, in the same window; start files: {rc_lines()}")
     else:
@@ -637,15 +646,13 @@ def journey():
             two.wait_ready(10)
 
 
-    def is_up():
-        return health() and re.search(r"Ctrl\+C|7620", one.text().split("tapekeep up")[-1] if not by_itself else one.text())
-
-    if not by_itself:
-        how, _, took, asked = one.run("tapekeep up", 90, until=is_up)
-        note(how == "until", "tapekeep up", f"the archive answers after {took:.1f} s")
+    if by_itself:
+        note(one.wait_ready(90), "the first start", "gives the prompt back by itself", f"no prompt within 90 s; last line: {one.last_line()!r}")
+    else:
+        how, _, took, asked = one.run("tapekeep up", 90)
+        note(how == "prompt" and health(), "tapekeep up", f"the prompt is back after {took:.1f} s, and the archive answers")
         if asked:
             row("look", "up asks", asked)
-    time.sleep(6)
     shown = one.text()
     print(f"\n----- the first window now\n{hidden(shown)[-3500:]}\n-----", flush=True)
     web_page(shown)
@@ -654,56 +661,53 @@ def journey():
     two.run("tapekeep search saffron")
     two.run("tapekeep status")
 
-    one.type("\x03")
-    back = one.wait_ready(20)
-    note(back, "Ctrl+C", "gives the prompt back", "the prompt does not come back within 20 s")
-    print(f"\n----- after Ctrl+C\n{hidden(one.text())[-900:]}\n-----", flush=True)
-    row("look", "after Ctrl+C", "the archive still answers" if health() else "the archive is off too")
-    down = two.run("tapekeep down")
-    note(wait(lambda: not health(), 15), "tapekeep down", f"the archive is off ({down[2]:.1f} s)")
+    note("Recording in the background" in shown, "the card", "says that it records in the background")
     if by_itself:
         if args.way == "cmd":
             one.run("exit")
         one = finds_it(one, shown)
-    how, text, took, asked = one.run("tapekeep up", 90, until=lambda: health() is not None)
-    note(how == "until", "start again", f"the archive answers after {took:.1f} s")
-    time.sleep(5)
+    one.close()
+    time.sleep(2)
+    note(health() and records(two), "the first window is closed", "the archive answers and the recording goes on")
+    # why: search shows the title of a chat, so the new word has to find the chat that has it
+    chat = sorted(chats.glob("*.jsonl"))[0]
+    later = json.loads(chat.read_text(encoding="utf-8").splitlines()[0])
+    later |= {"uuid": "later-1", "message": {"role": "user", "content": "And what about zanzibar?"}}
+    with open(chat, "a", encoding="utf-8", newline="\n") as log:
+        log.write(json.dumps(later) + "\n")
+    note(wait(lambda: "mangrove" in two.run("tapekeep search zanzibar")[1].split("\n", 1)[-1], 60), "a new message", "arrives without an open window")
+    down = two.run("tapekeep down")
+    note(wait(lambda: not health(), 15), "tapekeep down", f"the archive is off ({down[2]:.1f} s)")
+    note(not records(two), "tapekeep down: the recording", "is off too")
+    one = Terminal("first window, opened again")
+    how, text, took, asked = one.run("tapekeep up", 90)
+    note(how == "prompt" and health(), "start again", f"the prompt is back after {took:.1f} s, and the archive answers")
     note("mangrove" in two.run("tapekeep search mangrove")[1].split("\n", 1)[-1], "search after the second start", "finds the sample chat")
     stats = two.run("tapekeep stats")[1]
     note(re.search(r"Sessions\s*:\s*3\b", stats), "nothing twice", "three chats after two starts")
     text = two.run("tapekeep uninstall")[1]
-    row("ok" if text.count("Removed") >= 2 else "WRONG", "uninstall while up is open", text.splitlines()[1:])
-    time.sleep(3)
-    print(f"\n----- the window with up, after the uninstall\n{hidden(one.text())[-700:]}\n-----", flush=True)
-    note("Watching" not in one.text()[-400:] or one.last_line() == "you>", "the window with up notices the uninstall", "it ended", "it still says that it is watching, with no archive and no program left", "confuses")
+    row("ok" if text.count("Removed") >= 2 else "WRONG", "uninstall while it records", text.splitlines()[1:])
+    note(wait(lambda: not health(), 10), "uninstall: the archive", "is off")
     kept = tapekeep_files()
+    note(not any("watcher.pid" in f for f in kept), "uninstall: the recording", "is off too")
     note(any(f.endswith("local-archive.db") for f in kept), "uninstall keeps the archive", f"{len(kept)} files and folders stay")
     row("look", "who wants the data gone after that", "the program that could do it (--purge-data) is gone; the text names no folder" if str(HOME) not in "\n".join(text.splitlines()[:-1]).split("preserved")[-1] else "the text names the folder")
     if WINDOWS:
         row("look", "PATH after a plain uninstall", "still has our folder" if "tapekeep" in fresh_env()["PATH"].lower() else "is clean")
-    one.type("\x03")
-    one.wait_ready(20)
     one.close()
     one = Terminal("a new window, install again", "powershell" if args.way == "cmd" else None)
     text = one.run(line, 180, answers={"Start": "n\r"})[1]
     note(re.search(r"\binstalled\b", text, re.I), "install again over the kept archive", "works", f"failed: {text.splitlines()[-4:-1]}")
     two.close()
     two = Terminal("second window, new")
-    if WINDOWS:
-        two.run("tapekeep up", 60, until=lambda: health() is not None)
-        watching, two = two, Terminal("third window, new")
-    else:
-        how, text, took, asked = two.run("tapekeep up --background", 90)
-        note(health(), "tapekeep up --background", f"the archive answers after {took:.1f} s", f"does not run: {text.splitlines()[1:6]}")
+    how, text, took, asked = two.run("tapekeep up", 90)
+    note(how == "prompt" and health(), "tapekeep up over the kept archive", f"the archive answers after {took:.1f} s", f"does not run: {text.splitlines()[1:6]}")
     note("mangrove" in two.run("tapekeep search mangrove")[1].split("\n", 1)[-1], "the kept archive after installing again", "still has the sample chat")
     if args.shop:
-        update_while_running(one, two, watching if WINDOWS else None)
-    elif WINDOWS:
-        watching.type("\x03")
-        watching.wait_ready(20)
-        watching.close()
+        update_while_running(one, two)
     if WINDOWS:
-        two = purge_while_up_is_open(two)
+        two = purge_while_a_window_is_open(two)
+        two.run("tapekeep up", 90)
     text = two.run("tapekeep uninstall --purge-data")[1]
     note(wait(lambda: not health(), 10), "uninstall", "the archive is off")
     left = tapekeep_files()

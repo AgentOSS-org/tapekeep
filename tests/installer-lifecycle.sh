@@ -152,8 +152,8 @@ for name in 'with a space' '100% R&D $x'; do
   new_home "$name"
   run 0 --version v0.1.0
   : > "$CALLS"
-  env -i HOME="$H" PATH=/usr/bin:/bin sh -c "$(grep -F ' up --background ' "$TMP/out")" || fail "the next step does not work in a folder like $name"
-  grep -q 'tapekeep v0.1.0 up --background' "$CALLS" || fail "the next step did not start tapekeep in a folder like $name"
+  env -i HOME="$H" PATH=/usr/bin:/bin sh -c "$(grep -F ' up  ' "$TMP/out")" || fail "the next step does not work in a folder like $name"
+  grep -q 'tapekeep v0.1.0 up' "$CALLS" || fail "the next step did not start tapekeep in a folder like $name"
   seed_unit "\"${BIN//%/%%}/tapekeepd\""
   run 0 --uninstall
   [[ ! -e "$UNITS/tapekeepd.service" ]] || fail "uninstall left its own service file in a folder like $name"

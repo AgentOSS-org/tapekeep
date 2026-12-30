@@ -8,11 +8,17 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ### Changed
 
+- `tapekeep up` gives your prompt back when the import is done and goes on recording in the background. On macOS, and on Linux with `systemd --user`, it uses the user services. On Windows, in containers and wherever those services don't work, it starts a background process of its own, which you start again with `tapekeep up` after a restart of the computer. `tapekeep down`, `tapekeep update` and `tapekeep uninstall` take care of that process too.
+- `tapekeep up --background` is gone, because plain `tapekeep up` does that now. Take the option out of your scripts. To record in an open window, run `tapekeep up --once` and then `tapekeep watch`.
+- `tapekeep up --otlp-listen` is gone. `tapekeep watch --otlp-listen` does the same and works next to `tapekeep up`.
+- `tapekeep up --json` works without `--once` and also names what records: `recording_in_background`, `watcher_pid` and `watcher_log`. `tapekeep down --json` has `stopped_watcher_pid`, and `tapekeep update --json` has `watcher_restarted`.
 - Tightened `tapekeep up` first-run output: aligned harness counts and login prompts, shortened summary lines, added the `MCP` endpoint next to `Dashboard` and `Search`, and removed redundant username output.
 - `tapekeep harnesses add <harness> <path>...` now accepts multiple folders in one command, so unwatched Claude Code profiles are printed as a single copy-pasteable line.
 
 ### Fixed
 
+- `tapekeep up` with `--state-dir`, `--config-dir` or `--db` of its own leaves the user services of your other archive alone.
+- `tapekeep up --workspace` saves the full path, so the folder is still found when Tapekeep starts from another one.
 - Fixed a stray blank `! ` warning line in `tapekeep up` when a multi-line notice contained a leading blank line, and aligned the saved-login confirmation with the rest of the card.
 
 ## [1.0.6] - 2026-12-30

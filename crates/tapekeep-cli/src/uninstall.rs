@@ -30,6 +30,9 @@ const STATE_FILES: &[&str] = &[
     "traceignore-left-out.json",
     "up.lock",
     "update.lock",
+    "watcher.lock",
+    "watcher.log",
+    "watcher.pid",
 ];
 const STATE_PREFIXES: &[&str] = &["amp-chats", "client.db", "local-archive.db"];
 
