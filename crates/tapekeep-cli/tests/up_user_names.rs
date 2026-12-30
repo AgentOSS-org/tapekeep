@@ -136,10 +136,7 @@ fi
         fs::create_dir(&folder).unwrap();
         let install = ["service", "install", "--with-local-daemon"];
         let output = run(&folder, "USER", "tester", &install, &[]);
-        assert!(
-            output.contains("Keep `tapekeep up` open instead"),
-            "{output}"
-        );
+        assert!(output.contains("Run `tapekeep up` instead"), "{output}");
         assert!(!output.contains("systemctl"), "{output}");
     }
 

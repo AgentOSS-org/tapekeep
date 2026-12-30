@@ -222,6 +222,10 @@ def found(pc, word):
     return "1 session(s)" in pc.run(f"tapekeep search {word}", want=None)
 
 
+def records(pc):
+    return re.search(r"Recording +: yes", pc.run("tapekeep status", want=None)) is not None
+
+
 def suggested(out):
     after = out.partition("Next steps")[2]
     return [m.group(1).strip() for m in re.finditer(r"^  (\S*tapekeep [^#\r\n]*)#", after, flags=re.M)]
@@ -233,41 +237,30 @@ def journey(pc):
     check("Verified OpenSSH signature" in out, "the installer checked the signature and finished")
     check(all((pc.bin / n).is_file() for n in pc.names), "both programs are installed")
     commands = suggested(out)
-    up = "tapekeep up" if WINDOWS else "tapekeep up --background"
-    check(commands == ["tapekeep audit", up, "tapekeep demo"], "it suggests audit, up and demo")
+    check(commands == ["tapekeep audit", "tapekeep up", "tapekeep demo"], "it suggests audit, up and demo")
     audit, up, demo = commands
 
     step(audit)
     check("claude-code           1" in pc.run(audit), "audit found the session")
 
     step(up)
-    watcher = None
-    if WINDOWS:
-        watcher = pc.start(up)
-        wait_for("up started the archive", serving)
-    elif MACOS:
-        pc.run(up)
-        check(serving(), "up started the archive")
-    else:
-        # why: this machine deliberately makes systemctl fail, but the archive must still work
-        out = pc.run(up, want=1)
-        check("NOT recorded in the background" in out, "up reports the unavailable service")
-        check("tapekeep up" in out and "keep it open" in out, "up explains how to record in the foreground")
-        check(serving(), "the archive started without a background service")
+    # why: on Linux this test makes systemctl fail, and Windows has no services, so up has to record without one
+    out = pc.run(up)
+    check("Recording: in the background" in out, "up ends by itself and records in the background")
+    check(serving(), "up started the archive")
     wait_for("the session can be searched", lambda: found(pc, "firstmarker"))
-    if watcher:
+    check(records(pc), "status says that it records")
+    # why: launchd starts programs with the home folder of the account, not with the one of this test
+    if not MACOS:
         with open(pc.log, "a", encoding="utf-8", newline="\n") as log:
             log.write(session_line(2, "secondmarker please"))
-        wait_for("up noticed a new line", lambda: found(pc, "secondmarker"))
+        wait_for("a new line arrives without a window", lambda: found(pc, "secondmarker"))
+    if WINDOWS:
         out = pc.install()
-        check("is in use" in out, "installing over a running Tapekeep says what to close")
-        out = pc.run("tapekeep up --background", want=1)
-        check("keep that window open" in out, "--background says what to do instead")
-        subprocess.run(["taskkill", "/F", "/IM", "tapekeep.exe"], check=True)
-        watcher.wait(timeout=20)
-        check(serving(), "the archive runs on without the watcher")
+        check("is in use" in out and "tapekeep down" in out, "installing over a running Tapekeep says what to do")
     pc.run("tapekeep down")
     wait_for("down stopped the archive", lambda: not serving())
+    check(not records(pc), "down stopped the recording")
 
     step(demo)
     child = pc.start(demo)
@@ -285,7 +278,7 @@ def journey(pc):
     step("install again, then remove it with its own command")
     newer = {"powershell": "pwsh"} if WINDOWS else {}
     check("Verified OpenSSH signature" in pc.install(**newer), "installed again")
-    pc.run("tapekeep up --once")
+    pc.run("tapekeep up")
     pc.run("tapekeep uninstall --purge-data")
     check(not serving(), "the archive was stopped")
     nothing_left(pc)
@@ -336,7 +329,7 @@ def updates(pc, archive):
 
     step("an update starts the server again")
     pc.install()
-    pc.run("tapekeep up --background" if MACOS else "tapekeep up --once")
+    pc.run("tapekeep up")
     wait_for("the server of the old version runs", serving)
     before = health()
     pc.offer("v99.0.0", with_another_daemon(pc, archive))
@@ -349,6 +342,9 @@ def updates(pc, archive):
     check("Nothing was changed" in out and pc.installed() == "v99.0.0", "an older public version doesn't replace it")
     wait_for("the server runs the new program", lambda: health().get("binary_sha256") not in (None, before["binary_sha256"]))
     check(health()["pid"] != before["pid"], "it is a new process")
+    # why: the recorder looks every five seconds whether its program was replaced, and then starts itself again
+    time.sleep(10)
+    check(records(pc), "it still records after the update")
     pc.run("tapekeep uninstall --purge-data")
     check(not serving(), "the archive was stopped")
     nothing_left(pc)

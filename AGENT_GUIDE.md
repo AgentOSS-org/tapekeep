@@ -61,13 +61,14 @@ a proxy, `/metrics` needs an admin token.
 In `--json` mode, errors print `{"error":{"code":"E_...","message":"...","hint":"..."}}`
 to `stderr` and never corrupt `stdout`.
 
-`tapekeep up --json` needs `--once` or `--background` and prints one JSON object. On the first start,
+`tapekeep up --json` ends when the import is done, prints one JSON object and goes on recording in the background
+(`recording_in_background`, `watcher_pid`). With `--once` it starts no recorder. On the first start,
 `sign_in` holds the new password, which is shown only once. Give it to the user and keep it out of logs.
 
 | Exit Code | Meaning | Common Codes and 1-Command Fixes |
 |---|---|---|
 | `0` | Success | Command completed cleanly. |
-| `1` | Runtime or server error | `E_INTERNAL`, `E_SERVER_UNREACHABLE`: run `tapekeep doctor` and verify `tapekeepd` `/readyz`. `E_SERVICE_UNAVAILABLE`: the background service cannot start here; keep `tapekeep up` open instead. `E_DAMAGED_ENTRIES`: `tapekeep export` wrote the file, but some entries are damaged in the archive; the file names them. |
+| `1` | Runtime or server error | `E_INTERNAL`, `E_SERVER_UNREACHABLE`: run `tapekeep doctor` and verify `tapekeepd` `/readyz`. `E_SERVICE_UNAVAILABLE`: nothing can record in the background here; the message says why. Keep `tapekeep watch` open instead. `E_DAMAGED_ENTRIES`: `tapekeep export` wrote the file, but some entries are damaged in the archive; the file names them. |
 | `2` | Usage or validation error | `E_USAGE`, `E_INVALID_INPUT`, `E_PROTOCOL_MISMATCH`: upgrade matching `tapekeep` / `tapekeepd` major protocol version (`X-Tapekeep-Protocol: 1`). |
 | `3` | Auth or permission denied | Check local permissions. |
 | `4` | Resource not found | `E_NOT_FOUND`: run `tapekeep search --json` to list valid session UIDs. |

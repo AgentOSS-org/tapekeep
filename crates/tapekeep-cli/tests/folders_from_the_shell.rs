@@ -22,8 +22,8 @@ mod folders_from_the_shell {
     ];
 
     const ONE_IS_NOT_READ: &str = "
-Not read: ~/.claude-1 holds Claude Code chats too.
-  to add it: tapekeep harnesses add claude-code ~/.claude-1
+Unwatched Claude Code profile: ~/.claude-1
+  Add with: tapekeep harnesses add claude-code ~/.claude-1
 ";
 
     fn logs() -> Vec<&'static str> {
@@ -158,16 +158,17 @@ Not read: ~/.claude-1 holds Claude Code chats too.
         for said in [discover(&[]), status()] {
             assert!(said.contains(ONE_IS_NOT_READ), "{said}");
         }
-        assert!(!discover(&[("CLAUDE_CONFIG_DIR", ".claude-link")]).contains("Not read"));
+        assert!(
+            !discover(&[("CLAUDE_CONFIG_DIR", ".claude-link")]).contains("Unwatched Claude Code")
+        );
 
         write_chat(&home.join(".claude"));
         write_chat(&home.join(".claude-2 b"));
         write_chat(&home.join(".claude-3\u{1b}[31m"));
         let two = format!(
             "
-Not read: ~/.claude-1 and ~/.claude-2 b hold Claude Code chats too.
-  to add them: tapekeep harnesses add claude-code ~/.claude-1
-               tapekeep harnesses add claude-code '{}'
+Unwatched Claude Code profiles: ~/.claude-1, ~/.claude-2 b
+  Add with: tapekeep harnesses add claude-code ~/.claude-1 '{}'
 ",
             home.join(".claude-2 b").display()
         );
@@ -182,11 +183,19 @@ Not read: ~/.claude-1 and ~/.claude-2 b hold Claude Code chats too.
         }
         assert_eq!(found(home, &[]).len(), 1);
 
-        for folder in ["~/.claude-1", "~/.claude-2 b"] {
-            run(home, &["harnesses", "add", "claude-code", folder], &[]);
-        }
+        run(
+            home,
+            &[
+                "harnesses",
+                "add",
+                "claude-code",
+                "~/.claude-1",
+                "~/.claude-2 b",
+            ],
+            &[],
+        );
         for said in [discover(&[]), status()] {
-            assert!(!said.contains("Not read"), "{said}");
+            assert!(!said.contains("Unwatched Claude Code"), "{said}");
         }
     }
 

@@ -2,14 +2,12 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use tapekeep_schema::E_INTERNAL;
 
 use crate::collect::server_id;
-use crate::{
-    CliError, ClientConfig, config_file_mtime, map_anyhow_error, save_config, saved_config,
-};
+use crate::{CliError, ClientConfig, map_anyhow_error, save_config, saved_config};
 
 // why: both installers delete `config.toml.new-*` when they remove the settings
 const LOCK: &str = "config.toml.new-lock";
@@ -27,7 +25,6 @@ pub(crate) enum Server {
 pub(crate) struct Saved {
     pub path: PathBuf,
     pub config: ClientConfig,
-    pub changed_at: Option<SystemTime>,
 }
 
 // why: another Tapekeep may have saved since `before` was read, and its changes must stay
@@ -53,7 +50,6 @@ fn save(
     };
     Ok(Saved {
         path: save_config(config_dir, &config)?,
-        changed_at: config_file_mtime(config_dir),
         config,
     })
 }

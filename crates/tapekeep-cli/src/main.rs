@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use amp::AmpServer;
 use anyhow::{Context, Result, bail};
+use background::Recorder;
 use before_sending::{ReposToSend, Sending};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
@@ -109,12 +110,9 @@ fn note_print(written: &io::Result<()>) {
     }
 }
 
-const UP_CMD: &str = if cfg!(windows) {
-    "tapekeep up"
-} else {
-    "tapekeep up --background"
-};
-const NO_WINDOWS_SERVICE: &str = "Tapekeep cannot install a background service on Windows yet. Run `tapekeep up` (archive on this computer) or `tapekeep watch` (team server) and keep that window open.";
+const NO_WINDOWS_SERVICE: &str = "Tapekeep cannot install a background service on Windows yet. For an archive on this computer, `tapekeep up` records in the background without one. For a team server, run `tapekeep watch` and keep that window open.";
+
+const EVERY_SECS: u64 = 5;
 
 const NO_REPO_CHOSEN: &str = "No repo is sent to this server yet. Choose with `tapekeep init --allow-repo <github.com/owner/repo>` or `tapekeep init --all-repos`.";
 
@@ -301,7 +299,7 @@ enum Command {
     Watch {
         #[arg(long, help = "Run a single discovery + poll + drain cycle and exit")]
         once: bool,
-        #[arg(long, default_value_t = 5, help = "Poll interval in seconds")]
+        #[arg(long, default_value_t = EVERY_SECS, help = "Poll interval in seconds")]
         interval_secs: u64,
         #[arg(
             long,
@@ -332,7 +330,7 @@ enum Command {
         otlp_listen: Option<SocketAddr>,
     },
     #[command(
-        about = "One-command solo local archive: bootstrap tapekeepd on loopback, backfill all discovered harnesses, and keep watching"
+        about = "One-command solo local archive: bootstrap tapekeepd on loopback, backfill all discovered harnesses, and go on recording in the background"
     )]
     Up {
         #[arg(
@@ -360,23 +358,13 @@ enum Command {
             help = "Explicit workspace root(s) to scan for repo-local session logs"
         )]
         workspace: Vec<PathBuf>,
-        #[arg(
-            long,
-            help = "Also take OpenTelemetry over HTTP on this loopback address while this command runs (e.g. 127.0.0.1:4318)"
-        )]
-        otlp_listen: Option<SocketAddr>,
-        #[arg(long, default_value_t = 5, help = "Poll interval in seconds")]
+        #[arg(long, default_value_t = EVERY_SECS, help = "Poll interval in seconds")]
         interval_secs: u64,
         #[arg(
             long,
-            help = "Bootstrap local archive, run one full backfill + drain cycle, and exit"
+            help = "Bootstrap local archive, run one full backfill + drain cycle, and exit without recording in the background"
         )]
         once: bool,
-        #[arg(
-            long,
-            help = "Install and enable persistent user services (tapekeepd + tapekeep-watch via systemd --user / launchd) and exit cleanly"
-        )]
-        background: bool,
         #[arg(
             long,
             help = "Do not open the web page in the browser at the first start"
@@ -389,7 +377,7 @@ enum Command {
         leave_team: bool,
     },
     #[command(
-        about = "Stop the local tapekeepd archive daemon and any running Tapekeep user services"
+        about = "Stop the local tapekeepd archive daemon, the background recorder and any running Tapekeep user services"
     )]
     Down,
     #[command(
@@ -570,8 +558,11 @@ enum HarnessesAction {
             help = "Harness slug (claude-code, codex, cursor, copilot, gemini-cli, opencode, cline, pi, amp, goose, grok, antigravity)"
         )]
         harness: Option<String>,
-        #[arg(help = "Directory path to add (e.g. ~/claude-work)")]
-        path: Option<PathBuf>,
+        #[arg(
+            value_name = "PATH",
+            help = "Directory path(s) to add (e.g. ~/claude-work)"
+        )]
+        paths: Vec<PathBuf>,
     },
     #[command(about = "Remove a custom harness directory from config.toml")]
     Remove {
@@ -930,7 +921,7 @@ fn claude_folders_not_read(
 
 fn print_claude_folders(not_read: &[PathBuf]) {
     if let Some(hint) = claude_folders_hint(not_read) {
-        let _ = writeln!(io::stdout(), "{hint}");
+        let _ = writeln!(io::stdout(), "\n{hint}");
     }
 }
 
@@ -943,31 +934,42 @@ fn claude_folders_hint(folders: &[PathBuf]) -> Option<String> {
     let is_printable = |(name, _): &(String, _)| !name.contains(char::is_control);
     let shown = folders.iter().map(|folder| (name(folder), folder));
     let (names, folders): (Vec<_>, Vec<_>) = shown.filter(is_printable).unzip();
-    let (last, others) = names.split_last()?;
-    let (who, them) = match others {
-        [] => (format!("{last} holds"), "it"),
-        _ => (format!("{} and {last} hold", others.join(", ")), "them"),
+    if names.is_empty() {
+        return None;
+    }
+    let label = if names.len() == 1 {
+        "Unwatched Claude Code profile"
+    } else {
+        "Unwatched Claude Code profiles"
     };
-    let commands = names.iter().zip(folders).map(|(name, folder)| {
-        let is_plain = name[2..]
+    let is_plain_home = |name: &str| {
+        name[2..]
             .chars()
-            .all(|c| c.is_alphanumeric() || "._-".contains(c));
-        match is_plain {
-            true => format!("tapekeep harnesses add claude-code {name}"),
-            false => quoting::command(&[
-                "tapekeep",
-                "harnesses",
-                "add",
-                "claude-code",
-                &folder.to_string_lossy(),
-            ]),
-        }
-    });
-    let start = format!("  to add {them}: ");
-    let between = format!("\n{}", " ".repeat(start.len()));
-    let commands = commands.collect::<Vec<_>>().join(&between);
+            .all(|c| c.is_alphanumeric() || "._-".contains(c))
+    };
+    let all_plain = names.iter().all(|name| is_plain_home(name));
+    let command = if cfg!(windows) && !all_plain {
+        let full: Vec<_> = folders.iter().map(|f| f.to_string_lossy()).collect();
+        let mut words = vec!["tapekeep", "harnesses", "add", "claude-code"];
+        words.extend(full.iter().map(|s| s.as_ref()));
+        quoting::command(&words)
+    } else {
+        let args: Vec<String> = names
+            .iter()
+            .zip(folders)
+            .map(|(name, folder)| {
+                if is_plain_home(name) {
+                    name.clone()
+                } else {
+                    quoting::command(&[&folder.to_string_lossy()])
+                }
+            })
+            .collect();
+        format!("tapekeep harnesses add claude-code {}", args.join(" "))
+    };
     Some(format!(
-        "\nNot read: {who} Claude Code chats too.\n{start}{commands}"
+        "{label}: {}\n  Add with: {command}",
+        names.join(", "),
     ))
 }
 
@@ -1424,7 +1426,7 @@ fn map_anyhow_error(err: impl std::fmt::Display) -> CliError {
             E_SERVER_UNREACHABLE,
             msg,
             format!(
-                "Check that the server is running. For a local archive: `{UP_CMD}`. For a team server: check --url and your network."
+                "Check that the server is running. For a local archive: `{UP}`. For a team server: check --url and your network."
             ),
         );
     }
@@ -1565,41 +1567,17 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
     {
         *raw = canonical_harness(raw)?;
     }
-    let keeps_running = matches!(
-        &cmd,
-        Command::Up {
-            once: false,
-            background: false,
-            ..
-        }
-    );
-    if json_mode && keeps_running {
-        return Err(CliError::new(
-            E_INVALID_INPUT,
-            "`tapekeep up --json` prints one JSON object when it is done, so it needs `--once` or `--background`",
-            "Run `tapekeep up --once --json` for one import, or `tapekeep up --background --json` to keep recording.",
-        ));
-    }
     // why: a usage error must not depend on which server has the archive port
-    let telemetry_without_watcher = match &cmd {
-        Command::Watch {
-            otlp_listen: Some(_),
-            once,
-            ..
-        } => *once,
-        Command::Up {
-            otlp_listen: Some(_),
-            once,
-            background,
-            ..
-        } => *once || *background,
-        _ => false,
-    };
-    if telemetry_without_watcher {
+    if let Command::Watch {
+        otlp_listen: Some(_),
+        once: true,
+        ..
+    } = &cmd
+    {
         return Err(CliError::new(
             E_USAGE,
-            "`--otlp-listen` can take telemetry only while this command keeps running, so it does not work with `--once` or `--background`.",
-            "Run `tapekeep watch --otlp-listen <address>` and leave it running. It also works next to the background service.",
+            "`--otlp-listen` can take telemetry only while this command keeps running, so it does not work with `--once`.",
+            "Run `tapekeep watch --otlp-listen <address>` and leave it running. It also works next to `tapekeep up`.",
         ));
     }
     if let Command::Up {
@@ -1770,7 +1748,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 println!(
                     "Tapekeep now gets your Amp chats from Amp's server, with your amp program."
                 );
-                println!("If Tapekeep is running, it begins by itself. If not: {UP_CMD}");
+                println!("If Tapekeep is running, it begins by itself. If not: {UP}");
                 if let Some(program) = &cfg.amp_program {
                     println!("The amp program is {}", program.display());
                 }
@@ -1811,8 +1789,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 }
                 Ok(())
             }
-            HarnessesAction::Add { harness, path } => match (harness, path) {
-                (Some(h_raw), Some(p_raw)) => {
+            HarnessesAction::Add { harness, paths } => match (harness, paths.is_empty()) {
+                (Some(h_raw), false) => {
                     let kind = parse_harness_kind_alias(&h_raw).ok_or_else(|| {
                         CliError::new(
                             E_USAGE,
@@ -1822,14 +1800,18 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     })?;
                     let before = load_config(&config_dir).map_err(map_anyhow_error)?;
                     let mut cfg = before.clone();
-                    let expanded = full_path(&p_raw.to_string_lossy());
-                    let added = add_harness_path_to_config(&mut cfg, kind, &expanded);
+                    let mut entries = Vec::with_capacity(paths.len());
+                    for p_raw in &paths {
+                        let expanded = full_path(&p_raw.to_string_lossy());
+                        let added = add_harness_path_to_config(&mut cfg, kind, &expanded);
+                        let (files_found, bytes_found) = probe_single_harness_dir(kind, &expanded);
+                        entries.push((expanded, added, files_found, bytes_found));
+                    }
                     let saved = save_changes(&config_dir, &before, &cfg, Server::AsSaved)?.path;
-                    let (files_found, bytes_found) = probe_single_harness_dir(kind, &expanded);
                     if json_mode {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
+                        let payload = if entries.len() == 1 {
+                            let (expanded, added, files_found, bytes_found) = &entries[0];
+                            serde_json::json!({
                                 "harness": kind.as_str(),
                                 "path": expanded,
                                 "added": added,
@@ -1837,31 +1819,61 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                                 "files_found": files_found,
                                 "bytes_found": bytes_found,
                                 "config_path": saved,
-                            }))
-                            .unwrap_or_default()
+                            })
+                        } else {
+                            let added_count =
+                                entries.iter().filter(|(_, added, _, _)| *added).count();
+                            let items: Vec<_> = entries
+                                .iter()
+                                .map(|(expanded, added, files_found, bytes_found)| {
+                                    serde_json::json!({
+                                        "path": expanded,
+                                        "added": added,
+                                        "exists": expanded.exists(),
+                                        "files_found": files_found,
+                                        "bytes_found": bytes_found,
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({
+                                "harness": kind.as_str(),
+                                "added_count": added_count,
+                                "entries": items,
+                                "config_path": saved,
+                            })
+                        };
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).unwrap_or_default()
                         );
                     } else {
-                        let verb = if added { "Saved" } else { "Already configured" };
-                        println!(
-                            "{verb} {} under {} ({} file(s), {} bytes).",
-                            expanded.display(),
-                            kind.as_str(),
-                            files_found,
-                            bytes_found
-                        );
-                        if !expanded.exists() {
-                            println!("{}", not_there_yet(&expanded));
+                        for (expanded, added, files_found, bytes_found) in &entries {
+                            let verb = if *added {
+                                "Saved"
+                            } else {
+                                "Already configured"
+                            };
+                            println!(
+                                "{verb} {} under {} ({} file(s), {} bytes).",
+                                expanded.display(),
+                                kind.as_str(),
+                                files_found,
+                                bytes_found
+                            );
+                            if !expanded.exists() {
+                                println!("{}", not_there_yet(expanded));
+                            }
                         }
                         println!("Config updated at {}. {WHEN_IT_IS_READ}", saved.display());
                     }
                     Ok(())
                 }
-                (Some(_), None) | (None, Some(_)) => Err(CliError::new(
+                (Some(_), true) | (None, false) => Err(CliError::new(
                     E_USAGE,
-                    "pass both <harness> and <path>, or omit both for the interactive wizard",
+                    "pass both <harness> and at least one <path>, or omit both for the interactive wizard",
                     "Example: `tapekeep harnesses add claude-code ~/claude-work` or `tapekeep harnesses add`.",
                 )),
-                (None, None) => {
+                (None, true) => {
                     let mut cfg = load_config(&config_dir).map_err(map_anyhow_error)?;
                     let dcfg = build_discovery_config(
                         &cfg.workspace_roots,
@@ -2156,6 +2168,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                             dry_run: false,
                             enable: true,
                             with_watcher: true,
+                            interval_secs: EVERY_SECS,
                             with_local_daemon: false,
                             port: 7620,
                             db_path: None,
@@ -2681,7 +2694,9 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
         Command::Down => {
             let stopped_services = stop_user_services(&config_dir);
             let unreached = unreached_services(&config_dir);
+            let watcher = background::stop_detached(&state_dir).await;
             let stopped_pid = stop_local_server(&config_dir, &state_dir).await?;
+            let watcher = watcher?.map(|w| w.pid);
             self_update::forget_stopped_server(&state_dir);
             if !unreached.is_empty() {
                 eprintln!("{}", service_manager::GOES_ON);
@@ -2696,11 +2711,12 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     serde_json::to_string_pretty(&serde_json::json!({
                         "stopped_services": stopped_services,
                         "stopped_local_daemon_pid": stopped_pid,
+                        "stopped_watcher_pid": watcher,
                         "recording_in_another_window": goes_on,
                     }))
                     .unwrap_or_default()
                 );
-            } else if stopped_services.is_empty() && stopped_pid.is_none() {
+            } else if stopped_services.is_empty() && stopped_pid.is_none() && watcher.is_none() {
                 if !unreached.is_empty() {
                     return Ok(());
                 }
@@ -2710,13 +2726,16 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     println!("Stopped user service(s): {}", stopped_services.join(", "));
                     println!("{}", when_they_start_again(&stopped_services));
                 }
+                if let Some(pid) = watcher {
+                    println!("Stopped recording in the background (pid {pid}).");
+                }
                 if let Some(pid) = stopped_pid {
                     println!("Stopped local tapekeepd daemon (pid {pid}).");
                 }
             }
             if goes_on && !json_mode {
                 println!(
-                    "`tapekeep up` is still open in another window. It keeps reading new chats, and they reach the archive when it runs again. To stop that too, press Ctrl+C there."
+                    "`tapekeep watch` is still open in another window. It keeps reading new chats, and they reach the archive when it runs again. To stop that too, press Ctrl+C there."
                 );
             }
             Ok(())
@@ -2734,7 +2753,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 in_service,
             };
             match auto {
-                Some(auto) => update.set_auto(auto),
+                Some(auto) => update.set_auto(auto).await,
                 None => update.run(check).await,
             }
         }
@@ -2754,10 +2773,12 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 report: uninstall::Report::default(),
             };
             job.services(&installed_user_service_paths(&config_dir));
-            let stopped_pid = if !dry_run && uninstall::state_is_ours(&state_dir) {
-                stop_local_server(&config_dir, &state_dir).await?
+            let (watcher, stopped_pid) = if !dry_run && uninstall::state_is_ours(&state_dir) {
+                let watcher = background::stop_detached(&state_dir).await?;
+                let server = stop_local_server(&config_dir, &state_dir).await?;
+                (watcher.map(|w| w.pid), server)
             } else {
-                None
+                (None, None)
             };
             job.completions();
             job.mcp_entries(&state_dir, |name| std::env::var_os(name));
@@ -2777,6 +2798,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                         "dry_run": dry_run,
                         "purge_data": purge_data,
                         "stopped_local_daemon_pid": stopped_pid,
+                        "stopped_watcher_pid": watcher,
                         "paths": removed,
                         "kept": kept,
                         "mcp_backups": mcp_backups,
@@ -2784,6 +2806,9 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     .unwrap_or_default()
                 );
             } else {
+                if let Some(pid) = watcher {
+                    println!("Stopped recording in the background (pid {pid}).");
+                }
                 if let Some(pid) = stopped_pid {
                     println!("Stopped local tapekeepd daemon (pid {pid}).");
                 }
@@ -3348,6 +3373,12 @@ async fn run_legacy_commands(
             workspace,
             otlp_listen,
         } => {
+            let registered = match StartedBy::of_this_process() {
+                StartedBy::Up if !once => {
+                    Some(background::Registered::take(&state_dir, interval_secs).await?)
+                }
+                _ => None,
+            };
             let listening = otlp_rx::listen(otlp_listen).await?;
             // why: a change after this moment, while this program still starts, must not look old
             let mut last_cfg_mtime = config_file_mtime(&config_dir);
@@ -3453,7 +3484,7 @@ async fn run_legacy_commands(
                         },
                     )
                     .await?;
-                updates.restart_service_if_updated();
+                updates.restart_if_updated(registered)?;
                 eprintln!("tapekeep watch: shutting down cleanly");
             }
             if let Some(serving) = otlp_task {
@@ -3467,10 +3498,8 @@ async fn run_legacy_commands(
             tapekeepd,
             handle,
             workspace,
-            otlp_listen,
             interval_secs,
             once,
-            background,
             no_open,
             leave_team: _,
         } => {
@@ -3478,13 +3507,6 @@ async fn run_legacy_commands(
             if json_mode {
                 first_run::keep_stdout_for_json();
             }
-            if background && cfg!(windows) {
-                bail!(NO_WINDOWS_SERVICE);
-            }
-            if background && service_manager::is_silent() {
-                return Err(service_manager::no_background(UP, "tapekeep up --background").into());
-            }
-            let listening = otlp_rx::listen(otlp_listen).await?;
             let has_person = !json_mode && io::stdin().is_terminal() && io::stdout().is_terminal();
             let db_path = db.unwrap_or_else(|| state_dir.join("local-archive.db"));
             if first_run::is_shown(has_person) && first_run::is_first(&state_dir, &db_path) {
@@ -3531,7 +3553,6 @@ async fn run_legacy_commands(
             let db_path = std::path::absolute(&db_path)?;
             let mut local = cfg.clone();
             local.local_archive = Some(db_path.clone());
-            let own_server_id = server_id(&local);
             let is_unnamed = cfg.is_unnamed_local_archive();
             if !is_unnamed {
                 finish_old_queue_first(&state_dir, &server_id(&cfg), &server_id(&local))?;
@@ -3574,9 +3595,11 @@ async fn run_legacy_commands(
                 local.amp_chats = amp_answer;
                 local.amp_program = amp::installed();
             }
+            // why: what records in the background works in another folder
             for root in &workspace {
-                if !local.workspace_roots.contains(root) {
-                    local.workspace_roots.push(root.clone());
+                let root = std::path::absolute(root)?;
+                if !local.workspace_roots.contains(&root) {
+                    local.workspace_roots.push(root);
                 }
             }
             merge_harness_dirs(&mut local.harness_dirs, cli_harness_dirs);
@@ -3589,7 +3612,11 @@ async fn run_legacy_commands(
                 saved_url: saved_url.as_deref(),
                 command: UP,
             };
-            let mut use_service = background || places.starts_elsewhere_at_login(port);
+            let program = std::env::current_exe()?;
+            let programs = [program.as_path(), daemon_bin.as_path()];
+            let services_fit =
+                !once && background::services_fit(&config_dir, &state_dir, &db_path, programs);
+            let mut use_service = services_fit || places.starts_elsewhere_at_login(port);
             let moved_from = places.move_to(&http, port).await?;
             if let Some(old) = moved_from {
                 first_run::tell(&moved(old, port));
@@ -3598,36 +3625,36 @@ async fn run_legacy_commands(
             if outdated == Some(StartedBy::Service) && places.starts_at_login() {
                 use_service = true;
             }
-            if use_service {
-                places.hand_over_to_service(&http).await;
+            if use_service
+                && places.hand_over_to_service(&http).await == Some(StartedBy::Hand)
+                && !once
+            {
+                first_run::tell(
+                    "The background service runs tapekeepd from now on. Options you gave it yourself no longer apply.",
+                );
             }
             let mut queue = Queue::open(&state_dir, Limits::default())?;
             if is_unnamed {
                 queue.move_uploads(&server_id(&cfg), &server_id(&local))?;
             }
             let saved = save_changes(&config_dir, &cfg, &local, Server::Chosen)?;
-            let mut last_cfg_mtime = saved.changed_at;
             queue.resume()?;
             drop(queue);
             cfg = saved.config;
 
-            let bg_service = if use_service {
-                Some(install_user_services(
-                    &ServiceInstallOptions {
-                        dry_run: false,
-                        enable: true,
-                        with_watcher: false,
-                        with_local_daemon: true,
-                        port,
-                        db_path: Some(db_path.clone()),
-                        tapekeepd_bin: Some(daemon_bin.clone()),
-                    },
-                    &config_dir,
-                    &state_dir,
-                )?)
-            } else {
-                None
-            };
+            let bg_service = use_service.then(|| {
+                let server = ServiceInstallOptions {
+                    dry_run: false,
+                    enable: true,
+                    with_watcher: false,
+                    interval_secs,
+                    with_local_daemon: true,
+                    port,
+                    db_path: Some(db_path.clone()),
+                    tapekeepd_bin: Some(daemon_bin.clone()),
+                };
+                try_user_services(&server, &config_dir, &state_dir)
+            });
 
             let mut is_up = places
                 .running(&http)
@@ -3640,7 +3667,7 @@ async fn run_legacy_commands(
                         "The background service ended before its server answered. Starting the server directly.",
                     ),
                     ServiceStart::Silent => bail!(
-                        "the background service runs, but its server does not answer on {local_url} yet.\nRun this again in a few minutes. To see what the server says: `tapekeep down`, then `{UP_CMD}`."
+                        "the background service runs, but its server does not answer on {local_url} yet.\nRun this again in a few minutes. To see what the server says: `tapekeep down`, then `{UP}`."
                     ),
                 }
             }
@@ -3677,21 +3704,6 @@ async fn run_legacy_commands(
             if let Some(show) = &show {
                 show.import_begins((!no_open && sign_in.may_ask).then_some(page));
             }
-            let otlp_task = if let Some(listening) = listening {
-                let bound = listening.address;
-                let receiver = otlp_rx::OtlpReceiver {
-                    client_id: cfg.client_id.clone(),
-                    host_label: cfg.host_label.clone(),
-                    settings: Arc::new(Mutex::new(capture_settings(&cfg))),
-                    redactor: Arc::clone(&redactor),
-                    queue: Arc::new(Mutex::new(Queue::open(&state_dir, Limits::default())?)),
-                    memory: Arc::default(),
-                };
-                Some((bound, otlp_rx::Serving::start(listening, receiver)))
-            } else {
-                None
-            };
-
             let collecting = Collecting {
                 state_dir: &state_dir,
                 redactor: &redactor,
@@ -3706,16 +3718,10 @@ async fn run_legacy_commands(
                 Some(collector) => {
                     let mut said = ImportProgress::new(&local_url);
                     let has_ended = Arc::clone(&amp_server.has_ended);
-                    let receiver = otlp_task.as_ref().map(|(_, serving)| serving.receiver());
                     let untold = Arc::clone(&untold.0);
                     amp_server.stop_with(
                         format!("Import stopped, `tapekeep up` continues it later. The server keeps running at {local_url} (`tapekeep down` stops it)."),
-                        move || {
-                            if let Some(receiver) = receiver {
-                                receiver.store_the_rest();
-                            }
-                            tell_unfinished(&untold);
-                        },
+                        move || tell_unfinished(&untold),
                     );
                     let import = collecting.run(&cfg, collector, &mut amp_server, |p| {
                         let ended = otlp_rx::locked(&has_ended);
@@ -3733,33 +3739,52 @@ async fn run_legacy_commands(
                 }
                 None => Ok(None),
             };
-            // why: the background watcher needs the lock this process still holds
-            let watcher_service = if background {
-                collector = None;
-                Some(install_user_services(
-                    &ServiceInstallOptions {
+            // why: what records in the background needs the lock this process still holds
+            let was_free = collector.take().is_some();
+            let mut watcher_service = None;
+            let recorder = if once {
+                Ok(Recorder::Nobody)
+            } else if was_free {
+                let server_is_service = bg_service.as_ref().is_some_and(|s| s.enabled);
+                if services_fit && server_is_service {
+                    let watcher = ServiceInstallOptions {
                         dry_run: false,
                         enable: true,
                         with_watcher: true,
+                        interval_secs,
                         with_local_daemon: false,
                         port,
                         db_path: None,
                         tapekeepd_bin: None,
-                    },
-                    &config_dir,
-                    &state_dir,
-                )?)
+                    };
+                    let mut service = try_user_services(&watcher, &config_dir, &state_dir);
+                    if service.enabled
+                        && !background::service_records(&state_dir, &service.unit_names[0]).await
+                    {
+                        service.enabled = false;
+                        service.enable_note = Some("it ended right after its start".into());
+                        let _ = remove_services(&service.written_paths);
+                    }
+                    watcher_service = Some(service);
+                }
+                if watcher_service.as_ref().is_some_and(|s| s.enabled) {
+                    Ok(Recorder::Service)
+                } else {
+                    background::start_detached(&program, &config_dir, &state_dir, interval_secs)
+                        .await
+                        .map(|watcher| Recorder::Detached(watcher.pid))
+                }
             } else {
-                None
+                Ok(Recorder::now(&config_dir, &state_dir).await)
             };
+            let records = *recorder.as_ref().unwrap_or(&Recorder::Nobody);
             let collected = import?;
             if collected.is_some() {
                 first_run::import_is_done(&state_dir, import_began);
             }
 
             if let Some(show) = &show {
-                let services = bg_service.iter().chain(&watcher_service);
-                let mut notes: Vec<_> = services.filter_map(service_note).collect();
+                let mut notes = Vec::new();
                 if !cfg.capture_all_repos {
                     notes.push(format!("Repos: {}", describe_capture_policy(&cfg)));
                 }
@@ -3769,9 +3794,6 @@ async fn run_legacy_commands(
                     &cfg,
                     cli_harness_dirs,
                 )));
-                if let Some((bound, _)) = &otlp_task {
-                    notes.push(format!("OpenTelemetry is received on http://{bound}"));
-                }
                 show.finish(first_run::Finished {
                     collected: collected.as_ref(),
                     queue: &QueueStatus::read(&state_dir, &server_id(&cfg))?,
@@ -3779,18 +3801,16 @@ async fn run_legacy_commands(
                     http: &http,
                     url: &local_url,
                     read_token: cfg.read_token.as_deref(),
-                    username: new_handle.as_deref(),
-                    is_background: watcher_service.as_ref().is_some_and(|s| s.enabled),
-                    is_once: once || background,
+                    recorder: records,
+                    is_once: once,
                 })
                 .await;
             } else if json_mode {
                 let queue = QueueStatus::read(&state_dir, &server_id(&cfg))?;
                 let is_enabled = |s: &ServiceInstallOutcome| s.enabled;
-                let records_in_background = watcher_service.as_ref().is_some_and(is_enabled);
                 let services: Vec<_> = bg_service.iter().chain(&watcher_service).collect();
                 let answer = serde_json::json!({
-                    "completed": watcher_service.as_ref().is_none_or(is_enabled),
+                    "completed": recorder.is_ok(),
                     "url": local_url,
                     "console": format!("{local_url}/sessions"),
                     "database": db_path,
@@ -3802,7 +3822,10 @@ async fn run_legacy_commands(
                         "moved_from": moved_from.map(|old| format!("http://{old}")),
                     },
                     "services": services,
-                    "stops_at_logout": records_in_background && background::stops_at_logout(),
+                    "recording_in_background": records.is_in_background(),
+                    "watcher_pid": records.pid(),
+                    "watcher_log": records.pid().map(|_| state_dir.join(background::WATCHER_LOG)),
+                    "stops_at_logout": records == Recorder::Service && background::stops_at_logout(),
                     "capture_all_repos": cfg.capture_all_repos,
                     "allowed_repos": cfg.allowed_repos,
                     "import": collected.as_ref().map(|c| serde_json::json!({
@@ -3841,22 +3864,23 @@ async fn run_legacy_commands(
                         );
                     } else {
                         println!(
-                            "  Services : units written ({}); note: {}",
-                            svc.written_paths
-                                .iter()
-                                .map(|p| p.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            svc.enable_note
-                                .as_deref()
-                                .unwrap_or("enable manually with systemctl --user / launchctl")
+                            "  Services : not used; note: {}",
+                            svc.enable_note.as_deref().unwrap_or("they did not start")
                         );
                     }
                 }
-                if let Some((bound, _)) = &otlp_task {
-                    println!(
-                        "  OTLP RX  : http://{bound} (POST /v1/logs, /v1/traces, /v1/metrics, /v1/events)"
-                    );
+                match records {
+                    Recorder::Nobody => {}
+                    Recorder::Service => {
+                        println!("  Recording: in the background, by user service")
+                    }
+                    Recorder::Detached(pid) => println!(
+                        "  Recording: in the background, pid {pid} (log {}); after a restart of this computer, run `{UP}` again",
+                        state_dir.join(background::WATCHER_LOG).display()
+                    ),
+                    Recorder::Elsewhere => {
+                        println!("  Recording: another Tapekeep is recording already");
+                    }
                 }
                 println!("  Repos    : {}", describe_capture_policy(&cfg));
                 print_import(
@@ -3871,47 +3895,10 @@ async fn run_legacy_commands(
                 print_claude_folders(&claude_folders_not_read(&cfg, cli_harness_dirs));
             }
 
-            if !once && !background {
-                if show.is_none() {
-                    println!(
-                        "\nWatching local harnesses every {}s (Ctrl+C to stop watcher; tapekeepd stays running)...",
-                        interval_secs.max(1)
-                    );
-                }
-                let mut updates = self_update::Watcher::new(&config_dir, &state_dir);
-                collecting
-                    .keep_watching(
-                        &mut cfg,
-                        Limits::default(),
-                        Duration::from_secs(interval_secs.max(1)),
-                        (collector, amp_server),
-                        |cfg| {
-                            refresh_live_watch_config(
-                                &config_dir,
-                                cfg,
-                                None,
-                                cli_harness_dirs,
-                                &mut last_cfg_mtime,
-                            );
-                            if server_id(cfg) == own_server_id {
-                                cfg.take_all_repos_without_a_list();
-                            }
-                            if let Some((_, serving)) = &otlp_task {
-                                serving.take_over(capture_settings(cfg));
-                            }
-                            updates.go_on(cfg)
-                        },
-                    )
-                    .await?;
-                eprintln!(
-                    "tapekeep up: watcher stopped cleanly (tapekeepd still serving at {local_url}). Run `tapekeep down` to stop it."
-                );
-            }
-            if let Some((_, serving)) = otlp_task {
-                serving.stop();
-            }
-            if let Some(service) = &watcher_service {
-                background::after_the_start(service.enabled, json_mode)?;
+            recorder?;
+            let is_new_service = watcher_service.is_some_and(|service| service.enabled);
+            if is_new_service && !json_mode {
+                background::tell_about_logout();
             }
         }
 
@@ -3968,7 +3955,7 @@ async fn run_legacy_commands(
                         untold: None,
                     };
                     if create_local_archive(&daemon_bin, &db_path, &sign_in)?.is_some() {
-                        println!("Run `{UP_CMD}` to collect your sessions into this archive.\n");
+                        println!("Run `{UP}` to collect your sessions into this archive.\n");
                     }
                     if enable {
                         moved_from = places.move_to(&http, port).await?;
@@ -4000,6 +3987,7 @@ async fn run_legacy_commands(
                         dry_run,
                         enable,
                         with_watcher: true,
+                        interval_secs: EVERY_SECS,
                         with_local_daemon,
                         port,
                         db_path: Some(db_path.clone()),
@@ -4556,7 +4544,7 @@ fn describe_capture_policy(cfg: &ClientConfig) -> String {
     } else if !cfg.allowed_repos.is_empty() {
         format!("opt-in allowlist ({})", cfg.allowed_repos.join(", "))
     } else if cfg.server_url.is_none() {
-        format!("not configured yet (run `{UP_CMD}` or `tapekeep connect`)")
+        format!("not configured yet (run `{UP}` or `tapekeep connect`)")
     } else {
         "WARNING: opt-in allowlist is empty (0 traces will upload)".to_string()
     }
@@ -4580,7 +4568,7 @@ async fn resolve_remote_for_read(
             E_USAGE,
             "server URL not set: pass --url or run `tapekeep up` / `tapekeep connect`",
             format!(
-                "Run `{UP_CMD}` for a local archive, or `tapekeep login --url <url> --read-token <tk_rd_...>`."
+                "Run `{UP}` for a local archive, or `tapekeep login --url <url> --read-token <tk_rd_...>`."
             ),
         )
     })?;
@@ -5107,21 +5095,11 @@ struct ServiceInstallOptions {
     dry_run: bool,
     enable: bool,
     with_watcher: bool,
+    interval_secs: u64,
     with_local_daemon: bool,
     port: u16,
     db_path: Option<PathBuf>,
     tapekeepd_bin: Option<PathBuf>,
-}
-
-fn service_note(service: &ServiceInstallOutcome) -> Option<String> {
-    let note = service.enable_note.as_deref();
-    (!service.enabled).then(|| {
-        format!(
-            "The background service {} is not running: {}",
-            service.unit_names.join(", "),
-            note.unwrap_or("enable it with systemctl --user or launchctl")
-        )
-    })
 }
 
 #[derive(Debug, Serialize)]
@@ -5134,9 +5112,18 @@ struct ServiceInstallOutcome {
     rendered_units: Vec<(String, String)>,
 }
 
-fn render_systemd_watch_unit(tapekeep_exe: &Path, config_dir: &Path, state_dir: &Path) -> String {
+fn render_systemd_watch_unit(
+    tapekeep_exe: &Path,
+    config_dir: &Path,
+    state_dir: &Path,
+    every: u64,
+) -> String {
+    let every = match every {
+        EVERY_SECS => String::new(),
+        every => format!(" --interval-secs {every}"),
+    };
     format!(
-        "[Unit]\nDescription=Tapekeep Passive AI Coding Harness Trace Collector\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment={STARTED_BY}=service\nExecStart={} --config-dir {} --state-dir {} watch\nRestart=on-failure\nRestartSec=5\nIOSchedulingClass=idle\nMemoryMax=128M\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Tapekeep Passive AI Coding Harness Trace Collector\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment={STARTED_BY}=service\nExecStart={} --config-dir {} --state-dir {} watch{every}\nRestart=on-failure\nRestartSec=5\nIOSchedulingClass=idle\nMemoryMax=128M\n\n[Install]\nWantedBy=default.target\n",
         systemd_program(tapekeep_exe),
         systemd_word(config_dir),
         systemd_word(state_dir)
@@ -5152,13 +5139,22 @@ fn render_systemd_daemon_unit(tapekeepd_exe: &Path, db_path: &Path, port: u16) -
     )
 }
 
-fn render_launchd_watch_plist(tapekeep_exe: &Path, config_dir: &Path, state_dir: &Path) -> String {
+fn render_launchd_watch_plist(
+    tapekeep_exe: &Path,
+    config_dir: &Path,
+    state_dir: &Path,
+    every: u64,
+) -> String {
+    let every = match every {
+        EVERY_SECS => String::new(),
+        every => format!("<string>--interval-secs</string><string>{every}</string>"),
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>org.agentoss.tapekeep.watch</string>
-  <key>ProgramArguments</key><array>{}<string>--config-dir</string>{}<string>--state-dir</string>{}<string>watch</string></array>
+  <key>ProgramArguments</key><array>{}<string>--config-dir</string>{}<string>--state-dir</string>{}<string>watch</string>{every}</array>
   <key>EnvironmentVariables</key><dict><key>{STARTED_BY}</key><string>service</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -5264,14 +5260,14 @@ fn install_user_services(
         let name = "org.agentoss.tapekeep.watch.plist".to_string();
         rendered_units.push((
             name.clone(),
-            render_launchd_watch_plist(&tapekeep_exe, config_dir, state_dir),
+            render_launchd_watch_plist(&tapekeep_exe, config_dir, state_dir, opts.interval_secs),
         ));
         unit_names.push(name);
     } else {
         let name = "tapekeep-watch.service".to_string();
         rendered_units.push((
             name.clone(),
-            render_systemd_watch_unit(&tapekeep_exe, config_dir, state_dir),
+            render_systemd_watch_unit(&tapekeep_exe, config_dir, state_dir, opts.interval_secs),
         ));
         unit_names.push(name);
         programs.push(tapekeep_exe);
@@ -5290,12 +5286,16 @@ fn install_user_services(
     let dir = user_service_dir(config_dir);
     fs::create_dir_all(&dir)?;
     let mut written_paths = Vec::new();
+    let mut unchanged = Vec::new();
     let is_silent = opts.enable && service_manager::is_silent();
     for (name, body) in &rendered_units {
         let dest = dir.join(name);
         // why: a new file would start a service at a login that nobody expects, an old one needs the new port
         if is_silent && !dest.exists() {
             continue;
+        }
+        if fs::read_to_string(&dest).is_ok_and(|old| old == *body) {
+            unchanged.push(dest.clone());
         }
         fs::write(&dest, body)?;
         written_paths.push(dest);
@@ -5309,13 +5309,26 @@ fn install_user_services(
         enable_note = Some(format!("{}. {}", why.message, why.hint));
     } else if let Some(program) = programs.iter().find(|p| systemd_refuses(p)) {
         enable_note = Some(format!(
-            "the background service can't run from a folder with an apostrophe, a quotation mark or a backslash in its name ({}). Keep `tapekeep up` open instead.",
-            program.display()
+            "the background service can't run from a folder with an apostrophe, a quotation mark or a backslash in its name ({}). {} instead.",
+            program.display(),
+            if opts.with_local_daemon {
+                "Run `tapekeep up`"
+            } else {
+                "Keep `tapekeep watch` open"
+            }
         ));
     } else if opts.enable {
         if cfg!(target_os = "macos") {
             let mut all_ok = true;
             for p in &written_paths {
+                let label = p.file_stem().unwrap_or_default().to_string_lossy();
+                // why: launchd refuses to load a service again that it has already, and keeps its old settings
+                if service_manager::does(&["list", &label]) {
+                    if unchanged.contains(p) {
+                        continue;
+                    }
+                    service_manager::does(&["unload", &p.to_string_lossy()]);
+                }
                 all_ok &= service_manager::does(&["load", "-w", &p.to_string_lossy()]);
             }
             if all_ok {
@@ -5377,12 +5390,36 @@ fn install_user_services(
     })
 }
 
+// why: `up` records without the services too, so a folder it may not write to or a refusal is no reason to stop
+fn try_user_services(
+    opts: &ServiceInstallOptions,
+    config_dir: &Path,
+    state_dir: &Path,
+) -> ServiceInstallOutcome {
+    let mut outcome = install_user_services(opts, config_dir, state_dir).unwrap_or_else(|e| {
+        ServiceInstallOutcome {
+            unit_names: Vec::new(),
+            written_paths: Vec::new(),
+            enabled: false,
+            enable_note: Some(format!("{e:#}")),
+            rendered_units: Vec::new(),
+        }
+    });
+    if !outcome.enabled && service_manager::works() {
+        match remove_services(&outcome.written_paths) {
+            Ok(_) => outcome.written_paths.clear(),
+            Err(e) => eprintln!("tapekeep: a service file that is not in use stays: {e:#}"),
+        }
+    }
+    outcome
+}
+
 // why: `launchctl unload -w` switches a service off for good, `systemctl stop` only until the next login
 fn when_they_start_again(stopped: &[String]) -> &'static str {
     if !cfg!(target_os = "macos") {
         "They start again at your next login. `tapekeep service uninstall` ends that."
     } else if stopped.iter().any(|name| name.contains("daemon")) {
-        "They stay off until you run `tapekeep up --background`."
+        "They stay off until you run `tapekeep up`."
     } else {
         "They stay off until you run `tapekeep service install --enable`."
     }
@@ -5449,7 +5486,10 @@ async fn stop_local_server(
 }
 
 fn uninstall_user_services(config_dir: &Path) -> Result<Vec<PathBuf>> {
-    let paths = installed_user_service_paths(config_dir);
+    remove_services(&installed_user_service_paths(config_dir))
+}
+
+fn remove_services(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     for p in paths {
         if cfg!(target_os = "macos") {
@@ -5458,8 +5498,8 @@ fn uninstall_user_services(config_dir: &Path) -> Result<Vec<PathBuf>> {
             service_manager::does(&["disable", "--now", name]);
         }
         if p.exists() {
-            fs::remove_file(&p)?;
-            removed.push(p);
+            fs::remove_file(p)?;
+            removed.push(p.clone());
         }
     }
     if !cfg!(target_os = "macos") && !removed.is_empty() {
@@ -5704,7 +5744,7 @@ fn create_local_archive(
     }
     // why: nothing can show this password again, so it comes before the archive counts as created
     if has_own {
-        println!("Your sign-in: {handle}, with the password you chose.\n");
+        println!("  Saved login for {handle}.\n");
     } else {
         let reset = quoting::command(&[
             &daemon_bin.to_string_lossy(),
@@ -5723,10 +5763,10 @@ fn create_local_archive(
                 "reset_command": reset,
             }));
         } else {
-            println!("Sign-in for the web app (save it now, it is shown only once):");
-            println!("  handle   : {handle}");
-            println!("  password : {password}");
-            println!("  (Reset anytime via: {reset})\n");
+            println!("  Local dashboard login (shown once, save it now):");
+            println!("    handle   : {handle}");
+            println!("    password : {password}");
+            println!("    (Reset anytime via: {reset})\n");
         }
     }
     fs::rename(&unfinished, db_path)?;
@@ -6095,8 +6135,12 @@ allowed_repos = []
             Path::new("/usr/local/bin/tapekeep"),
             Path::new("/home/dev/.config/tapekeep"),
             Path::new("/home/dev/.local/state/tapekeep"),
+            EVERY_SECS,
         );
-        assert!(watch.contains("ExecStart=/usr/local/bin/tapekeep --config-dir /home/dev/.config/tapekeep --state-dir /home/dev/.local/state/tapekeep watch"));
+        assert!(watch.contains("ExecStart=/usr/local/bin/tapekeep --config-dir /home/dev/.config/tapekeep --state-dir /home/dev/.local/state/tapekeep watch\n"));
+        let [program, config, state] = ["/p", "/c", "/s"].map(Path::new);
+        let slower = render_systemd_watch_unit(program, config, state, 30);
+        assert!(slower.contains(" watch --interval-secs 30\n"));
         assert!(watch.contains("Restart=on-failure"));
 
         let daemon = render_systemd_daemon_unit(

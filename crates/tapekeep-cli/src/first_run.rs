@@ -11,6 +11,7 @@ use tapekeep_schema::{BatchEnvelope, HarnessKind, PROTOCOL_HEADER, PROTOCOL_VERS
 use tapekeep_spool::QueueStatus;
 
 use crate::audit::{Expiry, Requests};
+use crate::background::Recorder;
 use crate::collect::{Collected, Progress, missing_from_archive, still_being_written};
 use crate::prices::PRICES_AS_OF;
 use crate::{Client, open};
@@ -191,7 +192,7 @@ fn wrap(sign: (Paint, String), text: &str, columns: usize) -> Vec<Line> {
 fn cassette(style: Style, turn: Option<usize>, (done, all): (u64, u64)) -> Vec<Line> {
     let version = format!("   tapekeep {}", env!("CARGO_PKG_VERSION"));
     let tape = tape(style, turn, (done, all));
-    let slogan = "   your AI coding sessions, kept and searchable";
+    let slogan = "   local archive for your AI coding sessions";
     let edges = if style.has_symbols {
         ["  ╭───────────────╮", "  │  ", "  │", "  ╰──╲_________╱──╯"]
     } else {
@@ -395,24 +396,30 @@ fn beside_the_tape(tape: Line, status: Vec<Line>, columns: usize) -> Vec<Line> {
         .collect()
 }
 
-fn found_lines(style: Style, found: &[(String, String)], room: usize) -> Vec<Line> {
+fn found_lines(found: &[(String, String, String)], room: usize) -> Vec<Line> {
     if found.is_empty() {
-        return vec![plain("  No sessions of a coding agent found yet")];
+        return vec![plain("  No coding agent sessions found yet")];
     }
     let shown = if found.len() > room {
         room.saturating_sub(1)
     } else {
         found.len()
     };
-    let widest = found.iter().map(|(name, _)| name.chars().count()).max();
-    let widest = widest.unwrap_or(0);
-    let mut lines = vec![plain("  Found on this computer:")];
-    for (name, count) in &found[..shown] {
+    let widest_name = found[..shown]
+        .iter()
+        .map(|(name, _, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let widest_num = found[..shown]
+        .iter()
+        .map(|(_, num, _)| num.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = vec![plain("  Found on this computer")];
+    for (name, num, unit) in &found[..shown] {
         lines.push(vec![
-            (Paint::Text, "  ".into()),
-            style.good(),
-            (Paint::Text, format!("{name:widest$}  ")),
-            (Paint::Side, count.clone()),
+            (Paint::Text, format!("    {name:widest_name$}  ")),
+            (Paint::Side, format!("{num:>widest_num$} {unit}")),
         ]);
     }
     if shown < found.len() {
@@ -421,7 +428,7 @@ fn found_lines(style: Style, found: &[(String, String)], room: usize) -> Vec<Lin
     lines
 }
 
-fn count_by_tool(sources: &[DiscoveredSource]) -> Vec<(String, String)> {
+fn count_by_tool(sources: &[DiscoveredSource]) -> Vec<(String, String, String)> {
     let mut tools: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for src in sources {
         let count = tools.entry(harness_display_name(src.harness)).or_default();
@@ -434,14 +441,22 @@ fn count_by_tool(sources: &[DiscoveredSource]) -> Vec<(String, String)> {
     let mut tools: Vec<_> = tools.into_iter().collect();
     tools.sort_by_key(|(_, (logs, databases))| std::cmp::Reverse((*logs, *databases)));
     let counted = |(name, (logs, databases)): (&str, (usize, usize))| {
-        let mut parts = Vec::new();
-        if logs > 0 {
-            parts.push(several(logs, "session log"));
-        }
-        if databases > 0 {
-            parts.push(several(databases, "database"));
-        }
-        (name.to_string(), parts.join(" and "))
+        let (num, unit) = match (logs, databases) {
+            (l, 0) => (number(l), if l == 1 { "log" } else { "logs" }.to_string()),
+            (0, d) => (
+                number(d),
+                if d == 1 { "database" } else { "databases" }.to_string(),
+            ),
+            (l, d) => (
+                number(l),
+                format!(
+                    "{}, {}",
+                    if l == 1 { "log" } else { "logs" },
+                    several(d, "database")
+                ),
+            ),
+        };
+        (name.to_string(), num, unit)
     };
     tools.into_iter().map(counted).collect()
 }
@@ -476,14 +491,6 @@ fn time_left(done: u64, all: u64, took: Duration) -> Option<String> {
         2..=90 => format!("  About {minutes} minutes left"),
         _ => format!("  About {} hours left", (minutes + 30) / 60),
     })
-}
-
-fn list(names: &[&str]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => (*one).into(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
-    }
 }
 
 pub(crate) fn marks_before(batch: &BatchEnvelope) -> HashSet<String> {
@@ -561,36 +568,27 @@ impl Facts {
             .flat_map(|(_, sessions)| sessions)
             .collect();
         if !kept.is_empty() {
-            let (were, are) = if kept.len() == 1 {
-                ("was", "It is")
-            } else {
-                ("were", "They are")
-            };
+            let verb = if kept.len() == 1 { "is" } else { "are" };
             said.push(format!(
-                "{} {were} due to be deleted by Claude Code in the next {EXPIRY_WINDOW_DAYS} days. {are} kept now.",
-                several(kept.len(), "session"),
+                "{} due to expire in {EXPIRY_WINDOW_DAYS} days {verb} now kept",
+                several(kept.len(), "Claude Code session"),
             ));
         }
         if !self.secrets.is_empty() {
             let logs = self.logs_with_secrets.len();
-            let (that, are) = if self.secrets.len() == 1 {
-                ("text that looks like a password or key", "It is")
+            let place = if logs == 1 {
+                "in 1 log (original untouched)".to_string()
             } else {
-                ("texts that look like passwords or keys", "They are")
-            };
-            let of = if logs == 1 {
-                "one of your session logs".to_string()
-            } else {
-                format!("{} of your session logs", number(logs))
+                format!("across {} logs (originals untouched)", number(logs))
             };
             said.push(format!(
-                "{} {that} stood readable in {of}. {are} masked in the archive.",
-                number(self.secrets.len()),
+                "{} masked {place}",
+                several(self.secrets.len(), "secret"),
             ));
         }
         if let Some(saved) = dollars(self.requests.cache_saved_usd()) {
             said.push(format!(
-                "The prompt cache saved about {saved}, counted at API list prices of {PRICES_AS_OF}."
+                "~{saved} saved by prompt caching (API list prices, {PRICES_AS_OF})"
             ));
         }
         said
@@ -696,8 +694,7 @@ pub(crate) struct Finished<'a> {
     pub http: &'a Client,
     pub url: &'a str,
     pub read_token: Option<&'a str>,
-    pub username: Option<&'a str>,
-    pub is_background: bool,
+    pub recorder: Recorder,
     pub is_once: bool,
 }
 
@@ -718,7 +715,7 @@ pub(crate) fn introduce(has_person: bool, sources: &[DiscoveredSource]) {
         lines.push(Line::new());
     }
     let room = rows.saturating_sub(10).max(5);
-    lines.extend(found_lines(style, &count_by_tool(sources), room));
+    lines.extend(found_lines(&count_by_tool(sources), room));
     let mut screen = Screen::new(style, true);
     screen.drawn.clear();
     screen.show("", lines);
@@ -915,9 +912,7 @@ fn card(
     let is_all_there = end.queue.all_archived();
 
     if end.collected.is_none() {
-        lines.extend(good(
-            "Another Tapekeep on this computer is recording already.",
-        ));
+        lines.extend(good("Tapekeep is recording on this computer already."));
     } else if is_resumed {
         // why: what an interrupted import had saved already is not in the facts of this one
         if is_all_there && errors.is_empty() && closed.is_empty() {
@@ -928,18 +923,15 @@ fn card(
     } else if is_all_there && is_first && !facts.sessions.is_empty() {
         let tools: Vec<&str> = facts.tools.iter().copied().collect();
         let count = several(facts.sessions.len(), "session");
-        let are = if facts.sessions.len() == 1 {
-            "is"
-        } else {
-            "are"
+        let summary = match tools.as_slice() {
+            [] => format!("{count} archived"),
+            [one] => format!("{count} archived from {one}"),
+            many => format!("{count} archived across {} tools", many.len()),
         };
-        lines.extend(good(&format!(
-            "{count} from {} {are} in your archive.",
-            list(&tools)
-        )));
+        lines.extend(good(&summary));
     } else if is_first && facts.sessions.is_empty() && errors.is_empty() && closed.is_empty() {
         lines.extend(good(
-            "Your archive is ready. No sessions found yet: the next one shows up here by itself.",
+            "Archive ready. No sessions found yet; new ones will sync automatically.",
         ));
     } else if is_all_there && !is_first {
         let since_last = show
@@ -950,7 +942,7 @@ fn card(
                 format!("No new sessions {when}.")
             }
             (Some(n @ 1..), Some(when)) => format!("{} {when}.", several(n, "new session")),
-            _ => "Everything found on this computer is in your archive.".into(),
+            _ => "Everything found on this computer is archived.".into(),
         }));
     }
     if is_all_there && is_first && !is_resumed {
@@ -967,12 +959,17 @@ fn card(
     }
     notes.extend(end.collected.and_then(|c| still_being_written(c.waiting)));
     notes.extend(end.notes.iter().cloned());
-    if !notes.is_empty() {
+    let note_lines: Vec<&str> = notes
+        .iter()
+        .flat_map(|note| note.lines())
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if !note_lines.is_empty() {
         lines.push(Line::new());
     }
-    for note in notes.iter().flat_map(|note| note.lines()) {
+    for note in note_lines {
         match note.strip_prefix("  ") {
-            Some(part) => lines.push(plain(format!("    {part}"))),
+            Some(part) => lines.push(side(format!("    {part}"))),
             None if note.starts_with("everything") => lines.extend(good(note)),
             None => lines.extend(attention(note)),
         }
@@ -980,46 +977,40 @@ fn card(
 
     lines.push(Line::new());
     let named = |name: &str, what: String| {
-        vec![(Paint::Side, format!("  {name:<8} ")), (Paint::Text, what)]
+        vec![(Paint::Side, format!("  {name:<9}  ")), (Paint::Text, what)]
     };
-    lines.push(named("Open", format!("{}/sessions", end.url)));
-    if let Some(username) = end.username {
-        lines.push(named("Username", username.into()));
+    let mut dashboard = named("Dashboard", format!("{}/sessions", end.url));
+    if is_open {
+        dashboard.push((Paint::Side, "  (opened in browser)".into()));
     }
+    lines.push(dashboard);
+    lines.push(named("MCP", format!("{}/mcp", end.url)));
     if let Some(word) = word {
         lines.push(named("Search", format!("tapekeep search {word}")));
     }
+    lines.push(Line::new());
     let mut paragraph = |paint: Paint, text: &str| {
         for mut line in wrap((paint, String::new()), text, columns) {
             line.iter_mut().for_each(|part| part.0 = paint);
             lines.push(line);
         }
     };
-    if is_open {
-        paragraph(Paint::Side, "The page is open in your browser.");
-    }
-    paragraph(Paint::Text, "");
-    if end.is_background {
+    if end.recorder.is_in_background() {
         paragraph(
             Paint::Text,
-            "New sessions are recorded in the background. You can close this window.",
+            "Recording in the background. You can close this terminal.",
         );
-        paragraph(Paint::Side, "To stop it: tapekeep down");
-    } else if end.collected.is_none() {
+        paragraph(Paint::Side, "Stop anytime: tapekeep down");
+        if end.recorder.pid().is_some() {
+            paragraph(Paint::Side, "After a restart of this computer: tapekeep up");
+        }
+    } else if end.recorder == Recorder::Elsewhere {
         paragraph(
             Paint::Text,
-            "It keeps recording when you close this window.",
+            "Already recording in another session. You can close this terminal.",
         );
     } else if end.is_once {
-        paragraph(Paint::Side, "To record new sessions too: tapekeep up");
-    } else {
-        paragraph(
-            Paint::Text,
-            "New sessions are recorded as long as this window is open. Ctrl+C stops it.",
-        );
-        if !cfg!(windows) {
-            paragraph(Paint::Side, "Without a window: tapekeep up --background");
-        }
+        paragraph(Paint::Side, "Keep recording live: tapekeep up");
     }
     lines
 }
@@ -1114,12 +1105,39 @@ mod tests {
     #[test]
     fn a_long_list_of_tools_ends_with_the_number_of_the_others() {
         let found: Vec<_> = (0..9)
-            .map(|n| (format!("Tool {n}"), "1 database".to_string()))
+            .map(|n| (format!("Tool {n}"), "1".to_string(), "database".to_string()))
             .collect();
-        let lines = text(&found_lines(SYMBOLS, &found, 4));
+        let lines = text(&found_lines(&found, 4));
         assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "  Found on this computer");
+        assert_eq!(lines[1], "    Tool 0  1 database");
         assert_eq!(lines[4], "    and 6 more");
-        assert_eq!(found_lines(SYMBOLS, &found, 9).len(), 10);
+        assert_eq!(found_lines(&found, 9).len(), 10);
+    }
+
+    #[test]
+    fn found_lines_right_aligns_counts() {
+        let found = vec![
+            (
+                "Antigravity".to_string(),
+                "830".to_string(),
+                "logs".to_string(),
+            ),
+            (
+                "Cursor".to_string(),
+                "1".to_string(),
+                "database".to_string(),
+            ),
+        ];
+        let lines = text(&found_lines(&found, 10));
+        assert_eq!(
+            lines,
+            [
+                "  Found on this computer",
+                "    Antigravity  830 logs",
+                "    Cursor         1 database",
+            ]
+        );
     }
 
     #[test]
@@ -1225,9 +1243,7 @@ mod tests {
         let said = facts.sentences(&HashSet::new());
         assert_eq!(
             said,
-            [
-                "2 texts that look like passwords or keys stood readable in 2 of your session logs. They are masked in the archive."
-            ]
+            ["2 secrets masked across 2 logs (originals untouched)"]
         );
     }
 
@@ -1274,9 +1290,101 @@ mod tests {
             of_log.insert(session.into());
         }
         let said = |unread: &[&str]| facts.sentences(&unread.iter().copied().collect());
-        assert!(said(&[])[0].starts_with("3 sessions were due to be deleted by Claude Code"));
-        assert!(said(&["b"])[0].starts_with("1 session was due"));
-        assert!(said(&["b"])[0].ends_with("It is kept now."));
+        assert!(said(&[])[0].starts_with("3 Claude Code sessions due to expire"));
+        assert!(said(&["b"])[0].starts_with("1 Claude Code session due to expire"));
+        assert!(said(&["b"])[0].ends_with("is now kept"));
         assert!(said(&["a", "b"]).is_empty());
+    }
+
+    #[test]
+    fn card_skips_blank_note_lines_and_shows_dashboard_and_mcp() {
+        let mut facts = Facts::default();
+        facts.sessions.extend(["s1".into(), "s2".into()]);
+        facts.tools.extend(["Antigravity", "Codex CLI"]);
+        let show = Show {
+            is_first: true,
+            is_resumed: false,
+            last_start: None,
+            facts: Mutex::default(),
+            to_open: Mutex::new(None),
+            opening: Mutex::new(None),
+        };
+        let collected = Collected {
+            logs: 2,
+            events: 4,
+            uploads: 1,
+            waiting: 2,
+            errors: Vec::new(),
+            closed: Vec::new(),
+            without_folder: Default::default(),
+        };
+        let queue = QueueStatus::default();
+        let http = Client::new();
+        let end = Finished {
+            collected: Some(&collected),
+            queue: &queue,
+            notes: vec![
+                "\nUnwatched Claude Code profiles: ~/.claude-3, ~/.claude-acc1\n  Add with: tapekeep harnesses add claude-code ~/.claude-3 ~/.claude-acc1".into(),
+            ],
+            http: &http,
+            url: "http://127.0.0.1:7620",
+            read_token: None,
+            recorder: Recorder::Detached(7),
+            is_once: false,
+        };
+        let lines = text(&card(
+            SYMBOLS,
+            80,
+            &show,
+            &facts,
+            &end,
+            true,
+            FromArchive {
+                word: Some("rewriting".into()),
+                new: None,
+            },
+        ));
+        assert!(
+            !lines.iter().any(|l| l.trim() == "!"),
+            "blank note line must not render stray '!': {lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("2 sessions archived across 2 tools")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l
+                    .contains("Dashboard  http://127.0.0.1:7620/sessions  (opened in browser)")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("MCP        http://127.0.0.1:7620/mcp")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Search     tapekeep search rewriting")),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("Username")),
+            "footer should not repeat Username: {lines:#?}"
+        );
+        let last = lines.iter().rev().take(3).rev().map(String::as_str);
+        assert_eq!(
+            last.collect::<Vec<_>>(),
+            [
+                "  Recording in the background. You can close this terminal.",
+                "  Stop anytime: tapekeep down",
+                "  After a restart of this computer: tapekeep up",
+            ]
+        );
     }
 }

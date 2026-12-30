@@ -1049,7 +1049,7 @@ pub fn format_audit_report(r: &AuditReport) -> String {
     }
     out.push_str(&format!(
         "\nNext step: run `{}` for a solo local vault at http://127.0.0.1:7620/sessions,\n",
-        crate::UP_CMD
+        crate::local_server::UP
     ));
     out.push_str("`tapekeep connect` for a shared team server, or `tapekeep audit --share` for a shareable card.\n");
     // why: tool names, errors and paths come from the logs

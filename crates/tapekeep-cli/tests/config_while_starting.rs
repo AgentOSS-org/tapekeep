@@ -23,6 +23,7 @@ mod config_while_starting {
         fn drop(&mut self) {
             let _ = self.program.kill();
             let _ = self.program.wait();
+            let _ = tapekeep(&self.home, &["down"]).output();
             for file in fs::read_dir(&self.home).unwrap().flatten() {
                 // why: the stand-in for tapekeepd ends when its file is gone
                 if file.file_name().to_string_lossy().starts_with("serving-") {
@@ -50,6 +51,17 @@ mod config_while_starting {
             read("out.txt") + &read("said.txt")
         }
 
+        fn ends_well(&mut self) -> bool {
+            let end = Instant::now() + LIMIT;
+            loop {
+                match self.program.try_wait().unwrap() {
+                    Some(done) => return done.success(),
+                    None if Instant::now() > end => return false,
+                    None => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        }
+
         fn says(&mut self, text: &str) -> bool {
             let end = Instant::now() + LIMIT;
             while !self.said().contains(text) {
@@ -69,13 +81,19 @@ mod config_while_starting {
             .current_dir(home)
             .env_clear()
             .env("HOME", home)
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
             .stdin(Stdio::null());
         command
     }
 
     fn new_home() -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
+        // why: a real service manager would start services for the person who runs the tests
+        for name in ["systemctl", "launchctl"] {
+            let stub = home.path().join(name);
+            fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let made = tapekeep(home.path(), &["init", "--all-repos"]).output();
         assert!(made.unwrap().status.success());
         home
@@ -120,12 +138,12 @@ mod config_while_starting {
         fs::remove_file(&pipe).unwrap();
         drop(gate);
 
-        if pipe.ends_with("traceignore") {
+        if args[0] == "up" {
+            assert!(running.ends_well(), "{}", running.said());
+            assert!(running.said().contains("Recording: in the background"));
+        } else {
             let is_read = running.says("(1 custom harness dir(s), 1 workspace root(s))");
             assert!(is_read, "{}", running.said());
-        } else {
-            let is_ready = running.says("Watching");
-            assert!(is_ready, "{}", running.said());
         }
         let config = fs::read_to_string(home.join(".config/tapekeep/config.toml")).unwrap();
         for folder in ["work", "project"] {
@@ -141,7 +159,7 @@ mod config_while_starting {
     }
 
     #[test]
-    fn up_reads_it_after_the_first_import() {
+    fn up_keeps_it_during_the_first_import() {
         let home = new_home();
         with_up(home.path(), |up| {
             reads_a_folder_added_at(home.path(), ".config/tapekeep/traceignore", up);
@@ -160,17 +178,22 @@ mod config_while_starting {
     fn a_start_without_a_change_reloads_nothing() {
         let home = new_home();
         let home = home.path();
-        let quiet = |args: &[&str]| {
-            let mut running = Running::start(home, args);
+        let mut watch = Running::start(home, &["watch"]);
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(watch.program.try_wait().unwrap().is_none());
+        assert!(!watch.said().contains("reloaded"), "{}", watch.said());
+        drop(watch);
+        with_up(home, |up| {
+            let mut up = Running::start(home, up);
+            assert!(up.ends_well(), "{}", up.said());
             std::thread::sleep(Duration::from_secs(4));
-            assert!(running.program.try_wait().unwrap().is_none());
-            assert!(!running.said().contains("reloaded"), "{}", running.said());
-        };
-        quiet(&["watch"]);
-        with_up(home, quiet);
-        let out = fs::read_to_string(home.join("out.txt")).unwrap();
-        assert!(out.contains("Watching"), "{out}");
+            let state = home.join(".local/state/tapekeep");
+            assert!(state.join("watcher.pid").exists());
+            let log = fs::read_to_string(state.join("watcher.log")).unwrap();
+            assert!(!log.contains("reloaded"), "{log}");
+        });
     }
+
     #[test]
     fn programs_that_save_at_the_same_time_keep_each_others_changes() {
         let home = new_home();

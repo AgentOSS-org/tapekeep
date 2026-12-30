@@ -4,7 +4,8 @@ mod uninstall_ownership {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
 
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
@@ -189,6 +190,45 @@ mod uninstall_ownership {
             assert!(!home.path(gone).exists(), "{gone} is still there");
         }
         assert!(home.path("service-calls").is_file());
+    }
+
+    #[test]
+    fn stops_what_records_in_the_background_first() {
+        let home = Home::new();
+        let bin = home.install();
+        let tapekeep = |args: &[&str]| {
+            let mut command = Command::new(&bin);
+            command.args(args).env_clear();
+            command.env("HOME", home.path(""));
+            command.env("PATH", home.path("stubs"));
+            command
+        };
+        fs::remove_file(home.path(".config/tapekeep/config.toml")).unwrap();
+        let made = tapekeep(&["init", "--all-repos"]).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let mut watcher = tapekeep(&["watch", "--interval-secs", "1"])
+            .env("TAPEKEEP_STARTED_BY", "up")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = home.path(".local/state/tapekeep/watcher.pid");
+        let end = Instant::now() + Duration::from_secs(30);
+        while !pid.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let dry = home.uninstall(&bin, &["--dry-run"]);
+        assert!(dry.status.success() && watcher.try_wait().unwrap().is_none());
+        // why: `uninstall` waits for the process, and only this test can clear it away
+        let waits = std::thread::spawn(move || watcher.wait().unwrap());
+        let out = home.uninstall(&bin, &["--purge-data"]);
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            said.contains("Stopped recording in the background"),
+            "{said}"
+        );
+        assert!(waits.join().unwrap().success());
+        assert!(!bin.exists() && !home.path(".local/state/tapekeep").exists());
     }
 
     #[test]
