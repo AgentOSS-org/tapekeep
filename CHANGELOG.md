@@ -6,6 +6,8 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-12-30
+
 ### Changed
 
 - `tapekeep --help` now groups subcommands into four sections (Quick Start, Search & Export, Collect & Connect, and Manage & Diagnostics) for faster scanning.
