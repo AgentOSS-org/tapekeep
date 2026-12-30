@@ -570,8 +570,11 @@ enum HarnessesAction {
             help = "Harness slug (claude-code, codex, cursor, copilot, gemini-cli, opencode, cline, pi, amp, goose, grok, antigravity)"
         )]
         harness: Option<String>,
-        #[arg(help = "Directory path to add (e.g. ~/claude-work)")]
-        path: Option<PathBuf>,
+        #[arg(
+            value_name = "PATH",
+            help = "Directory path(s) to add (e.g. ~/claude-work)"
+        )]
+        paths: Vec<PathBuf>,
     },
     #[command(about = "Remove a custom harness directory from config.toml")]
     Remove {
@@ -930,7 +933,7 @@ fn claude_folders_not_read(
 
 fn print_claude_folders(not_read: &[PathBuf]) {
     if let Some(hint) = claude_folders_hint(not_read) {
-        let _ = writeln!(io::stdout(), "{hint}");
+        let _ = writeln!(io::stdout(), "\n{hint}");
     }
 }
 
@@ -943,31 +946,42 @@ fn claude_folders_hint(folders: &[PathBuf]) -> Option<String> {
     let is_printable = |(name, _): &(String, _)| !name.contains(char::is_control);
     let shown = folders.iter().map(|folder| (name(folder), folder));
     let (names, folders): (Vec<_>, Vec<_>) = shown.filter(is_printable).unzip();
-    let (last, others) = names.split_last()?;
-    let (who, them) = match others {
-        [] => (format!("{last} holds"), "it"),
-        _ => (format!("{} and {last} hold", others.join(", ")), "them"),
+    if names.is_empty() {
+        return None;
+    }
+    let label = if names.len() == 1 {
+        "Unwatched Claude Code profile"
+    } else {
+        "Unwatched Claude Code profiles"
     };
-    let commands = names.iter().zip(folders).map(|(name, folder)| {
-        let is_plain = name[2..]
+    let is_plain_home = |name: &str| {
+        name[2..]
             .chars()
-            .all(|c| c.is_alphanumeric() || "._-".contains(c));
-        match is_plain {
-            true => format!("tapekeep harnesses add claude-code {name}"),
-            false => quoting::command(&[
-                "tapekeep",
-                "harnesses",
-                "add",
-                "claude-code",
-                &folder.to_string_lossy(),
-            ]),
-        }
-    });
-    let start = format!("  to add {them}: ");
-    let between = format!("\n{}", " ".repeat(start.len()));
-    let commands = commands.collect::<Vec<_>>().join(&between);
+            .all(|c| c.is_alphanumeric() || "._-".contains(c))
+    };
+    let all_plain = names.iter().all(|name| is_plain_home(name));
+    let command = if cfg!(windows) && !all_plain {
+        let full: Vec<_> = folders.iter().map(|f| f.to_string_lossy()).collect();
+        let mut words = vec!["tapekeep", "harnesses", "add", "claude-code"];
+        words.extend(full.iter().map(|s| s.as_ref()));
+        quoting::command(&words)
+    } else {
+        let args: Vec<String> = names
+            .iter()
+            .zip(folders)
+            .map(|(name, folder)| {
+                if is_plain_home(name) {
+                    name.clone()
+                } else {
+                    quoting::command(&[&folder.to_string_lossy()])
+                }
+            })
+            .collect();
+        format!("tapekeep harnesses add claude-code {}", args.join(" "))
+    };
     Some(format!(
-        "\nNot read: {who} Claude Code chats too.\n{start}{commands}"
+        "{label}: {}\n  Add with: {command}",
+        names.join(", "),
     ))
 }
 
@@ -1811,8 +1825,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 }
                 Ok(())
             }
-            HarnessesAction::Add { harness, path } => match (harness, path) {
-                (Some(h_raw), Some(p_raw)) => {
+            HarnessesAction::Add { harness, paths } => match (harness, paths.is_empty()) {
+                (Some(h_raw), false) => {
                     let kind = parse_harness_kind_alias(&h_raw).ok_or_else(|| {
                         CliError::new(
                             E_USAGE,
@@ -1822,14 +1836,18 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     })?;
                     let before = load_config(&config_dir).map_err(map_anyhow_error)?;
                     let mut cfg = before.clone();
-                    let expanded = full_path(&p_raw.to_string_lossy());
-                    let added = add_harness_path_to_config(&mut cfg, kind, &expanded);
+                    let mut entries = Vec::with_capacity(paths.len());
+                    for p_raw in &paths {
+                        let expanded = full_path(&p_raw.to_string_lossy());
+                        let added = add_harness_path_to_config(&mut cfg, kind, &expanded);
+                        let (files_found, bytes_found) = probe_single_harness_dir(kind, &expanded);
+                        entries.push((expanded, added, files_found, bytes_found));
+                    }
                     let saved = save_changes(&config_dir, &before, &cfg, Server::AsSaved)?.path;
-                    let (files_found, bytes_found) = probe_single_harness_dir(kind, &expanded);
                     if json_mode {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
+                        let payload = if entries.len() == 1 {
+                            let (expanded, added, files_found, bytes_found) = &entries[0];
+                            serde_json::json!({
                                 "harness": kind.as_str(),
                                 "path": expanded,
                                 "added": added,
@@ -1837,31 +1855,61 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                                 "files_found": files_found,
                                 "bytes_found": bytes_found,
                                 "config_path": saved,
-                            }))
-                            .unwrap_or_default()
+                            })
+                        } else {
+                            let added_count =
+                                entries.iter().filter(|(_, added, _, _)| *added).count();
+                            let items: Vec<_> = entries
+                                .iter()
+                                .map(|(expanded, added, files_found, bytes_found)| {
+                                    serde_json::json!({
+                                        "path": expanded,
+                                        "added": added,
+                                        "exists": expanded.exists(),
+                                        "files_found": files_found,
+                                        "bytes_found": bytes_found,
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({
+                                "harness": kind.as_str(),
+                                "added_count": added_count,
+                                "entries": items,
+                                "config_path": saved,
+                            })
+                        };
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).unwrap_or_default()
                         );
                     } else {
-                        let verb = if added { "Saved" } else { "Already configured" };
-                        println!(
-                            "{verb} {} under {} ({} file(s), {} bytes).",
-                            expanded.display(),
-                            kind.as_str(),
-                            files_found,
-                            bytes_found
-                        );
-                        if !expanded.exists() {
-                            println!("{}", not_there_yet(&expanded));
+                        for (expanded, added, files_found, bytes_found) in &entries {
+                            let verb = if *added {
+                                "Saved"
+                            } else {
+                                "Already configured"
+                            };
+                            println!(
+                                "{verb} {} under {} ({} file(s), {} bytes).",
+                                expanded.display(),
+                                kind.as_str(),
+                                files_found,
+                                bytes_found
+                            );
+                            if !expanded.exists() {
+                                println!("{}", not_there_yet(expanded));
+                            }
                         }
                         println!("Config updated at {}. {WHEN_IT_IS_READ}", saved.display());
                     }
                     Ok(())
                 }
-                (Some(_), None) | (None, Some(_)) => Err(CliError::new(
+                (Some(_), true) | (None, false) => Err(CliError::new(
                     E_USAGE,
-                    "pass both <harness> and <path>, or omit both for the interactive wizard",
+                    "pass both <harness> and at least one <path>, or omit both for the interactive wizard",
                     "Example: `tapekeep harnesses add claude-code ~/claude-work` or `tapekeep harnesses add`.",
                 )),
-                (None, None) => {
+                (None, true) => {
                     let mut cfg = load_config(&config_dir).map_err(map_anyhow_error)?;
                     let dcfg = build_discovery_config(
                         &cfg.workspace_roots,
@@ -3779,7 +3827,6 @@ async fn run_legacy_commands(
                     http: &http,
                     url: &local_url,
                     read_token: cfg.read_token.as_deref(),
-                    username: new_handle.as_deref(),
                     is_background: watcher_service.as_ref().is_some_and(|s| s.enabled),
                     is_once: once || background,
                 })
@@ -5704,7 +5751,7 @@ fn create_local_archive(
     }
     // why: nothing can show this password again, so it comes before the archive counts as created
     if has_own {
-        println!("Your sign-in: {handle}, with the password you chose.\n");
+        println!("  Saved login for {handle}.\n");
     } else {
         let reset = quoting::command(&[
             &daemon_bin.to_string_lossy(),
@@ -5723,10 +5770,10 @@ fn create_local_archive(
                 "reset_command": reset,
             }));
         } else {
-            println!("Sign-in for the web app (save it now, it is shown only once):");
-            println!("  handle   : {handle}");
-            println!("  password : {password}");
-            println!("  (Reset anytime via: {reset})\n");
+            println!("  Local dashboard login (shown once, save it now):");
+            println!("    handle   : {handle}");
+            println!("    password : {password}");
+            println!("    (Reset anytime via: {reset})\n");
         }
     }
     fs::rename(&unfinished, db_path)?;

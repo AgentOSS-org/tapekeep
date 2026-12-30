@@ -13,7 +13,7 @@ pub(crate) enum Choice {
 }
 
 const UNCLEAR: &str =
-    "  One of the keys cannot be part of a password, such as Tab or an arrow. Once more, please.";
+    "    One of the keys cannot be used in a password (such as Tab or an arrow). Try again.";
 
 pub(crate) fn choose(suggested: &str, is_typed: bool) -> io::Result<Choice> {
     let Ok(mut keyboard) = Keyboard::open() else {
@@ -29,10 +29,7 @@ fn ask(
     out: &mut impl Write,
     mut read: impl FnMut(bool) -> io::Result<Typed>,
 ) -> io::Result<Choice> {
-    writeln!(
-        out,
-        "\n  Choose your sign-in for the web page on this computer."
-    )?;
+    writeln!(out, "\n  Local dashboard login")?;
     let handle = match is_typed {
         true => suggested.to_string(),
         false => match ask_name(suggested, out, &mut read)? {
@@ -43,7 +40,7 @@ fn ask(
     loop {
         write!(
             out,
-            "  Password, {MIN_PASSWORD_BYTES} characters or more, hidden (Enter makes one for you): "
+            "    Password ({MIN_PASSWORD_BYTES}+ chars, hidden; Enter to generate): "
         )?;
         out.flush()?;
         let password = match read(true)? {
@@ -60,10 +57,13 @@ fn ask(
             Typed::Stop => return Ok(Choice::Stopped),
         };
         if password.len() < MIN_PASSWORD_BYTES {
-            writeln!(out, "  That one is too short.")?;
+            writeln!(
+                out,
+                "    Password is too short (minimum {MIN_PASSWORD_BYTES} characters)."
+            )?;
             continue;
         }
-        write!(out, "  The same password again: ")?;
+        write!(out, "    Confirm password: ")?;
         out.flush()?;
         match read(true)? {
             Typed::Line(again) if again == password => {
@@ -72,7 +72,7 @@ fn ask(
             Typed::Stop => return Ok(Choice::Stopped),
             Typed::Unclear => writeln!(out, "{UNCLEAR}")?,
             Typed::Line(_) | Typed::Nothing => {
-                writeln!(out, "  The two are not the same. Once more, please.")?;
+                writeln!(out, "    Passwords do not match. Try again.")?;
             }
         }
     }
@@ -84,14 +84,14 @@ fn ask_name(
     read: &mut impl FnMut(bool) -> io::Result<Typed>,
 ) -> io::Result<Result<String, Choice>> {
     loop {
-        write!(out, "  Username [{suggested}]: ")?;
+        write!(out, "    Username [{suggested}]: ")?;
         out.flush()?;
         let typed = match read(false)? {
             Typed::Line(typed) => typed.trim().to_ascii_lowercase(),
             // why: no name has a space, so it gets the line about what a name can have
             Typed::Unclear => " ".into(),
             Typed::Nothing => {
-                writeln!(out, "\nNo answer, so Tapekeep chooses for you.")?;
+                writeln!(out, "\n  No answer; Tapekeep will choose for you.")?;
                 return Ok(Err(Choice::NobodyThere));
             }
             Typed::Stop => return Ok(Err(Choice::Stopped)),
@@ -105,7 +105,7 @@ fn ask_name(
         }
         writeln!(
             out,
-            "  Use 2 to 32 of these: a to z, 0 to 9, dot, underscore and dash, but no dash first."
+            "    Use 2 to 32 characters: a-z, 0-9, '.', '_', or '-' (cannot start with '-')."
         )?;
     }
 }

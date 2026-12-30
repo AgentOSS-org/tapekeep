@@ -6,6 +6,15 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Tightened `tapekeep up` first-run output: aligned harness counts and login prompts, shortened summary lines, added the `MCP` endpoint next to `Dashboard` and `Search`, and removed redundant username output.
+- `tapekeep harnesses add <harness> <path>...` now accepts multiple folders in one command, so unwatched Claude Code profiles are printed as a single copy-pasteable line.
+
+### Fixed
+
+- Fixed a stray blank `! ` warning line in `tapekeep up` when a multi-line notice contained a leading blank line, and aligned the saved-login confirmation with the rest of the card.
+
 ## [1.0.6] - 2026-12-30
 
 If you run a team server or upgrade from an earlier version, please update.

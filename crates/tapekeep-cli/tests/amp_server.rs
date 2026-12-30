@@ -238,7 +238,7 @@ mod amp_server {
         home.server_has(std::slice::from_ref(&chat));
         let said = home.run(&["watch", "--once", "--all-repos"]);
         assert!(
-            said.contains("1 message may still be being written"),
+            said.contains("1 active message still being written"),
             "{said}"
         );
         home.calls();
