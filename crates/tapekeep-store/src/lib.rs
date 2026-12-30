@@ -127,7 +127,60 @@ fn session_rows_sql(page: &str, readable: impl Fn(&str) -> String) -> String {
 const PARENT_OF_S: &str = "p.session_uid = s.parent_session_uid
     AND p.team_id = s.team_id AND p.actor_handle = s.actor_handle";
 
-const NOT_READABLE: &str = "session is outside your team, private to another user, or in a repository this token may not read";
+// why: a session that is hidden from somebody must look exactly like one that does not exist
+fn no_such_session(uid: &str) -> StoreError {
+    StoreError::NotFound(format!("session '{uid}'"))
+}
+
+// why: `tapekeep` makes its key from the events alone, so a newer session title under the same key is no other upload
+fn upload_sha256(batch: &BatchEnvelope) -> Result<Vec<u8>, StoreError> {
+    let json = |e: serde_json::Error| SchemaError::InvalidBatch(e.to_string());
+    if batch.events.is_empty() {
+        return Ok(sha256_bytes(&serde_json::to_vec(batch).map_err(json)?).to_vec());
+    }
+    let mut events = Vec::with_capacity(batch.events.len());
+    for event in &batch.events {
+        events.push(sha256_bytes(&serde_json::to_vec(event).map_err(json)?));
+    }
+    events.sort_unstable();
+    events.dedup();
+    Ok(sha256_bytes(&events.concat()).to_vec())
+}
+
+// why: uploads from before this check have no hash, and a repeat of one is still only a repeat
+fn check_same_upload(key: &str, before: Option<&[u8]>, now: &[u8]) -> Result<(), StoreError> {
+    if before.is_none_or(|before| before == now) {
+        return Ok(());
+    }
+    Err(StoreError::Conflict(format!(
+        "the Idempotency-Key '{key}' was used before for an upload with other content"
+    )))
+}
+
+fn private_search_audit(
+    caller: &CallerContext,
+    filter: &SessionFilter,
+    found: &[SessionSummary],
+) -> Option<NewAuditEntry> {
+    filter.query.as_deref().filter(|q| !q.trim().is_empty())?;
+    let private: Vec<&SessionSummary> = found
+        .iter()
+        .filter(|s| s.visibility == Visibility::Private && s.actor_handle != caller.actor_handle)
+        .collect();
+    let owners: std::collections::BTreeSet<&str> =
+        private.iter().map(|s| s.actor_handle.as_str()).collect();
+    let sessions: Vec<&str> = private.iter().map(|s| s.session_uid.as_str()).collect();
+    (!sessions.is_empty()).then(|| NewAuditEntry {
+        actor_type: caller.actor_type.clone(),
+        actor_id: caller.actor_id.clone(),
+        actor_handle: caller.actor_handle.clone(),
+        action: "session.audit_search_private".into(),
+        target_type: Some("search".into()),
+        target_id: None,
+        outcome: "allow".into(),
+        detail_json: serde_json::json!({ "owners": owners, "sessions": sessions }).to_string(),
+    })
+}
 
 fn without_canaries(batch: &BatchEnvelope) -> Result<(Cow<'_, BatchEnvelope>, u64), StoreError> {
     match tapekeep_redact::hide_canaries(batch) {
@@ -1000,6 +1053,12 @@ pub struct NewTokenParams<'a> {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct StoppedToken {
+    pub token_id: String,
+    pub actor_handle: String,
+}
+
 #[async_trait]
 pub trait ArchiveStore: Send + Sync {
     async fn ensure_team(
@@ -1080,6 +1139,12 @@ pub trait ArchiveStore: Send + Sync {
         &self,
         token_hash: &[u8],
     ) -> Result<Option<CallerContext>, StoreError>;
+
+    // why: the audit log names the person behind a token that stopped working
+    async fn find_stopped_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<StoppedToken>, StoreError>;
 
     async fn revoke_token(&self, token_id: &str, actor: &CallerContext) -> Result<(), StoreError>;
 

@@ -6,6 +6,82 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-30
+
+If you run a team server or upgrade from an earlier version, please update.
+
+### New
+
+- Claude Code and other MCP clients can connect to `/mcp` with a browser sign-in instead of a pasted token: `claude mcp add --transport http tapekeep http://127.0.0.1:7620/mcp`. You sign in on a Tapekeep page and approve the app. It gets its own `mcp_read` token, which an owner or admin can revoke. The audit log records it as `oauth.token_issued`.
+
+### Privacy
+
+- On Unix, `tapekeep export --out`, `tapekeepd doctor --out` and local status files are written owner-only (`0600`), and `tapekeepd backup --help` notes that backups contain operator password hashes and token hashes.
+- More ways to write a secret are hidden: `--token X`, `--secret X`, `docker login -p`, `redis-cli -a`, `http -a`, `DB_PASS`, `MYSQL_PWD`, `pass` and `pwd` in JSON, any `Authorization` value, `PRIVATE-TOKEN`, `X-Vault-Token` and other `*-Token` or `*-Secret` headers, tokens and unescaped passwords in URLs, `.netrc`, Azure `AccountKey`, YAML blocks, SQL passwords, age keys, Telegram bot tokens, `otpauth://` links and some passwords and keys under 8 characters. Working folders such as `PWD=/home/me` and placeholders such as `--token <TOKEN>` stay readable. Chats that are already in the archive stay as they are.
+- An unknown name in `redact.toml`, such as `[[custom_rule]]` for `[[custom_rules]]`, or an empty `pattern` stops with an error. Before, the rule was silently left out.
+- A `.traceignore` rule with an accent matches a folder however its name stores the accent.
+- `tapekeep up` keeps the repositories you chose with `tapekeep init --allow-repo`, imports only those, and shows which ones it collects. Before, it switched your saved choice to all repositories without saying so. If you ran `up` with a list before, run `tapekeep init --allow-repo` with your repositories once more. What is already in the archive stays there. Without a list, `up` still imports everything.
+
+### Security
+
+- A bare or made-up `[REDACTED:` marker in session text no longer causes secret redaction to skip secrets after it. Only a closed `[REDACTED:<rule_id>:<8 hex>]` marker matching a compiled rule is treated as already redacted (GHSA-vj6v-76rx-gf5h).
+- A team server checks the upload token before it unpacks or reads an upload. Before, requests with a made-up token could fill its disk and use over 1 GB of memory. It now notes refused tokens in the audit log at most once a minute for each address, and at most 20 times a minute in total. An `Idempotency-Key` may have at most 200 printable ASCII characters.
+- Wrong passwords tried by others no longer lock you out at an address you signed in from in the last 30 days, as long as the server has not restarted since. `tapekeepd reset-password` now also ends a lock at once, while the server is running.
+- The server refuses sign-in, sign-out and token changes that another website, or another port of the same computer, sends through your browser. Behind a reverse proxy that changes the `Host` header, set `--public-url` to the address people open.
+- `tapekeepd serve` marks the sign-in cookie `Secure` when `--public-url` starts with `https://`, also without `--secure-cookies`.
+- `tapekeepd serve` refuses to start when an entry in `--trusted-proxies` is no IP address or range, such as `localhost` or `10.0.0.0/99`. Before, it ignored the entry, and everybody behind that proxy shared one sign-in limit.
+- A session that you may not see is answered with 404, exactly like one that does not exist. Before, the 403 showed that it exists.
+- When an owner or auditor finds other people's private sessions with a search, the audit log says which ones (`session.audit_search_private`). The words of the search are not logged.
+- `tapekeepd init --help` and `reset-password --help` no longer show a password that is set in the environment.
+- The limit of 16,000 tokens for an MCP answer also holds for Chinese, Japanese, emoji and other text outside ASCII, which now counts as one token per character. Such answers hold up to four times less text than before.
+- Text from a saved chat can no longer send escape codes to your terminal through `search`, `show`, `failures`, `stats`, `audit`, `preview`, `status` or an error message, also when the output goes through a pipe. `--json` still gives every character, escaped.
+
+### Changed
+
+- `tapekeepd token mint` and `tapekeepd user add` refuse a `--team` that does not exist and name the ones that do. Add `--create-team` to make a new one. Before, a typo made a team that nobody could open. If your team is not called `engineering`, scripts now need `--team`.
+- `has_error=false` in the API and in MCP lists only sessions without errors. Before, it did nothing.
+- `/v1/sessions` and `/v1/export` answer 400 when `limit`, `offset` or `has_error` cannot be read or is out of range. Before, `limit=abc` cut an export to 50 sessions without saying so. `/v1/sessions` takes at most `limit=5000`.
+- An `Idempotency-Key` that is used again with other events gets 409 `E_CONFLICT`. Before, the new events were dropped with 200. If only the session details differ, it still counts as a repeat, because `tapekeep` sends such repeats. The archive gets one new column when the new version first opens it.
+- `tapekeep login` asks the server about a new token before it replaces the saved one, and keeps the old one if the new one is refused. `--force` skips the question. If the server cannot be reached, the token is saved with a note.
+
+### Fixed
+
+- `tapekeep up` restarts its server when it finds another version of `tapekeepd` running, and says so. Before, the old server went on after an update, without the new version's fixes. If you started `tapekeepd` yourself, its options no longer apply after that.
+- A `redact.toml` that cannot be used stops with `E_INVALID_INPUT` and exit code 2, and the message names the file and the reason. Before, it could ask for a valid server URL.
+- After Ctrl+C, `tapekeep up` says that `tapekeep down` stops the server.
+- The page "This server does not know the app" names the command that helps in Claude Code, `claude mcp logout <name>`.
+- The MCP endpoint and `tapekeep mcp` take batches of up to 50 messages. The endpoint answers notifications with 202 and no body, and refuses messages without `"jsonrpc": "2.0"`.
+- `tapekeep login --json` and `tapekeep ingest --json` print JSON.
+- Unknown addresses, wrong HTTP methods and incomplete sign-in forms get the same JSON error as everything else.
+- `Authorization: bearer` works in any case, not only as `Bearer`.
+- A `.traceignore` over 64 KiB is reported as a rule file that is too large, not as a chat of 0 MB.
+- Repeated OpenTelemetry messages and reused tool-call IDs are indexed instead of rescanned linearly, keeping large sessions fast.
+- `tapekeepd restore` can be undone. Every restore keeps the archive it replaces in a new file, `<archive>.pre-restore-<time>.bak`, and never overwrites an earlier one. Before, restoring from that safety copy destroyed it.
+- The safety copy that `tapekeepd restore` makes also has the newest chats after a crash. If the copy cannot be made, nothing is restored.
+- `tapekeepd restore` refuses while a server runs on that archive, and a server that starts during a restore waits a moment or refuses. Before, chats uploaded afterwards were lost.
+- `tapekeepd restore` refuses an empty file, a database that is not a Tapekeep backup, and a backup from a newer Tapekeep. Before, it replaced the archive with them.
+- `tapekeepd backup` refuses to write over the archive itself. Before, this could damage the archive of a running server.
+- Opening an archive no longer makes a folder private that was there before. Only a folder that Tapekeep creates gets mode `0700`.
+- `tapekeepd compact` stops with an error when another program holds the archive, and shows how much space it really saved.
+- Switching OpenTelemetry receiver settings holds the waiting-message lock across the flush and swap, so messages arriving during a change cannot land on the wrong server.
+- `tapekeep uninstall` takes this install's `tapekeep` entry out of the config of every MCP client that `tapekeep mcp config --write` changed, and `--dry-run` lists it. Other entries and your later edits stay, and the backup from before Tapekeep is named.
+- `tapekeep up --background` and `tapekeep service install --enable` report `E_SERVICE_UNAVAILABLE` and exit with 1 if the background service cannot start. Before, it was `E_INVALID_INPUT` with exit code 2.
+- `tapekeep ingest` skips a JSON object without any message field, such as `{}`, and names its line. Skipped lines now end in `E_INVALID_INPUT` with exit code 2 and a hint about one JSON object per line, instead of `E_INTERNAL` with exit code 1.
+- `tapekeep ingest --help` shows an example line and points to the guide.
+- `tapekeep audit` leaves out the folders that a `.traceignore` excludes, like `preview` and `up` do, and says how many sessions it left out.
+- A small compressed OpenTelemetry request can no longer make Tapekeep use gigabytes of memory. A protobuf request with more than 100,000 records and attributes is refused with 413, and at most two large requests are decoded at once.
+- An OpenTelemetry request with a wrong gzip checksum is refused. Before, its content was stored.
+- An OpenTelemetry request with damaged chunked encoding gets a 400 at once. Before, it waited 10 seconds and closed without an answer.
+- `install.sh` says that a proxy, VPN or firewall may be the reason when a download is refused with 403, and where to download by hand. If a sign-in page comes back instead of a release file, it says so and no longer reports a wrong signature.
+- `tapekeep export --format chat-openai` and `chat-anthropic` keep the tool arguments, names and ids of sessions that came in through `tapekeep ingest`. Before, the arguments could become one line of text under `summary`.
+- `tapekeep up --once --json` and `tapekeep up --background --json` print one JSON object, also at the first start, where it holds the new password. `tapekeep up --json` alone stops with `E_INVALID_INPUT`, because it would never finish. Before, all of them printed text.
+- `tapekeep ingest --json` says when your repository list held everything back, with `E_INVALID_INPUT` and exit code 2. Before, it was `E_INTERNAL` with a hint about `tapekeep doctor`. Without `--json` the exit code is now 2 as well.
+- Shell completions for bash, zsh and fish know `amp` and `update`.
+
+### Thanks
+
+@Pierre-Gronau-ndaal reported the redaction placeholder bypass (GHSA-vj6v-76rx-gf5h) fixed in this release.
+
 ## [1.0.5] - 2026-12-28
 
 ### Privacy

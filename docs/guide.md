@@ -4,7 +4,7 @@
 
 ## Excluding sessions
 
-Run `tapekeep audit` to check local logs for possible secrets and expiring chats. This leaves the files in place and sends nothing to a server. On a fresh setup, `tapekeep up` starts importing existing sessions from all repositories.
+Run `tapekeep audit` to check local logs for possible secrets and expiring chats. This leaves the files in place and sends nothing to a server. On a fresh setup, `tapekeep up` starts importing existing sessions from all repositories, unless you [choose repositories](#choose-repositories) first.
 
 ### Skip folders
 
@@ -21,7 +21,9 @@ secret
 
 ### Choose repositories
 
-Use `tapekeep init` to choose repositories for `tapekeep watch`. By default, `watch` skips untracked repositories and repositories outside your list. Use `--all-repos` to include all repositories. Folder exclusions still apply.
+Use `tapekeep init --allow-repo github.com/acme/api` to collect only the repositories you name. Repeat `--allow-repo` for each one. The list applies to `tapekeep up`, `tapekeep watch` and `tapekeep ingest`. Use `tapekeep init --all-repos` to include all repositories. Folder exclusions still apply.
+
+Without a list, `tapekeep up` collects every repository into the archive on this computer, and `tapekeep watch` collects none. `tapekeep up` shows which repositories it collects. A new list leaves existing archive entries in place.
 
 With a repository list, Tapekeep skips work outside repositories. The first time a session enters an unlisted repository, collection stops for the rest of the session because later replies could quote private material. Run `tapekeep status` to see the repository and the command to allow it and resume collection.
 
@@ -30,6 +32,8 @@ Tapekeep relies on logged working directories. A command such as `cat /other/rep
 ## Running locally
 
 Open the [console](http://127.0.0.1:7620/sessions) after starting `tapekeep up`. Recent sessions appear first while older ones load. Leave the terminal open while you work. **Ctrl+C** stops collection and preserves your archive. On Linux and macOS, `tapekeep up --background` runs the archive and collector as user services.
+
+For scripts, `tapekeep up --once --json` and `tapekeep up --background --json` print one JSON object. On the first start it holds the new password under `sign_in`, so keep that output private.
 
 For missing sessions, check `tapekeep status` for exclusions and run `tapekeep doctor` for diagnostics. If the shell cannot find `tapekeep` after installation, open a new terminal.
 
@@ -45,11 +49,27 @@ tapekeep export --format parquet --out ./traces.parquet
 
 You can search full prompts and replies. For tool output, search and Parquet include the first 512 characters for Claude Code and Codex and the first 2,048 for Cline. To see the rest, open the console or run `tapekeep show --raw`. JSONL and `raw-bundle` exports include the full saved output.
 
-Tapekeep redacts recognized secrets locally. Review exports before sharing. Prompts, paths, code and unrecognized credentials can still be private.
+Tapekeep redacts recognized secrets locally. On Unix, `tapekeep export --out` writes owner-only (`0600`) files. Review exports before sharing. Prompts, paths, code and unrecognized credentials can still be private.
 
 ### Connect an agent
 
-Follow the [agent guide](../AGENT_GUIDE.md) for setup. To start the MCP bridge over standard input and output, use your local token.
+For Claude Code, one command is enough while the archive is running:
+
+```sh
+claude mcp add --transport http --scope user tapekeep http://127.0.0.1:7620/mcp
+```
+
+`--scope user` makes it work in every folder. Without it, Claude Code saves the server only for the current folder.
+
+Then choose `tapekeep` under `/mcp` in Claude Code, or run `claude mcp login tapekeep`. Your browser opens a Tapekeep page. Sign in with your console username and password, check the app's name and select **Approve**. If the browser is already signed in to the console, you only approve.
+
+- **No token to paste:** Claude Code gets its own `mcp_read` token and keeps it. If you use several Claude setups, such as `claude-acc1` and `claude-acc2`, run the command in each. Each one gets its own token.
+- **Team server:** use its address, such as `https://tapekeep.example.com/mcp`. Start `tapekeepd serve` with the same address in `--public-url`.
+- **To end the access:** an owner or admin revokes the token in the console under Admin. The next request is refused. `claude mcp logout tapekeep` only makes Claude Code forget its token. The token stays valid on the server until it is revoked.
+- **Other clients:** any MCP client with Streamable HTTP and OAuth sign-in (PKCE with S256, dynamic registration) can connect the same way.
+- **"This server does not know the app":** registrations last 24 hours and end when the server restarts. Run `claude mcp logout tapekeep` and connect again. Tokens you already have keep working.
+
+Follow the [agent guide](../AGENT_GUIDE.md) for setup with a token. To start the MCP bridge over standard input and output, use your local token.
 
 ```sh
 tapekeep mcp --url http://127.0.0.1:7620 --token "$TAPEKEEP_TOKEN"
@@ -180,7 +200,7 @@ tapekeep ingest --flush < sessions.jsonl
 
 **Give each line a `timestamp` or an `id`.** Without either, each import stores the line again. When you import a growing file, Tapekeep compares all fields, ignoring field order and formatting. It preserves identical lines that occur twice in the same file.
 
-The maximum line size is 3 MiB. If a line cannot be read, the command reports its number and exits with an error.
+The maximum line size is 3 MiB. If a line cannot be read or holds no message, the command reports its number and exits with an error.
 
 ## Collect OpenTelemetry
 

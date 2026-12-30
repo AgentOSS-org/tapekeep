@@ -192,6 +192,44 @@ mod uninstall_ownership {
     }
 
     #[test]
+    fn takes_its_mcp_entries_out_of_the_clients_configs() {
+        let home = Home::new();
+        let bin = home.install();
+        let claude = home.write(".claude.json", "{\"theme\": \"dark\"}");
+        for client in ["claude-code", "codex"] {
+            let out = Command::new(&bin)
+                .args(["mcp", "config", "--client", client, "--write"])
+                .env_clear()
+                .env("HOME", home.path(""))
+                .env("CODEX_HOME", home.path("moved codex"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let codex = home.path("moved codex/config.toml");
+        let written = fs::read_to_string(&claude).unwrap();
+        assert!(written.contains("mcpServers") && codex.is_file());
+
+        // why: CODEX_HOME is no longer set here, so only the saved path leads to that file
+        let dry = home.uninstall(&bin, &["--purge-data", "--dry-run"]);
+        let said = String::from_utf8_lossy(&dry.stdout).into_owned();
+        for path in [&claude, &codex] {
+            let line = format!("in {}", path.display());
+            assert!(said.contains(&line), "{line}: {said}");
+        }
+        assert_eq!(fs::read_to_string(&claude).unwrap(), written);
+
+        let out = home.uninstall(&bin, &["--purge-data"]);
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{out:?}");
+        assert!(said.contains(".claude.json.before-tapekeep.bak"), "{said}");
+        let left = fs::read_to_string(&claude).unwrap();
+        assert!(left.contains("dark") && !left.contains("mcpServers"));
+        assert!(!codex.exists());
+        assert!(!home.path(".local/state/tapekeep").exists());
+    }
+
+    #[test]
     fn purge_names_what_could_not_be_deleted_and_can_be_repeated() {
         let home = Home::new();
         let bin = home.install();

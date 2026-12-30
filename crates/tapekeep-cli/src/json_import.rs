@@ -8,12 +8,19 @@ use anyhow::{Context, Result, bail};
 use tapekeep_harnesses::json_lines::{JsonLines, MAX_LINE_BYTES, OtlpMemory, Recall, SkippedLine};
 use tapekeep_redact::{REDACTOR_VERSION, Redactor};
 use tapekeep_schema::{
-    BatchEnvelope, EventRecord, HarnessKind, RedactionProof, SessionUpsert, WIRE_SCHEMA_VERSION,
-    derive_session_uid,
+    BatchEnvelope, E_INVALID_INPUT, EventRecord, HarnessKind, RedactionProof, SessionUpsert,
+    WIRE_SCHEMA_VERSION, derive_session_uid,
 };
 use tapekeep_spool::{ImportMemory, Queue};
 
+use crate::onboarding::CliError;
+use crate::tables::for_reader;
+
 const SKIPPED_LINES_SHOWN: usize = 5;
+const SKIPPED_LINES_IN_JSON: usize = 100;
+const ONE_PER_LINE: &str = "Write one JSON object per line, not one spread over several lines, each with a message such as {\"role\":\"user\",\"content\":\"Fix the parser\"}. `tapekeep ingest --help` shows an example.";
+
+const HOW_TO_ALLOW: &str = "Name every repo you want with `tapekeep init --allow-repo <github.com/owner/repo>`, or import all sessions of this input with `tapekeep ingest --all-repos`.";
 
 pub struct ImportTarget<'a> {
     pub namespace: &'a str,
@@ -128,7 +135,9 @@ impl ImportTarget<'_> {
         for row in memory.take_unreadable() {
             eprintln!(
                 "tapekeep: a note about the session {} cannot be read (import_memory in client.db, {} {}). The session goes on, but messages from before can be stored twice",
-                row.session_id, row.key, row.place
+                for_reader(&row.session_id),
+                for_reader(&row.key),
+                row.place
             );
         }
         let changes = memory.take_changes().into_iter().map(|told| ImportMemory {
@@ -217,15 +226,39 @@ impl ImportReport {
         }
     }
 
+    pub fn to_json(&self) -> serde_json::Value {
+        let skipped = self.skipped.iter().take(SKIPPED_LINES_IN_JSON);
+        serde_json::json!({
+            "queued_events": self.events,
+            "sessions": self.sessions,
+            "queued_uploads": self.chunks,
+            "imported_before": self.stored_before,
+            "repeated": self.repeated,
+            "held_back": self.held_back,
+            "in_logs": self.in_logs,
+            "not_messages": self.not_messages,
+            "without_time": self.untimed,
+            "skipped": self.skipped.len(),
+            "skipped_lines": skipped
+                .map(|s| serde_json::json!({ "line": s.line, "reason": s.reason }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
     pub fn fail_if_incomplete(&self) -> Result<()> {
         if !self.skipped.is_empty() {
-            bail!(
+            let message = format!(
                 "{} line(s) were not imported. Fix them and import the file again; lines with a time or an id are not stored twice",
                 self.skipped.len()
             );
+            return Err(CliError::new(E_INVALID_INPUT, message, ONE_PER_LINE).into());
         }
         if self.events == 0 && self.held_back > 0 {
-            bail!("nothing was imported");
+            let message = format!(
+                "nothing was imported: {} message(s) held back, because their session's `repo_slug` is missing or not on your repo allowlist",
+                self.held_back
+            );
+            return Err(CliError::new(E_INVALID_INPUT, message, HOW_TO_ALLOW).into());
         }
         Ok(())
     }

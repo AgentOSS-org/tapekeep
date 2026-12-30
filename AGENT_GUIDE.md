@@ -9,6 +9,7 @@ Use this guide when helping someone try Tapekeep, collect local sessions or trou
    Report counts and categories. Keep transcript text and secrets out of the response.
 3. Confirm which sessions the user wants to keep before starting `tapekeep up`.
    A fresh archive imports existing sessions. Review [exclusions](README.md#top-gotchas) first.
+   To keep only some repositories, run `tapekeep init --allow-repo <github.com/owner/repo>` first.
    The newest sessions load first. Older sessions continue loading in the background.
 4. Preview the MCP configuration for the user's client. Add `--write` only when ready to save it.
 
@@ -16,6 +17,17 @@ Use this guide when helping someone try Tapekeep, collect local sessions or trou
    tapekeep mcp config --client claude-code
    tapekeep mcp config --client claude-code --write
    ```
+
+   Claude Code can also connect over HTTP without a token in its configuration:
+
+   ```sh
+   claude mcp add --transport http --scope user tapekeep http://127.0.0.1:7620/mcp
+   claude mcp login tapekeep
+   ```
+
+   The second command opens the Tapekeep page in the browser. The user signs in and approves there.
+   Never ask for the password in the chat. With several Claude setups, such as `claude-acc1` and
+   `claude-acc2`, run both commands in each. On a team server, use its `https://.../mcp` address.
 
    Supported clients include `claude-code`, `codex`, `cursor`, `opencode`,
    `gemini-cli` and `antigravity`.
@@ -49,10 +61,13 @@ a proxy, `/metrics` needs an admin token.
 In `--json` mode, errors print `{"error":{"code":"E_...","message":"...","hint":"..."}}`
 to `stderr` and never corrupt `stdout`.
 
+`tapekeep up --json` needs `--once` or `--background` and prints one JSON object. On the first start,
+`sign_in` holds the new password, which is shown only once. Give it to the user and keep it out of logs.
+
 | Exit Code | Meaning | Common Codes and 1-Command Fixes |
 |---|---|---|
 | `0` | Success | Command completed cleanly. |
-| `1` | Runtime or server error | `E_INTERNAL`, `E_SERVER_UNREACHABLE`: run `tapekeep doctor` and verify `tapekeepd` `/readyz`. `E_DAMAGED_ENTRIES`: `tapekeep export` wrote the file, but some entries are damaged in the archive; the file names them. |
+| `1` | Runtime or server error | `E_INTERNAL`, `E_SERVER_UNREACHABLE`: run `tapekeep doctor` and verify `tapekeepd` `/readyz`. `E_SERVICE_UNAVAILABLE`: the background service cannot start here; keep `tapekeep up` open instead. `E_DAMAGED_ENTRIES`: `tapekeep export` wrote the file, but some entries are damaged in the archive; the file names them. |
 | `2` | Usage or validation error | `E_USAGE`, `E_INVALID_INPUT`, `E_PROTOCOL_MISMATCH`: upgrade matching `tapekeep` / `tapekeepd` major protocol version (`X-Tapekeep-Protocol: 1`). |
 | `3` | Auth or permission denied | Check local permissions. |
 | `4` | Resource not found | `E_NOT_FOUND`: run `tapekeep search --json` to list valid session UIDs. |
@@ -84,6 +99,8 @@ to `stderr` and never corrupt `stdout`.
   tapekeepd --db ./tapekeepd.db backup ./tapekeepd-backup.db
   tapekeepd --db ./tapekeepd.db restore ./tapekeepd-backup.db
   ```
+  Stop the server before a restore. The archive it replaces is kept as
+  `<db>.pre-restore-<time>.bak`; restore that file to undo it.
 - Update to the newest signed release and restart what was running (`--check`
   only looks; `--auto on|off` for the background service, off by default):
   ```sh
@@ -93,3 +110,5 @@ to `stderr` and never corrupt `stdout`.
   ```sh
   tapekeep uninstall
   ```
+  It also takes this install's `tapekeep` entry out of the MCP client configs
+  (`--dry-run` lists them) and leaves everything else in those files alone.

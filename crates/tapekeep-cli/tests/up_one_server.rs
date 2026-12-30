@@ -135,6 +135,11 @@ esac
             self.path(".local/state/tapekeep/local-archive.db.server")
         }
 
+        fn server_pid(&self) -> String {
+            let file = fs::read_to_string(self.server_file()).unwrap();
+            file.lines().next().unwrap().to_string()
+        }
+
         fn serve_by_hand(&self, port: u16) -> Child {
             Command::new(self.path("tapekeepd"))
                 .arg("--db")
@@ -308,6 +313,44 @@ esac
     }
 
     #[test]
+    fn json_stays_one_object_when_the_server_moves_or_is_replaced() {
+        let home = Home::new(2);
+        let (old, new) = (home.ports[0], home.ports[1]);
+        fs::write(home.path("tapekeepd"), format!("{DAEMON}# old\n")).unwrap();
+        home.up_on(old, &[]);
+        let up = |port: u16| -> serde_json::Value {
+            let out = home.up(&["--json", "--port", &port.to_string()]);
+            assert!(out.status.success(), "{}", text(&out));
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let moved = up(new);
+        assert_eq!(
+            moved["server"]["moved_from"],
+            format!("http://127.0.0.1:{old}")
+        );
+        fs::write(home.path("tapekeepd"), DAEMON).unwrap();
+        let replaced = up(new);
+        assert_eq!(replaced["server"]["was_outdated"], true);
+        assert_eq!(up(new)["server"]["was_outdated"], false);
+    }
+
+    #[test]
+    fn json_of_a_background_start_is_one_object() {
+        let home = Home::new(1);
+        let port = home.ports[0].to_string();
+        let daemon = home.path("tapekeepd");
+        let daemon = daemon.to_str().unwrap();
+        let args = ["up", "--background", "--json", "--port", &port];
+        let out = home.run(&[&args[..], &["--tapekeepd", daemon]].concat());
+        assert!(out.status.success(), "{}", text(&out));
+        let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["completed"], true);
+        assert_eq!(answer["server"]["is_service"], true);
+        assert_eq!(answer["services"].as_array().unwrap().len(), 2);
+        assert!(answer["sign_in"]["password"].is_string(), "{answer}");
+    }
+
+    #[test]
     fn the_service_takes_over_from_a_plain_up() {
         let home = Home::new(1);
         let port = home.ports[0];
@@ -400,7 +443,7 @@ esac
                 "{}",
                 text(&refused)
             );
-            assert_eq!(home.serving(), []);
+            assert_eq!(home.serving(), [0_u16; 0]);
 
             let shown = home.up_on(new, &[]);
             assert!(!shown.contains("Moved"), "{shown}");
@@ -475,6 +518,113 @@ esac
         by_hand.wait().unwrap();
     }
 
+    const RESTARTED: &str = "Restarted tapekeepd to match this version of Tapekeep.";
+
+    #[test]
+    fn up_replaces_a_server_of_another_version() {
+        let without_hash = DAEMON.replace(", \"binary_sha256\": PROGRAM", "");
+        assert_ne!(without_hash, DAEMON);
+        for old in [format!("{DAEMON}# old\n"), without_hash] {
+            let home = Home::new(1);
+            let port = home.ports[0];
+            fs::write(home.path("tapekeepd"), old).unwrap();
+            assert!(!home.up_on(port, &[]).contains("Restarted"));
+            let before = home.server_pid();
+            fs::write(home.path("tapekeepd"), DAEMON).unwrap();
+            let shown = home.up_on(port, &[]);
+            assert!(shown.contains(RESTARTED), "{shown}");
+            assert!(!shown.contains("no longer apply"), "{shown}");
+            let after = home.server_pid();
+            assert_ne!(before, after);
+            assert!(!home.up_on(port, &[]).contains("Restarted"));
+            assert_eq!((home.server_pid(), home.starts()), (after, 2));
+            assert_eq!(home.unit(), "");
+        }
+    }
+
+    #[test]
+    fn up_restarts_the_service_of_another_version() {
+        let home = Home::new(1);
+        let port = home.ports[0];
+        fs::write(home.path("tapekeepd"), format!("{DAEMON}# old\n")).unwrap();
+        home.up_on(port, &["--background"]);
+        let before = home.server_pid();
+        fs::write(home.path("tapekeepd"), DAEMON).unwrap();
+        let shown = home.up_on(port, &[]);
+        assert!(shown.contains(RESTARTED), "{shown}");
+        let after = home.server_pid();
+        assert_ne!(before, after);
+        let service = fs::read_to_string(home.path("service.pid")).unwrap();
+        assert_eq!(service.trim(), after);
+        assert!(!home.up_on(port, &[]).contains("Restarted"));
+        assert_eq!((home.server_pid(), home.starts()), (after, 2));
+    }
+
+    #[test]
+    fn up_says_that_the_options_of_a_replaced_server_are_gone() {
+        let home = Home::new(1);
+        let port = home.ports[0];
+        home.up_on(port, &[]);
+        home.stop_server(port);
+        fs::write(home.path("tapekeepd"), format!("{DAEMON}# old\n")).unwrap();
+        let mut by_hand = home.serve_by_hand(port);
+        home.wait_for_server(port);
+        fs::write(home.path("tapekeepd"), DAEMON).unwrap();
+        let shown = home.up_on(port, &[]);
+        assert!(shown.contains(RESTARTED), "{shown}");
+        assert!(shown.contains("no longer apply"), "{shown}");
+        assert_eq!(home.serving(), [port]);
+        by_hand.wait().unwrap();
+    }
+
+    #[test]
+    fn an_old_server_that_does_not_stop_is_named() {
+        let home = Home::new(1);
+        let port = home.ports[0];
+        fs::write(home.path("tapekeepd"), format!("{DAEMON}# old\n")).unwrap();
+        fs::write(home.path("stubborn"), "").unwrap();
+        home.up_on(port, &[]);
+        let pid = home.server_pid();
+        fs::write(home.path("tapekeepd"), DAEMON).unwrap();
+        let out = home.up(&["--port", &port.to_string()]);
+        let shown = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{shown}");
+        assert!(shown.contains("it did not stop"), "{shown}");
+        assert!(shown.contains(&format!("(process {pid})")), "{shown}");
+        assert_eq!((home.server_pid(), home.starts()), (pid, 1));
+    }
+
+    #[test]
+    fn a_broken_redact_toml_is_named_with_the_reason() {
+        let home = Home::new(1);
+        home.up_on(home.ports[0], &[]);
+        let policy = home.path(".config/tapekeep/redact.toml");
+        for (broken, reason) in [
+            ("scrub_emails = \n", "line 1"),
+            (
+                "[[custom_rule]]\nid = \"a\"\npattern = \"b\"\n",
+                "custom_rule",
+            ),
+            ("[[custom_rules]]\nid = \"a\"\npattern = \"\"\n", "pattern"),
+        ] {
+            fs::write(&policy, broken).unwrap();
+            let outs = [
+                home.up(&[]),
+                home.run(&["audit"]),
+                home.run(&["preview"]),
+                home.run(&["ingest"]),
+            ];
+            for out in outs {
+                let shown = text(&out);
+                assert_eq!(out.status.code(), Some(2), "{shown}");
+                assert!(shown.contains("E_INVALID_INPUT"), "{shown}");
+                assert!(shown.contains(policy.to_str().unwrap()), "{shown}");
+                assert!(shown.contains(reason), "{shown}");
+                assert!(!shown.contains("server URL"), "{shown}");
+            }
+        }
+    }
+
     #[test]
     fn a_server_that_was_still_starting_does_not_become_a_second_one() {
         let home = Home::new(2);
@@ -503,7 +653,7 @@ esac
         home.up_on(old, &[]);
         assert_eq!(home.serving(), [old]);
         text_of_success(&home.run(&["down"]));
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
         drop(listen(old));
     }
 
@@ -519,7 +669,7 @@ esac
             "{}",
             text(&out)
         );
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
         fs::remove_file(home.path("no-server-file")).unwrap();
         home.up_on(port, &[]);
         assert_eq!(home.serving(), [port]);
@@ -579,7 +729,7 @@ esac
             text(&out)
         );
         text_of_success(&home.run(&["down"]));
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
     }
 
     #[test]
@@ -791,7 +941,7 @@ esac
             home.up_on(home.ports[0], more);
             let shown = text_of_success(&home.run(&["down"]));
             assert_eq!(shown.contains("at your next login"), is_service, "{shown}");
-            assert_eq!(home.serving(), []);
+            assert_eq!(home.serving(), [0_u16; 0]);
         }
     }
 
@@ -872,7 +1022,8 @@ esac
         let port = home.ports[0].to_string();
         let out = home.up(&["--port", &port, "--background"]);
         let shown = text(&out);
-        assert_eq!(out.status.code(), Some(2), "{shown}");
+        assert_eq!(out.status.code(), Some(1), "{shown}");
+        assert!(shown.contains("E_SERVICE_UNAVAILABLE"), "{shown}");
         assert!(shown.contains("NOT recorded in the background"), "{shown}");
         assert!(
             shown.contains("Run `tapekeep up` and keep it open"),
@@ -926,7 +1077,7 @@ esac
         let nowhere = home.path("empty");
         let out = home.command(&["down"]).env("PATH", nowhere).output();
         text_of_success(&out.unwrap());
-        assert_eq!(home.serving(), []);
+        assert_eq!(home.serving(), [0_u16; 0]);
     }
 
     #[test]

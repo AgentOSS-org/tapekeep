@@ -50,7 +50,7 @@ use collect::{
 use http_body_util::BodyExt;
 use joining::{OldArchive, command_to_leave, may_leave_team, usual_archive, what_goes_to};
 use local_server::{
-    DEFAULT_PORT, INSTALL, Places, ServiceStart, Start, UP, moved, needs_enable_to_move,
+    DEFAULT_PORT, INSTALL, Places, ServiceStart, Start, UP, moved, needs_enable_to_move, restarted,
     service_starts, stop_server_of,
 };
 use mcp_config::{McpClient, McpEntry, TokenSource, Written, same_server};
@@ -65,7 +65,7 @@ use quoting::{plist_string, systemd_program, systemd_refuses, systemd_word};
 pub(crate) use reqwest::{Body, Client, Response as HttpResponse, header::HeaderMap, redirect};
 use save_changes::{READ_WAIT, SAVE_WAIT, Server, is_in_use, save_changes, while_in_use};
 use serde::{Deserialize, Serialize};
-use tables::Window;
+use tables::{Window, clean, for_reader};
 use tapekeep_harnesses::{
     AdapterTier, DiscoveryConfig, HarnessInventoryItem, adapter_for, discover_all,
     inspect_harness_inventory, json_lines::JsonLines,
@@ -73,7 +73,7 @@ use tapekeep_harnesses::{
 use tapekeep_redact::{
     REDACTOR_VERSION, RedactionPolicy, Redactor, TraceIgnore, load_or_create_placeholder_key,
 };
-use tapekeep_schema::own_server::STARTED_BY;
+use tapekeep_schema::own_server::{STARTED_BY, StartedBy};
 use tapekeep_schema::{
     ApiErrorEnvelope, DAMAGED_ENTRIES_HEADER, E_AUTH_REQUIRED, E_DAMAGED_ENTRIES,
     E_FEEDBACK_DISABLED, E_FORBIDDEN, E_INTERNAL, E_INVALID_INPUT, E_NOT_FOUND,
@@ -414,7 +414,8 @@ enum Command {
         action: ServiceAction,
     },
     #[command(
-        about = "Import sessions from your own agent: one JSON message per line on stdin (fields: README, \"Import your own sessions\")"
+        about = "Import sessions from your own agent: one JSON message per line on stdin",
+        after_help = "Example line:\n  {\"session_id\":\"run-42\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"role\":\"user\",\"content\":\"Fix the parser\"}\n\nAll fields: \"Import your own sessions\" in docs/guide.md, https://github.com/AgentOSS-org/tapekeep/blob/main/docs/guide.md#import-your-own-sessions"
     )]
     Ingest {
         #[arg(long, default_value = "jsonl", help = "Input format: jsonl or otel")]
@@ -435,6 +436,11 @@ enum Command {
             help = "Scoped read/export/MCP token (tk_rd_..., tk_exp_..., tk_mcp_...) stored alongside your ingest token"
         )]
         read_token: Option<String>,
+        #[arg(
+            long,
+            help = "Save the token without asking the server first whether it accepts it"
+        )]
+        force: bool,
         #[command(flatten)]
         repos: ReposToSend,
     },
@@ -811,6 +817,11 @@ impl ClientConfig {
         Ok(dropped)
     }
 
+    // why: the archive on this computer takes every repo, unless somebody chose which ones
+    fn take_all_repos_without_a_list(&mut self) {
+        self.capture_all_repos |= self.allowed_repos.is_empty();
+    }
+
     // why: configs from before `local_archive` name an archive made by `up` only by its address
     fn is_unnamed_local_archive(&self) -> bool {
         self.local_archive.is_none()
@@ -1104,7 +1115,7 @@ fn print_harness_inventory(items: &[HarnessInventoryItem]) {
                 println!(
                     "      [{:<7}]  {} ({state})",
                     loc.origin,
-                    loc.path.display()
+                    printable(&loc.path.to_string_lossy())
                 );
             }
         }
@@ -1211,6 +1222,24 @@ fn saved_config(config_dir: &Path) -> Result<Option<ClientConfig>> {
     Ok(Some(config))
 }
 
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // why: mode() only sets permissions on creation, so tighten an existing regular file too
+    #[cfg(unix)]
+    if file.metadata()?.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
 fn save_config(config_dir: &Path, cfg: &ClientConfig) -> Result<PathBuf> {
     fs::create_dir_all(config_dir)?;
     #[cfg(unix)]
@@ -1249,24 +1278,36 @@ fn save_config(config_dir: &Path, cfg: &ClientConfig) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn broken_policy(path: &Path, why: &dyn std::fmt::Display) -> CliError {
+    CliError::new(
+        E_INVALID_INPUT,
+        format!(
+            "cannot use {}: {}",
+            path.display(),
+            why.to_string().trim_end()
+        ),
+        "Correct the file, then run the same command again. Nothing is collected with a broken redaction rule.",
+    )
+}
+
 fn load_redactor_with_mode(
     config_dir: &Path,
     state_dir: &Path,
     read_only: bool,
-) -> Result<Redactor> {
+) -> std::result::Result<Redactor, CliError> {
     let policy_path = config_dir.join("redact.toml");
     let policy = if policy_path.exists() {
-        let raw = fs::read_to_string(&policy_path)
-            .with_context(|| format!("read {}", policy_path.display()))?;
-        RedactionPolicy::from_toml_str(&raw)?
+        let raw = fs::read_to_string(&policy_path).map_err(|e| broken_policy(&policy_path, &e))?;
+        RedactionPolicy::from_toml_str(&raw).map_err(|e| broken_policy(&policy_path, &e))?
     } else {
         RedactionPolicy::default()
     };
     let key_path = state_dir.join("redact-placeholder.key");
     let key = if read_only {
         if key_path.exists() {
-            let bytes =
-                fs::read(&key_path).with_context(|| format!("read {}", key_path.display()))?;
+            let bytes = fs::read(&key_path)
+                .with_context(|| format!("read {}", key_path.display()))
+                .map_err(map_anyhow_error)?;
             if bytes.len() == 32 {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&bytes);
@@ -1278,13 +1319,14 @@ fn load_redactor_with_mode(
             [0x5au8; 32]
         }
     } else {
-        load_or_create_placeholder_key(&key_path)?
+        load_or_create_placeholder_key(&key_path).map_err(map_anyhow_error)?
     };
-    tapekeep_harnesses::parsers::set_preview_redactor(Redactor::compile(&policy, key)?);
-    Ok(Redactor::compile(&policy, key)?)
+    let compile = || Redactor::compile(&policy, key).map_err(|e| broken_policy(&policy_path, &e));
+    tapekeep_harnesses::parsers::set_preview_redactor(compile()?);
+    compile()
 }
 
-fn load_redactor(config_dir: &Path, state_dir: &Path) -> Result<Redactor> {
+fn load_redactor(config_dir: &Path, state_dir: &Path) -> std::result::Result<Redactor, CliError> {
     load_redactor_with_mode(config_dir, state_dir, false)
 }
 
@@ -1523,6 +1565,21 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
     {
         *raw = canonical_harness(raw)?;
     }
+    let keeps_running = matches!(
+        &cmd,
+        Command::Up {
+            once: false,
+            background: false,
+            ..
+        }
+    );
+    if json_mode && keeps_running {
+        return Err(CliError::new(
+            E_INVALID_INPUT,
+            "`tapekeep up --json` prints one JSON object when it is done, so it needs `--once` or `--background`",
+            "Run `tapekeep up --once --json` for one import, or `tapekeep up --background --json` to keep recording.",
+        ));
+    }
     // why: a usage error must not depend on which server has the archive port
     let telemetry_without_watcher = match &cmd {
         Command::Watch {
@@ -1641,9 +1698,9 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     src.harness.as_str(),
                     tier,
                     src.size_bytes,
-                    src.path.display(),
+                    printable(&src.path.to_string_lossy()),
                     "",
-                    src.note
+                    for_reader(&src.note)
                 )
                 .is_err()
                 {
@@ -1667,8 +1724,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             expiring_within_days,
             claude_retention_days,
         } => {
-            let redactor =
-                load_redactor_with_mode(&config_dir, &state_dir, true).map_err(map_anyhow_error)?;
+            let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)?;
             let global_ignore = load_global_traceignore(&config_dir).map_err(map_anyhow_error)?;
             let saved = load_config(&config_dir).unwrap_or_default();
             let dcfg = build_discovery_config(
@@ -2058,7 +2114,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             }
             explain_namespace(&before, &cfg);
 
-            let redactor = load_redactor(&config_dir, &state_dir).map_err(map_anyhow_error)?;
+            let redactor = load_redactor(&config_dir, &state_dir)?;
             let collecting = Collecting {
                 state_dir: &state_dir,
                 redactor: &redactor,
@@ -2264,6 +2320,15 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 let entry = McpEntry::new(harness, &exe, target_url, custom_config_dir, &token)?;
                 let dest_path = harness.config_path(&home, |k| std::env::var_os(k));
                 let written = write.then(|| entry.write(&dest_path)).transpose()?;
+                if written.is_some()
+                    && dest_path != harness.config_path(&home, |_| None)
+                    && let Err(e) = mcp_config::remember_config(&state_dir, harness, &dest_path)
+                {
+                    eprintln!(
+                        "`tapekeep uninstall` may not find {} later: {e}",
+                        dest_path.display()
+                    );
+                }
                 let uses_saved_token = token == TokenSource::Saved;
                 if json_mode {
                     let backup = match &written {
@@ -2343,8 +2408,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                     None => None,
                 };
                 let remote_token = cli.token.or(cfg.read_token).or(cfg.token);
-                let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)
-                    .map_err(map_anyhow_error)?;
+                let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)?;
                 let http = build_pinned_client().map_err(map_anyhow_error)?;
                 let fb_url = cfg
                     .feedback_url
@@ -2446,8 +2510,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                         "Run `tapekeep feedback send --summary \"...\" --dry-run` to inspect the redacted payload, then opt in with `tapekeep feedback enable` or pass `--send`.",
                     ));
                 }
-                let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)
-                    .map_err(map_anyhow_error)?;
+                let redactor = load_redactor_with_mode(&config_dir, &state_dir, true)?;
                 let payload =
                     build_redacted_feedback(&redactor, cat, &summary, &repro, error_code, "")?;
                 if dry_run {
@@ -2594,7 +2657,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 }
                 println!("  Poll errors      : {}", poll_errors.len());
                 for pe in poll_errors.iter().take(5) {
-                    println!("    - [{}] {}: {}", pe.harness, pe.path, pe.error);
+                    let line = format!("    - [{}] {}: {}", pe.harness, pe.path, pe.error);
+                    println!("{}", for_reader(&line));
                 }
                 println!(
                     "  Feedback opt-in  : {}",
@@ -2696,11 +2760,16 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 None
             };
             job.completions();
+            job.mcp_entries(&state_dir, |name| std::env::var_os(name));
             job.binaries();
             if purge_data {
                 job.purge(&config_dir, &state_dir);
             }
-            let uninstall::Report { removed, kept } = job.report;
+            let uninstall::Report {
+                removed,
+                kept,
+                mcp_backups,
+            } = job.report;
             if json_mode {
                 println!(
                     "{}",
@@ -2710,6 +2779,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                         "stopped_local_daemon_pid": stopped_pid,
                         "paths": removed,
                         "kept": kept,
+                        "mcp_backups": mcp_backups,
                     }))
                     .unwrap_or_default()
                 );
@@ -2722,7 +2792,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 }
                 if removed.is_empty() && kept.is_empty() {
                     println!(
-                        "No installed Tapekeep binaries, completions, or service units found."
+                        "No installed Tapekeep binaries, completions, service units, or MCP entries found."
                     );
                 } else {
                     let verb = if dry_run { "Would remove" } else { "Removed" };
@@ -2736,6 +2806,13 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                             state_dir.display()
                         );
                     }
+                }
+            }
+            if !json_mode {
+                for backup in &mcp_backups {
+                    println!(
+                        "Your MCP config from before Tapekeep is still in {backup}. Delete it if you don't need it."
+                    );
                 }
             }
             if !kept.is_empty() {
@@ -2794,9 +2871,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             } else {
                 let shown = match Window::of_a_person() {
                     Some(window) => window.search(&body),
-                    None => {
-                        tables::for_reader(format_search_table(&body), io::stdout().is_terminal())
-                    }
+                    None => for_reader(&format_search_table(&body)),
                 };
                 print!("{shown}");
             }
@@ -2860,7 +2935,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 );
             } else {
                 let shown = format_session_detail(&body, raw, all);
-                print!("{}", tables::for_reader(shown, io::stdout().is_terminal()));
+                print!("{}", for_reader(&shown));
             }
             Ok(())
         }
@@ -2902,9 +2977,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             } else {
                 let shown = match Window::of_a_person() {
                     Some(window) => window.failures(&body),
-                    None => {
-                        tables::for_reader(format_failures_table(&body), io::stdout().is_terminal())
-                    }
+                    None => for_reader(&format_failures_table(&body)),
                 };
                 print!("{shown}");
             }
@@ -2932,9 +3005,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             } else {
                 let shown = match Window::of_a_person() {
                     Some(window) => window.stats(&body),
-                    None => {
-                        tables::for_reader(format_stats_report(&body), io::stdout().is_terminal())
-                    }
+                    None => for_reader(&format_stats_report(&body)),
                 };
                 print!("{shown}");
             }
@@ -2988,9 +3059,7 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             {
                 fs::create_dir_all(parent).map_err(|e| export_file_error(&out, &e))?;
             }
-            let mut f = fs::File::create(&out).map_err(|e| export_file_error(&out, &e))?;
-            f.write_all(&bytes)
-                .map_err(|e| export_file_error(&out, &e))?;
+            write_private_file(&out, &bytes).map_err(|e| export_file_error(&out, &e))?;
             if json_mode {
                 println!(
                     "{}",
@@ -3099,7 +3168,7 @@ async fn run_legacy_commands(
 
             let mut report_rows = Vec::new();
             macro_rules! say {
-                ($($arg:tt)*) => { if !json_mode { println!($($arg)*) } };
+                ($($arg:tt)*) => { if !json_mode { println!("{}", for_reader(&format_args!($($arg)*).to_string())) } };
             }
             say!(
                 "Tapekeep dry-run redaction preview (redactor v{}, ruleset {}...)",
@@ -3144,7 +3213,7 @@ async fn run_legacy_commands(
                         let found = out.events.len();
                         out.hold_back(&src, None);
                         if found > 0 && out.events.is_empty() && !out.more {
-                            println!("[IGNORED .traceignore] {}", src.path.display());
+                            say!("[IGNORED .traceignore] {}", src.path.display());
                             continue;
                         }
                         scanned += 1;
@@ -3406,6 +3475,9 @@ async fn run_legacy_commands(
             leave_team: _,
         } => {
             let port = port.unwrap_or(DEFAULT_PORT);
+            if json_mode {
+                first_run::keep_stdout_for_json();
+            }
             if background && cfg!(windows) {
                 bail!(NO_WINDOWS_SERVICE);
             }
@@ -3447,10 +3519,12 @@ async fn run_legacy_commands(
             let user_name = system_user_name();
             // why: after a question that got no answer, nobody sits there to answer another one
             let has_answered = program.is_none() || !is_new_question || amp_answer.is_some();
+            let untold = UntoldSignIn::default();
             let sign_in = SignIn {
                 user_name: &user_name,
                 typed: handle.as_deref(),
                 may_ask: !json_mode && has_answered && open::is_person_there(),
+                untold: json_mode.then_some(&untold),
             };
             let local_url = format!("http://127.0.0.1:{port}");
             let mut cfg = load_config(&config_dir)?;
@@ -3463,7 +3537,7 @@ async fn run_legacy_commands(
                 finish_old_queue_first(&state_dir, &server_id(&cfg), &server_id(&local))?;
             }
             let is_shown = first_run::is_shown(has_person);
-            if !is_shown && !sign_in.may_ask && !db_path.exists() {
+            if !is_shown && !json_mode && !sign_in.may_ask && !db_path.exists() {
                 eprintln!("{FIRST_IMPORT}");
             }
             let new_handle = create_local_archive(&daemon_bin, &db_path, &sign_in)?;
@@ -3495,7 +3569,7 @@ async fn run_legacy_commands(
             }
             local.server_url = Some(local_url.clone());
             local.send_from = None;
-            local.capture_all_repos = true;
+            local.take_all_repos_without_a_list();
             if amp_answer.is_some() {
                 local.amp_chats = amp_answer;
                 local.amp_program = amp::installed();
@@ -3515,9 +3589,14 @@ async fn run_legacy_commands(
                 saved_url: saved_url.as_deref(),
                 command: UP,
             };
-            let use_service = background || places.starts_elsewhere_at_login(port);
-            if let Some(old) = places.move_to(&http, port).await? {
+            let mut use_service = background || places.starts_elsewhere_at_login(port);
+            let moved_from = places.move_to(&http, port).await?;
+            if let Some(old) = moved_from {
                 first_run::tell(&moved(old, port));
+            }
+            let outdated = places.stop_outdated(&http, port, &daemon_bin).await?;
+            if outdated == Some(StartedBy::Service) && places.starts_at_login() {
+                use_service = true;
             }
             if use_service {
                 places.hand_over_to_service(&http).await;
@@ -3577,6 +3656,10 @@ async fn run_legacy_commands(
                 };
                 spawned_pid = Some(start.run(&http).await?);
             }
+            let was_outdated = outdated.is_some();
+            if let Some(started_by) = outdated {
+                first_run::tell(restarted(started_by));
+            }
             drop(only_up);
             let page = format!("{local_url}/login");
             if !is_shown && is_new && sign_in.may_ask {
@@ -3624,12 +3707,14 @@ async fn run_legacy_commands(
                     let mut said = ImportProgress::new(&local_url);
                     let has_ended = Arc::clone(&amp_server.has_ended);
                     let receiver = otlp_task.as_ref().map(|(_, serving)| serving.receiver());
+                    let untold = Arc::clone(&untold.0);
                     amp_server.stop_with(
                         format!("Import stopped, `tapekeep up` continues it later. The server keeps running at {local_url} (`tapekeep down` stops it)."),
                         move || {
                             if let Some(receiver) = receiver {
                                 receiver.store_the_rest();
                             }
+                            tell_unfinished(&untold);
                         },
                     );
                     let import = collecting.run(&cfg, collector, &mut amp_server, |p| {
@@ -3637,6 +3722,7 @@ async fn run_legacy_commands(
                         if !*ended {
                             match &show {
                                 Some(show) => show.progress(p),
+                                None if json_mode => {}
                                 None => said.show(p),
                             }
                         }
@@ -3674,6 +3760,9 @@ async fn run_legacy_commands(
             if let Some(show) = &show {
                 let services = bg_service.iter().chain(&watcher_service);
                 let mut notes: Vec<_> = services.filter_map(service_note).collect();
+                if !cfg.capture_all_repos {
+                    notes.push(format!("Repos: {}", describe_capture_policy(&cfg)));
+                }
                 let amp = load_amp_status(&state_dir);
                 notes.extend(amp::describe(&cfg, amp.as_ref()).map(|line| format!("Amp: {line}")));
                 notes.extend(claude_folders_hint(&claude_folders_not_read(
@@ -3695,6 +3784,41 @@ async fn run_legacy_commands(
                     is_once: once || background,
                 })
                 .await;
+            } else if json_mode {
+                let queue = QueueStatus::read(&state_dir, &server_id(&cfg))?;
+                let is_enabled = |s: &ServiceInstallOutcome| s.enabled;
+                let records_in_background = watcher_service.as_ref().is_some_and(is_enabled);
+                let services: Vec<_> = bg_service.iter().chain(&watcher_service).collect();
+                let answer = serde_json::json!({
+                    "completed": watcher_service.as_ref().is_none_or(is_enabled),
+                    "url": local_url,
+                    "console": format!("{local_url}/sessions"),
+                    "database": db_path,
+                    "server": {
+                        "started_pid": spawned_pid,
+                        "log": spawned_pid.map(|_| &log_path),
+                        "is_service": bg_service.as_ref().is_some_and(is_enabled),
+                        "was_outdated": was_outdated,
+                        "moved_from": moved_from.map(|old| format!("http://{old}")),
+                    },
+                    "services": services,
+                    "stops_at_logout": records_in_background && background::stops_at_logout(),
+                    "capture_all_repos": cfg.capture_all_repos,
+                    "allowed_repos": cfg.allowed_repos,
+                    "import": collected.as_ref().map(|c| serde_json::json!({
+                        "events": c.events,
+                        "logs": c.logs,
+                        "still_being_written": c.waiting,
+                        "errors": c.errors,
+                        "closed_folders": c.closed,
+                        "without_folder": c.without_folder,
+                    })),
+                    "queue": queue,
+                    "amp": amp::describe(&cfg, load_amp_status(&state_dir).as_ref()),
+                    "claude_folders_not_read": claude_folders_not_read(&cfg, cli_harness_dirs),
+                    "sign_in": untold.take(),
+                });
+                println!("{}", serde_json::to_string_pretty(&answer)?);
             } else {
                 println!("Tapekeep local archive is live:");
                 println!("  Console  : {local_url}/sessions");
@@ -3734,6 +3858,7 @@ async fn run_legacy_commands(
                         "  OTLP RX  : http://{bound} (POST /v1/logs, /v1/traces, /v1/metrics, /v1/events)"
                     );
                 }
+                println!("  Repos    : {}", describe_capture_policy(&cfg));
                 print_import(
                     collected.as_ref(),
                     &QueueStatus::read(&state_dir, &server_id(&cfg))?,
@@ -3764,10 +3889,13 @@ async fn run_legacy_commands(
                             refresh_live_watch_config(
                                 &config_dir,
                                 cfg,
-                                Some(&own_server_id),
+                                None,
                                 cli_harness_dirs,
                                 &mut last_cfg_mtime,
                             );
+                            if server_id(cfg) == own_server_id {
+                                cfg.take_all_repos_without_a_list();
+                            }
                             if let Some((_, serving)) = &otlp_task {
                                 serving.take_over(capture_settings(cfg));
                             }
@@ -3776,14 +3904,14 @@ async fn run_legacy_commands(
                     )
                     .await?;
                 eprintln!(
-                    "tapekeep up: watcher stopped cleanly (tapekeepd still serving at {local_url})"
+                    "tapekeep up: watcher stopped cleanly (tapekeepd still serving at {local_url}). Run `tapekeep down` to stop it."
                 );
             }
             if let Some((_, serving)) = otlp_task {
                 serving.stop();
             }
             if let Some(service) = &watcher_service {
-                background::after_the_start(service.enabled)?;
+                background::after_the_start(service.enabled, json_mode)?;
             }
         }
 
@@ -3837,6 +3965,7 @@ async fn run_legacy_commands(
                         user_name: &user_name,
                         typed: None,
                         may_ask: !json_mode && open::is_person_there(),
+                        untold: None,
                     };
                     if create_local_archive(&daemon_bin, &db_path, &sign_in)?.is_some() {
                         println!("Run `{UP_CMD}` to collect your sessions into this archive.\n");
@@ -3976,25 +4105,41 @@ async fn run_legacy_commands(
                 move |harness, id| tapekeep_harnesses::has_session_log(&discovery, harness, id),
             ));
             let report = json_import::import_lines(&target, lines, &mut io::stdin().lock())?;
-            report.print();
+            if !json_mode {
+                report.print();
+            }
+            let mut sent_uploads = None;
             if flush && let (Some(u), Some(t)) = (cfg.server_url.as_deref(), cfg.token.as_deref()) {
                 if let Some(mut collector) = open_collector(&state_dir, Limits::default()).await? {
                     let http = build_pinned_client()?;
                     address_waiting(&cfg, &state_dir, &mut collector)?;
                     let sent =
                         upload_waiting(&http, u, t, &server_id(&cfg), &mut collector).await?;
-                    println!("Sent {sent} upload(s) to {u}.");
-                } else {
+                    sent_uploads = Some(sent);
+                    if !json_mode {
+                        println!("Sent {sent} upload(s) to {u}.");
+                    }
+                } else if !json_mode {
                     println!("The running Tapekeep watcher uploads them.");
                 }
-                print_missing(
-                    "Archive: ",
-                    &QueueStatus::read(&state_dir, &server_id(&cfg))?,
-                    load_last_poll_errors(&state_dir).len(),
-                    &load_closed_folders(&state_dir),
-                );
-            } else if flush {
+                if !json_mode {
+                    print_missing(
+                        "Archive: ",
+                        &QueueStatus::read(&state_dir, &server_id(&cfg))?,
+                        load_last_poll_errors(&state_dir).len(),
+                        &load_closed_folders(&state_dir),
+                    );
+                }
+            } else if flush && !json_mode {
                 eprintln!("not uploaded yet: no server is set up (`tapekeep login`)");
+            }
+            if json_mode {
+                let mut answer = report.to_json();
+                answer["sent_uploads"] = serde_json::json!(sent_uploads);
+                answer["waiting_uploads"] = serde_json::json!(
+                    QueueStatus::read(&state_dir, &server_id(&cfg))?.waiting_uploads
+                );
+                println!("{}", serde_json::to_string_pretty(&answer)?);
             }
             report.fail_if_incomplete()?;
         }
@@ -4112,7 +4257,7 @@ async fn run_legacy_commands(
                         late.len()
                     );
                     for id in &late {
-                        println!("  - {id}");
+                        println!("  - {}", printable(id));
                     }
                 }
                 println!(
@@ -4121,7 +4266,8 @@ async fn run_legacy_commands(
                 );
                 println!("Last Poll Errors : {}", poll_errors.len());
                 for pe in poll_errors.iter().take(5) {
-                    println!("  - [{}] {}: {}", pe.harness, pe.path, pe.error);
+                    let line = format!("  - [{}] {}: {}", pe.harness, pe.path, pe.error);
+                    println!("{}", for_reader(&line));
                 }
                 if poll_errors.len() > 5 {
                     println!(
@@ -4133,7 +4279,11 @@ async fn run_legacy_commands(
             }
         }
 
-        Command::Login { read_token, repos } => {
+        Command::Login {
+            read_token,
+            force,
+            repos,
+        } => {
             let before = load_config(&config_dir)?;
             let mut cfg = before.clone();
             let url = cli.url.or_else(|| cfg.server_url.clone()).ok_or_else(|| {
@@ -4150,6 +4300,15 @@ async fn run_legacy_commands(
                 bail!("pass --token <tk_ing_...> and/or --read-token <tk_rd_...>");
             }
             let has_dropped = cfg.switch_server(&state_dir, &url, true)?;
+            let given: Vec<&str> = [&clean_tok, &clean_read]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let not_checked = match force {
+                true => Some("the token was not checked, because of --force".to_string()),
+                false => why_not_checked(&cfg, &given).await?,
+            };
             let mut updated_ingest = false;
             let mut updated_read = false;
             if let Some(tok) = clean_tok {
@@ -4187,7 +4346,7 @@ async fn run_legacy_commands(
             let Some(old_chats) = sending.ask(&cfg, &ignore, &state_dir)? else {
                 return Ok(());
             };
-            if has_dropped {
+            if has_dropped && !json_mode {
                 println!(
                     "Removed the tokens saved for {}.",
                     before.server_url.as_deref().unwrap_or("an unknown server")
@@ -4199,6 +4358,26 @@ async fn run_legacy_commands(
             } else {
                 0
             };
+            let sends_no_repo =
+                updated_ingest && !cfg.capture_all_repos && cfg.allowed_repos.is_empty();
+            if json_mode {
+                let answer = serde_json::json!({
+                    "config": saved,
+                    "server_url": cfg.server_url,
+                    "saved_ingest_token": updated_ingest,
+                    "saved_read_token": updated_read,
+                    "token_checked": not_checked.is_none(),
+                    "token_not_checked_because": not_checked,
+                    "removed_tokens_for": before.server_url.filter(|_| has_dropped),
+                    "resumed_uploads": resumed,
+                    "sends_no_repo": sends_no_repo,
+                });
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+                return Ok(());
+            }
+            if let Some(why) = not_checked {
+                eprintln!("note: {}", for_reader(&why));
+            }
             let kinds = match (updated_ingest, updated_read) {
                 (true, true) => "ingest + read credentials",
                 (true, false) => "ingest credentials",
@@ -4209,7 +4388,7 @@ async fn run_legacy_commands(
                 "Saved {kinds} to {} (mode 0600); {resumed} held upload(s) will be tried again.",
                 saved.display()
             );
-            if updated_ingest && !cfg.capture_all_repos && cfg.allowed_repos.is_empty() {
+            if sends_no_repo {
                 println!("{NO_REPO_CHOSEN}");
             }
             if let Some(line) = old_chats.line {
@@ -4249,6 +4428,39 @@ async fn token_owner(
         .unwrap_or_default())
 }
 
+// why: a server that cannot be reached right now must not stop anybody from saving a token for later
+async fn why_not_checked(
+    cfg: &ClientConfig,
+    tokens: &[&str],
+) -> std::result::Result<Option<String>, CliError> {
+    let http = build_pinned_client().map_err(map_anyhow_error)?;
+    let archive = cfg.local_archive.as_deref();
+    let url = cfg.server_url.as_deref().unwrap_or_default();
+    let server = match proven_url(&http, url, archive).await {
+        Ok(server) => server,
+        Err(not_ours) => {
+            return Ok(Some(format!(
+                "the token was not checked: {}",
+                not_ours.what
+            )));
+        }
+    };
+    for token in tokens {
+        match token_owner(&http, &server, token).await {
+            Ok(_) => {}
+            Err(e) if e.code == E_AUTH_REQUIRED => {
+                return Err(CliError::new(
+                    e.code,
+                    format!("{}. Nothing was changed", e.message),
+                    "Copy the token again, or get a new one from your admin. To save it anyway, add `--force`.",
+                ));
+            }
+            Err(e) => return Ok(Some(format!("the token was not checked: {}", e.message))),
+        }
+    }
+    Ok(None)
+}
+
 fn finish_old_queue_first(state_dir: &Path, from: &str, to: &str) -> Result<()> {
     if !from.is_empty() && from != to && QueueStatus::read(state_dir, from)?.old_format {
         bail!(
@@ -4265,7 +4477,7 @@ fn print_missing(label: &str, queue: &QueueStatus, unread_files: usize, closed: 
             .iter()
             .enumerate()
     {
-        println!("{}{line}", if i == 0 { label } else { &pad });
+        println!("{}{}", if i == 0 { label } else { &pad }, for_reader(line));
     }
 }
 
@@ -4471,7 +4683,7 @@ fn export_file_error(out: &Path, err: &io::Error) -> CliError {
 }
 
 fn trunc_cell(s: &str, max: usize) -> String {
-    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = clean(s);
     let mut out: String = clean.chars().take(max).collect();
     if clean.chars().count() > max && max > 1 {
         out.pop();
@@ -4537,14 +4749,14 @@ fn session_cells(s: &serde_json::Value) -> [String; 8] {
         None => title_of(s).to_string(),
     };
     [
-        uid.to_string(),
+        clean(uid),
         trunc_cell(harness, 12),
         trunc_cell(&format!("@{actor}"), 10),
-        repo.to_string(),
+        clean(repo),
         ev.to_string(),
         err.to_string(),
         format_compact_count(tok),
-        title,
+        clean(&title),
     ]
 }
 
@@ -4670,6 +4882,9 @@ fn format_session_detail(body: &serde_json::Value, show_raw: bool, show_all: boo
         .get("primary_model")
         .and_then(|v| v.as_str())
         .unwrap_or("-");
+    // why: a line break in one of these could pass for a line of Tapekeep's own
+    let [uid, title, harness, actor, repo, branch, model] =
+        [uid, title, harness, actor, repo, branch, model].map(clean);
     let in_tok = ses
         .get("input_tokens")
         .and_then(|v| v.as_i64())
@@ -4707,7 +4922,7 @@ fn format_session_detail(body: &serde_json::Value, show_raw: bool, show_all: boo
                 let arr = pair.as_array()?;
                 let path = arr.first()?.as_str()?;
                 let op = arr.get(1)?.as_str().unwrap_or("touch");
-                Some(format!("{op}:{path}"))
+                Some(clean(&format!("{op}:{path}")))
             })
             .collect();
         let more = files.len().saturating_sub(8);
@@ -4734,10 +4949,10 @@ fn format_session_detail(body: &serde_json::Value, show_raw: bool, show_all: boo
             let tool = ev.get("tool_name").and_then(|v| v.as_str());
             let err = ev.get("error_summary").and_then(|v| v.as_str());
             let body_txt = ev.get("text_body").and_then(|v| v.as_str()).unwrap_or("");
-            let label = match tool {
+            let label = clean(&match tool {
                 Some(t) => format!("{kind}:{t}"),
                 None => kind.to_string(),
-            };
+            });
             let snippet = trunc_cell(err.unwrap_or(body_txt), 120);
             out.push_str(&format!("#{seq:03} [{label:<20}] {snippet}\n"));
             if show_raw && let Some(raw_json) = ev.get("raw_verbatim_json").and_then(|v| v.as_str())
@@ -5363,6 +5578,35 @@ struct SignIn<'a> {
     user_name: &'a str,
     typed: Option<&'a str>,
     may_ask: bool,
+    untold: Option<&'a UntoldSignIn>,
+}
+
+// why: nothing can show a new password again, so with `--json` it is printed even if `up` fails later
+#[derive(Default)]
+struct UntoldSignIn(Arc<Mutex<Option<serde_json::Value>>>);
+
+impl UntoldSignIn {
+    fn keep(&self, sign_in: serde_json::Value) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(sign_in);
+    }
+
+    fn take(&self) -> Option<serde_json::Value> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+impl Drop for UntoldSignIn {
+    fn drop(&mut self) {
+        tell_unfinished(&self.0);
+    }
+}
+
+fn tell_unfinished(untold: &Mutex<Option<serde_json::Value>>) {
+    let sign_in = untold.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(sign_in) = sign_in {
+        let answer = serde_json::json!({ "completed": false, "sign_in": sign_in });
+        println!("{answer:#}");
+    }
 }
 
 const FIRST_IMPORT: &str = "Creating the archive and importing your existing sessions. With hundreds of sessions this takes a few minutes.";
@@ -5462,9 +5706,6 @@ fn create_local_archive(
     if has_own {
         println!("Your sign-in: {handle}, with the password you chose.\n");
     } else {
-        println!("Sign-in for the web app (save it now, it is shown only once):");
-        println!("  handle   : {handle}");
-        println!("  password : {password}");
         let reset = quoting::command(&[
             &daemon_bin.to_string_lossy(),
             "--db",
@@ -5475,10 +5716,21 @@ fn create_local_archive(
             "--password",
             quoting::NEW_PASSWORD,
         ]);
-        println!("  (Reset anytime via: {reset})\n");
+        if let Some(untold) = sign_in.untold {
+            untold.keep(serde_json::json!({
+                "handle": handle,
+                "password": password,
+                "reset_command": reset,
+            }));
+        } else {
+            println!("Sign-in for the web app (save it now, it is shown only once):");
+            println!("  handle   : {handle}");
+            println!("  password : {password}");
+            println!("  (Reset anytime via: {reset})\n");
+        }
     }
     fs::rename(&unfinished, db_path)?;
-    if !was_asked && sign_in.typed.is_none() {
+    if sign_in.untold.is_none() && !was_asked && sign_in.typed.is_none() {
         explain_handle(sign_in.user_name, &handle);
     }
     Ok(Some(handle))
@@ -5491,15 +5743,23 @@ fn mint_local_scoped_token(
     scope: &str,
 ) -> Result<String> {
     // why: without a name the token gets the one that the archive's owner chose
-    let handle = handle.into_iter().flat_map(|handle| ["--handle", handle]);
-    let out = ProcessCommand::new(daemon_bin)
-        .arg("--db")
-        .arg(db_path)
-        .args(["token", "mint"])
-        .args(handle)
-        .args(["--scope", scope, "--team", "local"])
-        .output()
-        .with_context(|| format!("invoke {} token mint", daemon_bin.display()))?;
+    let handle: Vec<&str> = handle.into_iter().flat_map(|h| ["--handle", h]).collect();
+    let mint = |more: &[&str]| {
+        ProcessCommand::new(daemon_bin)
+            .arg("--db")
+            .arg(db_path)
+            .args(["token", "mint"])
+            .args(&handle)
+            .args(["--scope", scope, "--team", "local"])
+            .args(more)
+            .output()
+            .with_context(|| format!("invoke {} token mint", daemon_bin.display()))
+    };
+    let mut out = mint(&[])?;
+    // why: an archive that was made with `tapekeepd init` has no team `local`, and an older tapekeepd does not know the flag
+    if String::from_utf8_lossy(&out.stderr).contains("--create-team") {
+        out = mint(&["--create-team"])?;
+    }
     if !out.status.success() {
         bail!(
             "tapekeepd token mint failed: {}",
@@ -5534,6 +5794,7 @@ fn capture_settings(cfg: &ClientConfig) -> otlp_rx::CaptureSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use tapekeep_schema::{BatchEnvelope, IngestAck, WIRE_SCHEMA_VERSION};
 
     #[test]
@@ -5580,6 +5841,31 @@ mod tests {
             assert_eq!(rows(&full), 27, "{full}");
             assert!(!full.contains("hidden"), "{full}");
         }
+    }
+
+    #[test]
+    fn cells_lose_escape_codes_before_they_are_cut() {
+        assert_eq!(trunc_cell("\x1b[31mred", 20), "[31mred");
+        assert_eq!(trunc_cell("a\x1b]52;c;eA==\x07 b", 40), "a]52;c;eA== b");
+        assert_eq!(trunc_cell("\x1b\x1b\x1babc", 3), "abc");
+    }
+
+    #[test]
+    fn ingest_help_shows_a_line_that_works_and_where_the_fields_are() {
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("ingest")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("docs/guide.md") && !help.contains("README"));
+        let line = help.lines().find(|l| l.trim().starts_with('{')).unwrap();
+        let mut lines = JsonLines::new("ns", None);
+        lines.add_line(line.trim().as_bytes());
+        assert!(lines.skipped.is_empty(), "{line}");
+        assert_eq!((lines.untimed, lines.take().1.len()), (0, 1));
+        let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/guide.md");
+        let guide = fs::read_to_string(guide).unwrap();
+        assert!(guide.contains("\n## Import your own sessions\n"));
     }
 
     #[test]
@@ -5929,6 +6215,55 @@ allowed_repos = []
     }
 
     #[test]
+    fn the_own_archive_takes_every_repo_only_without_a_list() {
+        for (listed, saved_all, takes_all) in [
+            (&[][..], false, true),
+            (&[], true, true),
+            (&["acme/app"], false, false),
+            (&["acme/app"], true, true),
+        ] {
+            let mut cfg = ClientConfig {
+                capture_all_repos: saved_all,
+                allowed_repos: listed.iter().map(ToString::to_string).collect(),
+                ..ClientConfig::default()
+            };
+            cfg.take_all_repos_without_a_list();
+            assert_eq!(cfg.capture_all_repos, takes_all, "{listed:?} {saved_all}");
+        }
+    }
+
+    #[test]
+    fn completions_name_every_command() {
+        let cli = <Cli as clap::CommandFactory>::command();
+        let shown = cli.get_subcommands().filter(|c| !c.is_hide_set());
+        let expected: BTreeSet<&str> = shown.map(clap::Command::get_name).collect();
+        let between = |script: &'static str, start: &str, end: &str| {
+            let (_, rest) = script.split_once(start).unwrap();
+            rest.split_once(end).unwrap().0
+        };
+        let bash = between(render_completions("bash").unwrap(), "local cmds=\"", "\"");
+        let fish = between(render_completions("fish").unwrap(), "for cmd in ", "\n");
+        let zsh = between(render_completions("zsh").unwrap(), "cmds=(\n", "\n  )");
+        let zsh = zsh.lines().map(|line| {
+            let (name, about) = line.trim().trim_matches('\'').split_once(':').unwrap();
+            assert!(!about.is_empty(), "{line}");
+            name
+        });
+        for (shell, names) in [
+            ("bash", bash.split_whitespace().collect::<Vec<_>>()),
+            ("fish", fish.split_whitespace().collect()),
+            ("zsh", zsh.collect()),
+        ] {
+            assert_eq!(names.len(), expected.len(), "{shell}: {names:?}");
+            assert_eq!(
+                names.into_iter().collect::<BTreeSet<_>>(),
+                expected,
+                "{shell}"
+            );
+        }
+    }
+
+    #[test]
     fn harnesses_add_remove_and_live_watch_config_hot_reload() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = ClientConfig::default();
@@ -6072,5 +6407,30 @@ allowed_repos = []
         let rendered = format_stats_report(&stats);
         assert!(rendered.contains("8.0x"));
         assert!(rendered.contains("claude-code"));
+    }
+
+    #[test]
+    fn write_private_file_sets_and_tightens_owner_only_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("export.jsonl");
+        write_private_file(&fresh, b"{\"ok\":true}\n").unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"{\"ok\":true}\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let wider = dir.path().join("existing.jsonl");
+            fs::write(&wider, b"old").unwrap();
+            fs::set_permissions(&wider, fs::Permissions::from_mode(0o644)).unwrap();
+            write_private_file(&wider, b"new").unwrap();
+            let tightened = fs::metadata(&wider).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600);
+            assert_eq!(fs::read(&wider).unwrap(), b"new");
+
+            write_private_file(Path::new("/dev/null"), b"ignored").unwrap();
+        }
     }
 }

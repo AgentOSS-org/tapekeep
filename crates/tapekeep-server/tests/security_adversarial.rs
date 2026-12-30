@@ -135,6 +135,7 @@ async fn metrics_are_open_only_to_local_requests_on_a_server_without_a_proxy() {
             tokens_css: String::new(),
             trusted_proxies,
             public_url,
+            mcp_oauth: Default::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -242,6 +243,7 @@ async fn daemon_enforces_security_headers_public_url_and_unauthenticated_denial(
         tokens_css: String::new(),
         trusted_proxies: vec!["192.0.2.0/24".into()],
         public_url: Some("https://traces.tapekeep.dev".into()),
+        mcp_oauth: Default::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

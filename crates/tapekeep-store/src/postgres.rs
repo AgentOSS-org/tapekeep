@@ -26,7 +26,7 @@ use crate::{
     unknown_start, usage_increase, usage_values,
 };
 
-pub const CURRENT_PG_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_PG_SCHEMA_VERSION: i64 = 9;
 
 const MIGRATION_LOCK: i64 = 0x7461_7065_6b65_6570;
 
@@ -81,6 +81,10 @@ pub const POSTGRES_V8_MIGRATION_DDL: &str = "
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS seen_from TEXT;
 ";
 
+pub const POSTGRES_V9_MIGRATION_DDL: &str = "
+ALTER TABLE ingest_batches ADD COLUMN IF NOT EXISTS content_sha256 BYTEA;
+";
+
 pub const POSTGRES_MIGRATIONS: &[(i32, &str, &str)] = &[
     (1, "initial tapekeep archive schema", POSTGRES_SCHEMA_DDL),
     (
@@ -117,6 +121,11 @@ pub const POSTGRES_MIGRATIONS: &[(i32, &str, &str)] = &[
         8,
         "which installations have written to a session",
         POSTGRES_V8_MIGRATION_DDL,
+    ),
+    (
+        9,
+        "what each upload held, to tell a repeat from other content",
+        POSTGRES_V9_MIGRATION_DDL,
     ),
 ];
 
@@ -1337,6 +1346,26 @@ impl ArchiveStore for PostgresStore {
         }))
     }
 
+    async fn find_stopped_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<crate::StoppedToken>, StoreError> {
+        let client = self.client().await?;
+        let now = Utc::now().to_rfc3339();
+        let row = client
+            .query_opt(
+                "SELECT token_id, actor_handle FROM tokens
+                 WHERE token_hash = $1 AND (revoked_at IS NOT NULL OR expires_at <= $2)",
+                &[&token_hash, &now],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(row.map(|r| crate::StoppedToken {
+            token_id: r.get(0),
+            actor_handle: r.get(1),
+        }))
+    }
+
     async fn revoke_token(&self, token_id: &str, actor: &CallerContext) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
@@ -1387,6 +1416,7 @@ impl ArchiveStore for PostgresStore {
         batch: &BatchEnvelope,
     ) -> Result<IngestAck, StoreError> {
         batch.validate()?;
+        let content_sha256 = crate::upload_sha256(batch)?;
         let (batch, hidden) = crate::without_canaries(batch)?;
         let mut compressed_raws = Vec::with_capacity(batch.events.len());
         for ev in &batch.events {
@@ -1483,8 +1513,8 @@ impl ArchiveStore for PostgresStore {
                     "INSERT INTO ingest_batches
              (batch_idempotency_key, token_id, team_id, actor_handle, client_id,
               redactor_version, ruleset_sha256, redaction_counts_json,
-              accepted_count, dedup_count, received_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,0,$9)
+              accepted_count, dedup_count, received_at, content_sha256)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,0,$9,$10)
              ON CONFLICT(batch_idempotency_key) DO NOTHING",
                     &[
                         &key,
@@ -1496,6 +1526,7 @@ impl ArchiveStore for PostgresStore {
                         &batch.redaction_proof.ruleset_sha256,
                         &counts_json,
                         &now,
+                        &content_sha256,
                     ],
                 )
                 .await
@@ -1506,7 +1537,7 @@ impl ArchiveStore for PostgresStore {
             }
             if let Some(prev) = tx
                 .query_opt(
-                    "SELECT accepted_count, dedup_count FROM ingest_batches
+                    "SELECT accepted_count, dedup_count, content_sha256 FROM ingest_batches
                  WHERE batch_idempotency_key = $1 AND team_id = $2 AND actor_handle = $3",
                     &[&key, &team_id, &actor_handle],
                 )
@@ -1515,6 +1546,8 @@ impl ArchiveStore for PostgresStore {
             {
                 let prev_acc: i64 = prev.get(0);
                 let prev_dedup: i64 = prev.get(1);
+                let prev_sha256: Option<&[u8]> = prev.get(2);
+                crate::check_same_upload(batch_idempotency_key, prev_sha256, &content_sha256)?;
                 tx.commit().await.map_err(pg_err)?;
                 return Ok(IngestAck {
                     batch_idempotency_key: batch_idempotency_key.to_string(),
@@ -2049,7 +2082,6 @@ impl ArchiveStore for PostgresStore {
         let can_audit = caller.role.can_audit_private();
         let limit = filter.limit.clamp(1, MAX_SESSIONS_PER_PAGE) as i64;
         let offset = filter.offset as i64;
-        let has_err = filter.has_error.unwrap_or(false);
         let q = search_text(filter.query.as_deref());
         let tsquery = q.and_then(tsquery_expression);
         let since = filter.since.map(|d| d.to_rfc3339());
@@ -2084,7 +2116,7 @@ impl ArchiveStore for PostgresStore {
                    AND ($6::TEXT IS NULL OR s.repo_slug = $6)
                    AND ($7::TEXT IS NULL OR s.actor_handle = $7)
                    AND ($8::TEXT IS NULL OR s.primary_model = $8)
-                   AND (NOT $9 OR s.error_count > 0 {or_below})
+                   AND ($9::BOOL IS NULL OR (s.error_count > 0 {or_below}) = $9)
                    AND {found}
                    AND ($12::TEXT IS NULL OR s.ended_at COLLATE \"C\" >= $12)
                    AND ($13::TEXT IS NULL OR s.started_at COLLATE \"C\" <= $13)
@@ -2107,7 +2139,7 @@ impl ArchiveStore for PostgresStore {
                     &filter.repo_slug,
                     &filter.actor_handle,
                     &filter.model,
-                    &has_err,
+                    &filter.has_error,
                     &q,
                     &tsquery,
                     &since,
@@ -2120,7 +2152,13 @@ impl ArchiveStore for PostgresStore {
             )
             .await
             .map_err(pg_err)?;
-        Ok(rows.iter().map(session_summary).collect())
+        let found: Vec<SessionSummary> = rows.iter().map(session_summary).collect();
+        // why: the audit takes a connection of its own, and searches that each hold one would wait for each other
+        drop(client);
+        if let Some(entry) = crate::private_search_audit(caller, filter, &found) {
+            self.append_audit(entry).await?;
+        }
+        Ok(found)
     }
 
     async fn get_session_page(
@@ -2134,7 +2172,7 @@ impl ArchiveStore for PostgresStore {
         let mut client = self.client().await?;
         let ses = session_row(&client, caller, session_uid)
             .await?
-            .ok_or_else(|| StoreError::NotFound(format!("session '{session_uid}'")))?;
+            .ok_or_else(|| crate::no_such_session(session_uid))?;
 
         let in_team = caller.team_ids.iter().any(|t| t == &ses.team_id);
         let repo_ok = caller.allowed_repos.as_ref().is_none_or(|limit| {
@@ -2148,7 +2186,7 @@ impl ArchiveStore for PostgresStore {
                 || ses.actor_handle == caller.actor_handle
                 || caller.role.can_audit_private());
         if !allowed {
-            return Err(StoreError::Forbidden(crate::NOT_READABLE.into()));
+            return Err(crate::no_such_session(session_uid));
         }
         if ses.visibility == Visibility::Private && ses.actor_handle != caller.actor_handle {
             let tx = client.transaction().await.map_err(pg_err)?;

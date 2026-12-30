@@ -380,7 +380,7 @@ async fn one_team_sees_nothing_of_another_team() {
             assert!(
                 matches!(
                     store.get_session_detail(who, other_ses, false, 10, 0).await,
-                    Err(StoreError::Forbidden(_) | StoreError::NotFound(_))
+                    Err(StoreError::NotFound(_))
                 ),
                 "{db}: session detail"
             );
@@ -389,7 +389,7 @@ async fn one_team_sees_nothing_of_another_team() {
                 assert!(
                     matches!(
                         store.get_session_page(who, ses, false, 10, start).await,
-                        Err(StoreError::Forbidden(_) | StoreError::NotFound(_))
+                        Err(StoreError::NotFound(_))
                     ),
                     "{db}: page after an event of the other team"
                 );
@@ -1105,6 +1105,79 @@ async fn opening_someone_elses_private_session_is_written_to_the_audit_log() {
 }
 
 #[tokio::test]
+async fn a_hidden_session_is_answered_like_one_that_does_not_exist() {
+    for (db, store) in stores().await {
+        let red = Team::new(&store, "red").await;
+        let blue = Team::new(&store, "blue").await;
+        let (theirs, private, nowhere) = (uid("theirs"), uid("private"), uid("nowhere"));
+        blue.upload(&theirs, "Bash").await;
+        let (_, bobs_upload) = red
+            .token(&format!("bob{}", new_ulid()), TokenScope::Ingest, None)
+            .await;
+        let mut own = upsert(&private, None);
+        own.visibility = Some(Visibility::Private);
+        store
+            .ingest_batch(&bobs_upload, &new_ulid(), &batch(vec![own], vec![]))
+            .await
+            .unwrap();
+        let mut member = red.owner.clone();
+        member.role = OperatorRole::Member;
+        for hidden in [&theirs, &private, &nowhere] {
+            let said = store.get_session_detail(&member, hidden, true, 10, 0).await;
+            let said = said.unwrap_err().to_string();
+            assert_eq!(said, format!("not found: session '{hidden}'"), "{db}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn finding_someone_elses_private_session_is_written_to_the_audit_log() {
+    for (db, store) in stores().await {
+        let red = Team::new(&store, "red").await;
+        let (bob, session) = (format!("bob{}", new_ulid()), uid("private"));
+        let (_, bobs_upload) = red.token(&bob, TokenScope::Ingest, None).await;
+        let mut private = upsert(&session, None);
+        private.visibility = Some(Visibility::Private);
+        private.title = Some("Salary letter".into());
+        store
+            .ingest_batch(&bobs_upload, &new_ulid(), &batch(vec![private], vec![]))
+            .await
+            .unwrap();
+        let mut as_bob = red.owner.clone();
+        as_bob.actor_handle = bob.to_ascii_lowercase();
+        let mut member = red.owner.clone();
+        member.role = OperatorRole::Member;
+        member.actor_handle = "someone-else".into();
+        let search = async |who: &CallerContext, words: Option<&str>| {
+            let filter = SessionFilter {
+                query: words.map(Into::into),
+                ..everything()
+            };
+            store.list_sessions(who, &filter).await.unwrap().len()
+        };
+        let log = async || {
+            let log = store.list_audit(&red.owner, 500).await.unwrap();
+            log.into_iter()
+                .filter(|a| a.action == "session.audit_search_private")
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search(&as_bob, Some("salary")).await, 1, "{db}");
+        assert_eq!(search(&member, Some("salary")).await, 0, "{db}");
+        assert_eq!(search(&red.owner, Some("holiday")).await, 0, "{db}");
+        assert_eq!(search(&red.owner, None).await, 1, "{db}");
+        assert!(log().await.is_empty(), "{db}: nothing private was found");
+        assert_eq!(search(&red.owner, Some("salary")).await, 1, "{db}");
+        let log = log().await;
+        assert_eq!(log.len(), 1, "{db}");
+        assert_eq!(log[0].actor_handle, red.owner.actor_handle, "{db}");
+        for part in [&session, &as_bob.actor_handle] {
+            assert!(log[0].detail_json.contains(part.as_str()), "{db}");
+        }
+        assert!(!log[0].detail_json.to_lowercase().contains("salary"));
+    }
+}
+
+#[tokio::test]
 async fn disabling_a_person_stops_their_tokens_and_nobody_elses() {
     for (db, store) in stores().await {
         let red = Team::new(&store, "red").await;
@@ -1210,7 +1283,7 @@ async fn a_token_limited_to_a_repository_stays_inside_it() {
                 assert!(
                     matches!(
                         store.get_session_detail(&who, hidden, true, 10, 0).await,
-                        Err(StoreError::Forbidden(_))
+                        Err(StoreError::NotFound(_))
                     ),
                     "{db}: open"
                 );
@@ -1523,6 +1596,7 @@ const NOT_TEAM_DATA: &[(&str, &str)] = &[
     ),
     ("verify_operator_session", "decides who the caller is"),
     ("verify_bearer_token", "decides who the caller is"),
+    ("find_stopped_token", "needs the secret of that token"),
     (
         "revoke_operator_session",
         "needs the secret of that session",
@@ -2117,10 +2191,7 @@ async fn uploading_a_session_first_does_not_decide_who_reads_it() {
                     if thief == &limited {
                         assert_eq!(kept.repo_slug.as_deref(), repo, "{what}");
                         let seen = store.get_session_detail(&web_reader, &ses, true, 10, 0);
-                        assert!(
-                            matches!(seen.await, Err(StoreError::Forbidden(_))),
-                            "{what}"
-                        );
+                        assert!(matches!(seen.await, Err(StoreError::NotFound(_))), "{what}");
                         let again = batch(vec![upsert(&ses, Some(web))], vec![]);
                         let again = from_client("cli_thief", again);
                         let again = store.ingest_batch(thief, &new_ulid(), &again).await;
@@ -2128,10 +2199,7 @@ async fn uploading_a_session_first_does_not_decide_who_reads_it() {
                     }
                     assert_eq!(kept.visibility, Visibility::Private, "{what}");
                     let seen = store.get_session_detail(&teammate, &ses, true, 10, 0);
-                    assert!(
-                        matches!(seen.await, Err(StoreError::Forbidden(_))),
-                        "{what}"
-                    );
+                    assert!(matches!(seen.await, Err(StoreError::NotFound(_))), "{what}");
                 }
             }
         }

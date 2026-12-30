@@ -48,6 +48,7 @@ async fn spawn_test_server(store: Arc<dyn ArchiveStore>) -> (String, McpSessionS
         tokens_css: render_tokens_css(),
         trusted_proxies: Vec::new(),
         public_url: None,
+        mcp_oauth: Default::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -210,6 +211,9 @@ async fn someone_who_left_one_team_is_cut_off_there_and_stays_cut_off() {
     let mint = |handle: &str, team: &str, scope: &str, repo: &[&str]| {
         let mut args = vec!["token", "mint", "--handle", handle, "--team", team];
         args.extend(["--scope", scope]);
+        if team == "side" {
+            args.push("--create-team");
+        }
         args.extend(repo.iter().flat_map(|r| ["--repo", *r]));
         let (worked, said) = run(&args);
         let field = |name: &str| {
@@ -220,6 +224,11 @@ async fn someone_who_left_one_team_is_cut_off_there_and_stays_cut_off() {
     };
     assert!(run(&["init", "--handle", "ops", "--team", "core"]).0);
     let (_, _, _, core) = mint("frank", "core", "read", &[]);
+    let (worked, said, _, _) = mint("frank", "sied", "read", &[]);
+    assert!(
+        !worked && said.contains("no team 'sied', only: core"),
+        "{said}"
+    );
     let (_, _, _, side) = mint("frank", "side", "read", &[]);
     let (_, _, _, admin) = mint("ops", "core", "admin", &[]);
     let (_, _, _, web_admin) = mint("ops", "core", "admin", &["github.com/acme/web"]);

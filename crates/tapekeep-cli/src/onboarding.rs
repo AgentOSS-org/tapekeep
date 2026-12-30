@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::Client;
 use crate::own_server::proven_url;
+use crate::tables::for_reader;
 use serde_json::{Value, json};
 use tapekeep_redact::Redactor;
 use tapekeep_schema::{
@@ -65,12 +66,13 @@ impl CliError {
             }
         }
         if self.code == STOPPED {
-            eprintln!("{}", self.message);
+            eprintln!("{}", for_reader(&self.message));
             return;
         }
-        eprintln!("error [{}]: {}", self.code, self.message);
+        // why: the message can repeat what a server answered
+        eprintln!("error [{}]: {}", self.code, for_reader(&self.message));
         if !self.hint.is_empty() {
-            eprintln!("hint: {}", self.hint);
+            eprintln!("hint: {}", for_reader(&self.hint));
         }
     }
 }
@@ -232,6 +234,36 @@ pub struct McpBridgeCtx<'a> {
     pub feedback_enabled: bool,
     pub feedback_url: &'a str,
     pub redactor: &'a Redactor,
+}
+
+pub async fn answer_stdio_mcp_line(line: &str, ctx: &McpBridgeCtx<'_>) -> Option<Value> {
+    let Ok(Value::Array(batch)) = serde_json::from_str(line) else {
+        let answer = handle_stdio_mcp_line(line, ctx).await;
+        return answer.filter(|_| !is_notification(line));
+    };
+    let mut answers = Vec::new();
+    for message in batch.iter().map(Value::to_string) {
+        // why: only the server may judge a message that is no object, and it would take a nested list for a batch
+        if !message.starts_with('{') {
+            answers.push(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "a message must be a JSON object" }
+            }));
+        } else if let Some(answer) = handle_stdio_mcp_line(&message, ctx).await
+            && !is_notification(&message)
+        {
+            answers.push(answer);
+        }
+    }
+    if batch.is_empty() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "a batch must have a message" }
+        }));
+    }
+    (!answers.is_empty()).then_some(Value::Array(answers))
 }
 
 pub async fn handle_stdio_mcp_line(line: &str, ctx: &McpBridgeCtx<'_>) -> Option<Value> {
@@ -498,9 +530,7 @@ pub async fn run_stdio_mcp_bridge(ctx: &McpBridgeCtx<'_>) -> Result<(), CliError
                 "Ensure MCP client writes newline-delimited JSON-RPC to stdin.",
             )
         })?;
-        if let Some(resp) = handle_stdio_mcp_line(&line, ctx).await
-            && !is_notification(&line)
-        {
+        if let Some(resp) = answer_stdio_mcp_line(&line, ctx).await {
             let rendered = serde_json::to_string(&resp).unwrap_or_default();
             if writeln!(stdout, "{rendered}").is_err() || stdout.flush().is_err() {
                 break;
@@ -514,7 +544,7 @@ pub fn render_completions(shell: &str) -> Result<&'static str, CliError> {
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(r#"_tapekeep_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
-  local cmds="discover audit harnesses preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions uninstall"
+  local cmds="discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions update uninstall"
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
   fi
@@ -528,6 +558,7 @@ _tapekeep() {
     'discover:Scan read-only for installed local harnesses'
     'audit:Local forensics for expiring files, tokens, cache savings, and secrets'
     'harnesses:List standard harness paths and interactively add or remove custom profile folders'
+    'amp:Get your Amp chats with your own amp program, or stop getting them'
     'preview:Dry-run client-side secret redactor'
     'init:Initialize local opt-in config'
     'connect:One-command team onboarding with token verify, backfill, and background watcher'
@@ -548,6 +579,7 @@ _tapekeep() {
     'feedback:Opt-in default-OFF redacted feedback reporting'
     'doctor:Secret-redacted local and remote diagnostics'
     'completions:Generate shell completion scripts'
+    'update:Install the newest signed release'
     'uninstall:Remove installed binaries, completions, and service units'
   )
   _describe 'command' cmds
@@ -555,7 +587,7 @@ _tapekeep() {
 compdef _tapekeep tapekeep
 "#),
         "fish" => Ok(r#"complete -c tapekeep -f
-for cmd in discover audit harnesses preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions uninstall
+for cmd in discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions update uninstall
   complete -c tapekeep -n "__fish_use_subcommand" -a $cmd
 end
 "#),
@@ -707,6 +739,37 @@ mod tests {
             assert!(request.contains("bearer tk_mcp_test"), "{request}");
             assert!(!request.contains("mcp-session-id"), "{request}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_batch_gets_one_answer_for_each_message_with_an_id() {
+        let redactor = Redactor::compile(&RedactionPolicy::default(), [3u8; 32]).unwrap();
+        let http = Client::new();
+        let ctx = McpBridgeCtx {
+            http: &http,
+            remote_url: None,
+            remote_token: None,
+            local_archive: None,
+            feedback_enabled: false,
+            feedback_url: DEFAULT_FEEDBACK_URL,
+            redactor: &redactor,
+        };
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let ping = |id| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#);
+        let line = format!("[{},{note},7,{}]", ping(1), ping(2));
+        let answer = answer_stdio_mcp_line(&line, &ctx).await.unwrap();
+        let ids: Vec<&Value> = answer
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| &a["id"])
+            .collect();
+        assert_eq!(ids, [&json!(1), &Value::Null, &json!(2)]);
+        for silent in [format!("[{note}]"), note.into()] {
+            assert!(answer_stdio_mcp_line(&silent, &ctx).await.is_none());
+        }
+        let empty = answer_stdio_mcp_line("[]", &ctx).await.unwrap();
+        assert_eq!(empty["error"]["code"], -32600);
     }
 
     #[test]

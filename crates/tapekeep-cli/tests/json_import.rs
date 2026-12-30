@@ -109,13 +109,55 @@ fn broken_lines_are_named_and_the_rest_is_kept() {
 }
 
 #[test]
+fn input_that_is_not_one_message_per_line_is_a_mistake_in_the_input() {
+    let pretty = "{\n  \"role\": \"user\",\n  \"content\": \"hi\"\n}\n";
+    for (input, reason) in [
+        (pretty, "line 1: not complete JSON"),
+        ("{}\n", "line 1: no message fields"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let out = ingest(&home, input);
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{errors}");
+        for part in [reason, "E_INVALID_INPUT", "one JSON object per line"] {
+            assert!(errors.contains(part), "{part}: {errors}");
+        }
+        assert!(!errors.contains("tapekeep doctor"), "{errors}");
+        assert!(queued(&home).is_empty());
+    }
+}
+
+#[test]
 fn the_allowlist_counts_for_imports_too() {
     let home = tempfile::tempdir().unwrap();
     let out = run(&home, &["ingest"], &message(1, "private"));
     let errors = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2), "{errors}");
     assert!(errors.contains("1 message(s) held back"), "{errors}");
     assert!(queued(&home).is_empty());
+}
+
+#[test]
+fn json_says_why_the_allowlist_held_everything_back() {
+    let home = tempfile::tempdir().unwrap();
+    let list = ["init", "--allow-repo", "github.com/acme/billing"];
+    assert!(run(&home, &list, "").status.success());
+    let other = json!({"session_id": "o", "timestamp": 1_797_768_000, "repo_slug": "github.com/acme/other", "role": "user", "content": "hi"});
+    for input in [message(1, "no repo"), format!("{other}\n")] {
+        let out = run(&home, &["ingest", "--json"], &input);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["held_back"], 1);
+        let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        let error = &error["error"];
+        assert_eq!(error["code"], "E_INVALID_INPUT");
+        let said = error.to_string();
+        for part in ["`repo_slug`", "allowlist", "--allow-repo", "--all-repos"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("doctor"), "{said}");
+        assert!(queued(&home).is_empty());
+    }
 }
 
 #[test]

@@ -1,6 +1,9 @@
 use serde_json::{Map, Value, json};
 
 const MAX_DEPTH: usize = 40;
+// why: an empty record is 2 bytes here and about 1 KB once decoded, so 16 MiB of them would take 9 GB
+const MAX_ITEMS: usize = 100_000;
+const LONGEST_CHUNK_LINE: usize = 16 * 1024;
 
 type Fields = [(u64, &'static str, Shape)];
 
@@ -80,12 +83,26 @@ static ANY_VALUE: &Fields = &[
     (7, "bytesValue", Shape::Bytes),
 ];
 
-pub fn decode_logs(body: &[u8]) -> Option<Value> {
-    message(body, LOGS, 0)
+#[derive(Debug, PartialEq)]
+pub enum Unreadable {
+    Damaged,
+    TooManyItems,
 }
 
-pub fn decode_traces(body: &[u8]) -> Option<Value> {
-    message(body, SPANS, 0)
+pub fn decode_logs(body: &[u8]) -> Result<Value, Unreadable> {
+    decode(body, LOGS)
+}
+
+pub fn decode_traces(body: &[u8]) -> Result<Value, Unreadable> {
+    decode(body, SPANS)
+}
+
+fn decode(body: &[u8], fields: &Fields) -> Result<Value, Unreadable> {
+    let mut items_left = MAX_ITEMS + 1;
+    message(body, fields, 0, &mut items_left).ok_or(match items_left {
+        0 => Unreadable::TooManyItems,
+        _ => Unreadable::Damaged,
+    })
 }
 
 enum Raw<'a> {
@@ -93,7 +110,12 @@ enum Raw<'a> {
     Bytes(&'a [u8]),
 }
 
-fn message(mut rest: &[u8], fields: &Fields, depth: usize) -> Option<Value> {
+fn message(
+    mut rest: &[u8],
+    fields: &Fields,
+    depth: usize,
+    items_left: &mut usize,
+) -> Option<Value> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -119,9 +141,13 @@ fn message(mut rest: &[u8], fields: &Fields, depth: usize) -> Option<Value> {
             continue;
         };
         let value = match (shape, raw) {
-            (Shape::Message(inner), Raw::Bytes(b)) => message(b, inner, depth + 1)?,
+            (Shape::Message(inner), Raw::Bytes(b)) => message(b, inner, depth + 1, items_left)?,
             (Shape::Each(inner), Raw::Bytes(b)) => {
-                let item = message(b, inner, depth + 1)?;
+                *items_left -= 1;
+                if *items_left == 0 {
+                    return None;
+                }
+                let item = message(b, inner, depth + 1, items_left)?;
                 out.get_mut(*name)?.as_array_mut()?.push(item);
                 continue;
             }
@@ -222,34 +248,78 @@ pub fn gunzip(body: &[u8], limit: usize) -> Result<Vec<u8>, &'static str> {
     if flags & 2 != 0 {
         split(&mut rest, 2).ok_or(BROKEN)?;
     }
+    let (packed, trailer) = rest.split_last_chunk::<8>().ok_or(BROKEN)?;
     let out =
-        miniz_oxide::inflate::decompress_to_vec_with_limit(rest, limit).map_err(|e| {
+        miniz_oxide::inflate::decompress_to_vec_with_limit(packed, limit).map_err(|e| {
             match e.status {
                 miniz_oxide::inflate::TINFLStatus::HasMoreOutput => "larger than 16 MiB unpacked",
                 _ => BROKEN,
             }
         })?;
-    let size = rest.last_chunk().map(|b| u32::from_le_bytes(*b));
-    if size.map(|s| s as usize) == Some(out.len()) {
+    let size = u32::try_from(out.len()).map_err(|_| BROKEN)?;
+    if *trailer == (u64::from(size) << 32 | u64::from(crc32(&out))).to_le_bytes() {
         Ok(out)
     } else {
         Err(BROKEN)
     }
 }
 
-pub fn unchunk(mut rest: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let end = rest.windows(2).position(|w| w == b"\r\n")?;
-        let size = std::str::from_utf8(&rest[..end]).ok()?;
-        let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
-        rest = &rest[end + 2..];
-        if size == 0 {
-            return Some(out);
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut at = 0u32;
+    while at < 256 {
+        let mut crc = at;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ ((crc & 1) * 0xedb8_8320);
+            bit += 1;
         }
-        out.extend_from_slice(split(&mut rest, size)?);
-        if split(&mut rest, 2)? != b"\r\n" {
-            return None;
+        table[at as usize] = crc;
+        at += 1;
+    }
+    table
+};
+
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(u32::MAX, |crc, byte| {
+        CRC_TABLE[usize::from(crc.to_le_bytes()[0] ^ byte)] ^ crc >> 8
+    })
+}
+
+#[derive(Default)]
+pub struct Chunks {
+    read: usize,
+    pub joined: Vec<u8>,
+}
+
+impl Chunks {
+    // why: `None` is damage, and `Some(false)` waits for more, so a sender with damaged chunks hears of it at once
+    pub fn take(&mut self, body: &[u8]) -> Option<bool> {
+        loop {
+            let rest = &body[self.read..];
+            let end = rest.windows(2).position(|w| w == b"\r\n");
+            let line = &rest[..end.unwrap_or(rest.len())];
+            let digits = line.split(|b| *b == b';').next()?.trim_ascii();
+            if line.len() > LONGEST_CHUNK_LINE || !digits.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let Some(end) = end else {
+                return Some(false);
+            };
+            let size = usize::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+            let rest = &rest[end + 2..];
+            if size == 0 {
+                let whole = rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n");
+                return (whole || rest.len() <= LONGEST_CHUNK_LINE).then_some(whole);
+            }
+            let Some((data, after)) = rest.split_at_checked(size) else {
+                return Some(false);
+            };
+            if !after.starts_with(b"\r\n") {
+                return b"\r\n".starts_with(after).then_some(false);
+            }
+            self.joined.extend_from_slice(data);
+            self.read = body.len() - after.len() + 2;
         }
     }
 }
@@ -297,18 +367,19 @@ mod tests {
 
     #[test]
     fn messages_are_right_for_every_input_up_to_2_bytes() {
+        let damaged = Err(&Unreadable::Damaged);
         let nothing = json!({"resourceLogs": []});
         let one_empty = json!({"resourceLogs": [{"scopeLogs": []}]});
-        assert_eq!(decode_logs(&[]).as_ref(), Some(&nothing));
+        assert_eq!(decode_logs(&[]).as_ref(), Ok(&nothing));
         for key in 0..=u8::MAX {
-            assert_eq!(decode_logs(&[key]), None, "{key:02x}");
+            assert_eq!(decode_logs(&[key]).as_ref(), damaged, "{key:02x}");
             for next in 0..=u8::MAX {
                 let expected = match (key >> 3, key & 7, next) {
-                    _ if key > 0x7f => None,
-                    (1, 2, 0) => Some(&one_empty),
-                    (1, ..) => None,
-                    (_, 0, 0..=0x7f) | (_, 2, 0) => Some(&nothing),
-                    _ => None,
+                    _ if key > 0x7f => damaged,
+                    (1, 2, 0) => Ok(&one_empty),
+                    (1, ..) => damaged,
+                    (_, 0, 0..=0x7f) | (_, 2, 0) => Ok(&nothing),
+                    _ => damaged,
                 };
                 let found = decode_logs(&[key, next]);
                 assert_eq!(found.as_ref(), expected, "{key:02x} {next:02x}");
@@ -321,9 +392,9 @@ mod tests {
         let mut body = vec![0x10];
         body.extend([0x80; 9]);
         body.push(1);
-        assert!(decode_logs(&body).is_some());
+        assert!(decode_logs(&body).is_ok());
         body[10] = 2;
-        assert_eq!(decode_logs(&body), None);
+        assert_eq!(decode_logs(&body), Err(Unreadable::Damaged));
     }
 
     #[test]
@@ -331,6 +402,80 @@ mod tests {
         let mut body = vec![0x0a];
         body.extend([0xff; 9]);
         body.push(1);
-        assert_eq!(decode_logs(&body), None);
+        assert_eq!(decode_logs(&body), Err(Unreadable::Damaged));
+    }
+
+    #[test]
+    fn a_request_stops_at_the_most_items_it_may_have() {
+        let full = [0x0a, 0].repeat(MAX_ITEMS);
+        assert!(decode_logs(&full).is_ok());
+        let one_more = [&full[..], &[0x0a, 0]].concat();
+        assert_eq!(decode_logs(&one_more), Err(Unreadable::TooManyItems));
+        assert_eq!(decode_traces(&one_more), Err(Unreadable::TooManyItems));
+        let cut = [&full[..], &[0x0a]].concat();
+        assert_eq!(decode_logs(&cut), Err(Unreadable::Damaged));
+
+        let mut inner = Vec::new();
+        put_text(&mut inner, 2, &[0x12, 0].repeat(MAX_ITEMS / 2));
+        let mut nested = Vec::new();
+        put_text(&mut nested, 1, &inner);
+        assert!(decode_logs(&nested).is_ok());
+        assert_eq!(
+            decode_logs(&nested.repeat(2)),
+            Err(Unreadable::TooManyItems)
+        );
+    }
+
+    #[test]
+    fn a_gzip_body_must_match_its_checksum_and_size() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        let text = b"hello hello hello";
+        let mut packed = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0];
+        packed.extend(miniz_oxide::deflate::compress_to_vec(text, 6));
+        let trailer = packed.len();
+        packed.extend(crc32(text).to_le_bytes());
+        packed.extend(17u32.to_le_bytes());
+        assert_eq!(gunzip(&packed, 17).as_deref(), Ok(&text[..]));
+        for at in trailer..packed.len() {
+            let mut wrong = packed.clone();
+            wrong[at] ^= 1;
+            assert!(gunzip(&wrong, 17).is_err(), "byte {at}");
+        }
+        for len in 0..packed.len() {
+            assert!(gunzip(&packed[..len], 17).is_err(), "cut to {len}");
+        }
+    }
+
+    #[test]
+    fn chunks_are_the_same_however_they_arrive() {
+        let body = b"2;a=b\r\n{\"\r\n00A\r\n0123456789\r\n0\r\nX: y\r\n\r\n";
+        for step in 1..=body.len() {
+            let mut chunks = Chunks::default();
+            for end in (step..body.len()).step_by(step) {
+                assert_eq!(chunks.take(&body[..end]), Some(false), "{step} {end}");
+            }
+            assert_eq!(chunks.take(body), Some(true), "{step}");
+            assert_eq!(chunks.joined, b"{\"0123456789");
+        }
+    }
+
+    #[test]
+    fn broken_chunks_are_noticed_at_once() {
+        for body in [
+            &b"zz"[..],
+            b"zz\r\n{}\r\n0\r\n\r\n",
+            b"\r\n",
+            b"-1\r\n",
+            b"+2\r\n{}\r\n",
+            b"0x2\r\n{}\r\n",
+            b"2\r\n{}x",
+            b"2\r\n{}\rx",
+            b"2\r\n{}\r\nz",
+            b"11111111111111111\r\n",
+            &[b'0'; LONGEST_CHUNK_LINE + 1],
+        ] {
+            let text = String::from_utf8_lossy(body);
+            assert_eq!(Chunks::default().take(body), None, "{text}");
+        }
     }
 }

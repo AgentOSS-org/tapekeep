@@ -32,6 +32,7 @@ async fn parity_across_http_mcp_openapi_readyz_metrics_and_protocol_skew() {
         tokens_css: String::new(),
         trusted_proxies: Vec::new(),
         public_url: None,
+        mcp_oauth: Default::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

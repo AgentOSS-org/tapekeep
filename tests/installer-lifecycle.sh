@@ -96,7 +96,7 @@ seed_data() {
   printf 'client_id = "cli_01TEST"\nhost_label = "h"\n' > "$CFG/config.toml"
   touch "$CFG/redact.toml" "$CFG/traceignore" "$CFG/config.toml.new-01TEST"
   printf 'a%.0s' {1..64} > "$STATE/redact-placeholder.key"
-  touch "$STATE"/{allowlist-stops.json,amp-chats.json,chats-without-folder.json,client.db,client.db-wal,closed-folders.json,collector.lock,import.lock,last-poll-errors.json,last-update,last-update-check,local-archive.db,local-archive.db-shm,local-archive.db.pre-v2.bak,local-archive.db.server,local-archive.db.server.lock,older-chats.json,tapekeepd.log,tapekeepd.pid,traceignore-left-out.json,up.lock,update.lock} "$STATE/spool/a.zst"
+  touch "$STATE"/{allowlist-stops.json,amp-chats.json,chats-without-folder.json,client.db,client.db-wal,closed-folders.json,collector.lock,import.lock,last-poll-errors.json,last-update,last-update-check,local-archive.db,local-archive.db-shm,local-archive.db.pre-v2.bak,local-archive.db.server,local-archive.db.server.lock,mcp-configs.json,older-chats.json,tapekeepd.log,tapekeepd.pid,traceignore-left-out.json,up.lock,update.lock} "$STATE/spool/a.zst"
 }
 seed_unit() {
   printf '[Unit]\nDescription=Tapekeep Local Loopback Archive Server\n[Service]\nExecStart=%s --db x serve\n' "$1" > "$UNITS/tapekeepd.service"
@@ -253,11 +253,41 @@ fi
 
 new_home blocked
 mkdir -p "$TMP/blocked"
-printf '#!/bin/sh\necho "curl: (22) The requested URL returned error: 403" >&2\nexit 22\n' > "$TMP/blocked/curl"
-chmod +x "$TMP/blocked/curl"
-if env -i HOME="$H" PATH="$TMP/blocked:$STUB:/usr/bin:/bin" sh "$INSTALLER" --version v0.1.0 --no-run-demo > "$TMP/out" 2>&1; then fail "a blocked download was taken for an install"; fi
-grep -q '^error: https://get.tapekeep.dev/v0.1.0/SHA256SUMS could not be downloaded; nothing was installed$' "$TMP/out" || fail "it does not name the address that is blocked"
-[[ -z "$(ls -A "$BIN")" ]] || fail "a blocked download left files behind"
+blocked() {
+  printf '#!/bin/sh\n%s\n' "$1" > "$TMP/blocked/curl"
+  chmod +x "$TMP/blocked/curl"
+  if env -i HOME="$H" PATH="$TMP/blocked:$STUB:/usr/bin:/bin" sh "$INSTALLER" "${@:2}" --no-run-demo > "$TMP/out" 2>&1; then fail "a blocked download was taken for an install"; fi
+  [[ -z "$(ls -A "$BIN")" ]] || fail "a blocked download left files behind"
+}
+BY_HAND=https://github.com/AgentOSS-org/tapekeep/releases
+while IFS='|' read -r code message; do
+  blocked "echo 'curl: ($code) $message' >&2; exit $code" --version v0.1.0
+  grep -qF "curl: ($code) $message" "$TMP/out" || fail "it hides what curl said"
+  grep -q '^error: https://get.tapekeep.dev/v0.1.0/SHA256SUMS could not be downloaded; nothing was installed$' "$TMP/out" || fail "it does not name the address that is blocked"
+  if [[ "$message" == *403* ]]; then
+    grep -q "proxy, VPN or firewall may be blocking.*$BY_HAND" "$TMP/out" || fail "it does not say what may block the download: $message"
+  elif grep -q 'firewall' "$TMP/out"; then
+    fail "it blames a firewall for: $message"
+  fi
+done <<'EOF'
+22|The requested URL returned error: 403
+56|CONNECT tunnel failed, response 403
+56|Received HTTP code 403 from proxy after CONNECT
+22|The requested URL returned error: 404
+6|Could not resolve host: get.tapekeep.dev
+EOF
+
+page_for() {
+  printf '%s\n' 'url= out=' 'while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; https://*) url="$1" ;; esac; shift; done' \
+    "case \"\$url\" in $1) printf '\\n <!DOCTYPE html><title>Sign in</title>' > \"\$out\" ;; *) cp \"$SERVED/\${url#https://get.tapekeep.dev/}\" \"\$out\" ;; esac"
+}
+for file in SHA256SUMS SHA256SUMS.sig "tapekeep-$TARGET.tar.gz" releases.json; do
+  if [[ "$file" == releases.json ]]; then where="$file" version=(); else where="v0.1.0/$file" version=(--version v0.1.0); fi
+  blocked "$(page_for "*/$file")" "${version[@]}"
+  grep -qF "error: a web page came back instead of the release file https://get.tapekeep.dev/$where; nothing was installed" "$TMP/out" || fail "it does not say that a web page came back for $file"
+  grep -qF "$BY_HAND" "$TMP/out" || fail "it does not say where to get $file by hand"
+  if grep -q 'signature' "$TMP/out"; then fail "it calls a web page a wrong signature"; fi
+done
 
 new_home path-set
 env -i HOME="$H" PATH="$BIN:$STUB:/usr/bin:/bin" sh "$INSTALLER" --version v0.1.0 --no-run-demo > "$TMP/out" 2>&1 || fail "install with a working PATH failed"

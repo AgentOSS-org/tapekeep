@@ -23,6 +23,18 @@ const GOOSE_TABLES: &str = "
     CREATE TABLE usage_ledger (id INTEGER PRIMARY KEY, session_id, created_timestamp, model,
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_source);";
 
+// why: columns of OpenCode without strict constraints so damaged or empty values are covered too
+const OPENCODE_TABLES: &str = "
+    CREATE TABLE session (id, project_id, parent_id, slug, directory, title, version,
+        time_created, time_updated);
+    CREATE TABLE message (id, session_id, time_created, time_updated, data);
+    CREATE TABLE part (id, message_id, session_id, time_created, time_updated, data);
+    CREATE TABLE session_message (id, session_id, type, seq, time_created, time_updated, data);";
+
+const GROK_TABLES: &str = "
+    CREATE TABLE ItemTable (key TEXT, value BLOB);
+    CREATE TABLE cursorDiskKV (key TEXT, value BLOB);";
+
 struct Database {
     conn: Connection,
     path: PathBuf,
@@ -96,6 +108,22 @@ thread_local! {
         GOOSE_TABLES,
         &["sessions", "messages", "usage_ledger"],
     );
+    static OPENCODE: Database = Database::new(
+        "opencode.db",
+        OPENCODE_TABLES,
+        &["session", "message", "part", "session_message"],
+    );
+    static GROK: Database = {
+        let db = Database::new(
+            "grok/agent-host/sessions/s1/session.sqlite",
+            GROK_TABLES,
+            &["ItemTable", "cursorDiskKV"],
+        );
+        // why: Grok reads meta.json beside session.sqlite before reading the database
+        let meta = db.path.with_file_name("meta.json");
+        let _ = std::fs::write(&meta, r#"{"title":"fuzz","createdAtMs":1766300000000}"#);
+        db
+    };
 }
 
 // why: a line is `key<tab>value`; without a tab it is a whole message, so the shared samples work here too
@@ -147,5 +175,114 @@ pub fn goose(data: &[u8]) {
     GOOSE.with(|db| {
         db.fill(rows);
         db.read_twice(HarnessKind::Goose);
+    });
+}
+
+// why: `s`, `m`, `p`, `sm` with a tab start a row; any other line becomes a message and part under session `s1`
+pub fn opencode(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let mut rows: Vec<(&'static str, Vec<Value>)> = vec![(
+        "INSERT INTO session VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        vec![
+            Value::Text("s1".into()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Text("/tmp/fuzz".into()),
+            Value::Text("fuzz".into()),
+            Value::Null,
+            Value::Integer(1_766_300_000_000),
+            Value::Integer(1_766_300_001_000),
+        ],
+    )];
+    for (n, line) in text.lines().enumerate() {
+        if let Some(rest) = line.strip_prefix("s\t") {
+            rows.push((
+                "INSERT INTO session VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                columns(rest, 9),
+            ));
+        } else if let Some(rest) = line.strip_prefix("m\t") {
+            rows.push((
+                "INSERT INTO message VALUES (?1, ?2, ?3, ?4, ?5)",
+                columns(rest, 5),
+            ));
+        } else if let Some(rest) = line.strip_prefix("p\t") {
+            rows.push((
+                "INSERT INTO part VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                columns(rest, 6),
+            ));
+        } else if let Some(rest) = line.strip_prefix("sm\t") {
+            rows.push((
+                "INSERT INTO session_message VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                columns(rest, 7),
+            ));
+        } else {
+            let id = format!("m{n}");
+            rows.push((
+                "INSERT INTO message VALUES (?1, 's1', 1766300000000, 1766300001000, ?2)",
+                vec![Value::Text(id.clone()), Value::Text(line.into())],
+            ));
+            rows.push((
+                "INSERT INTO part VALUES (?1, ?2, 's1', 1766300000000, 1766300001000, ?3)",
+                vec![
+                    Value::Text(format!("p{n}")),
+                    Value::Text(id),
+                    Value::Text(line.into()),
+                ],
+            ));
+        }
+    }
+    OPENCODE.with(|db| {
+        db.fill(rows.into_iter());
+        db.read_twice(HarnessKind::OpenCode);
+    });
+}
+
+// why: supports both `ItemTable/<key><tab><json>` rows and raw protobuf bytes stored directly as the root blob
+pub fn grok(data: &[u8]) {
+    const ROOT_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+    let text = String::from_utf8_lossy(data);
+    let mut has_manifest = false;
+    let mut rows: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    for line in text.lines() {
+        let Some((key, val)) = line.split_once('\t') else {
+            continue;
+        };
+        if let Some(item_key) = key.strip_prefix("ItemTable/") {
+            if item_key == "agentHost:sessionManifest" {
+                has_manifest = true;
+            }
+            rows.push((
+                "INSERT INTO ItemTable VALUES (?1, ?2)",
+                vec![Value::Text(item_key.into()), Value::Text(val.into())],
+            ));
+        } else {
+            rows.push((
+                "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+                vec![
+                    Value::Text(format!("agentKv:blob:{key}")),
+                    Value::Blob(val.as_bytes().to_vec()),
+                ],
+            ));
+        }
+    }
+    if !has_manifest {
+        rows.push((
+            "INSERT INTO ItemTable VALUES ('agentHost:sessionManifest', ?1)",
+            vec![Value::Text(format!(
+                r#"{{"latestRootBlobIdHex":"{ROOT_HEX}"}}"#
+            ))],
+        ));
+        rows.push((
+            "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+            vec![
+                Value::Text(format!("agentKv:blob:{ROOT_HEX}")),
+                Value::Blob(data.to_vec()),
+            ],
+        ));
+    }
+    GROK.with(|db| {
+        db.fill(rows.into_iter());
+        db.read_twice(HarnessKind::Grok);
     });
 }

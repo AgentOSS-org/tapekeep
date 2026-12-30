@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-auth"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "argon2",
  "base64",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-cli"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anstyle-query",
  "anyhow",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-export"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "chrono",
  "serde",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-harnesses"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "chrono",
  "criterion",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-mcp"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-redact"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -2316,12 +2316,13 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "unicode-normalization",
  "zeroize",
 ]
 
 [[package]]
 name = "tapekeep-schema"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "blake3",
  "chrono",
@@ -2338,10 +2339,11 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-server"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "chrono",
  "clap",
  "futures-util",
@@ -2352,6 +2354,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tapekeep-auth",
  "tapekeep-export",
  "tapekeep-mcp",
@@ -2363,12 +2366,13 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing-subscriber",
+ "url",
  "zstd",
 ]
 
 [[package]]
 name = "tapekeep-spool"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "chrono",
  "proptest",
@@ -2382,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "tapekeep-store"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "chrono",

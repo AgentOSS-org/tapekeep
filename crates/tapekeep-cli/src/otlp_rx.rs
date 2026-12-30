@@ -14,14 +14,18 @@ use tapekeep_schema::{E_INTERNAL, E_USAGE, HarnessKind, derive_session_uid};
 use tapekeep_spool::Queue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::json_import::{ImportReport, ImportTarget, import_lines};
 use crate::older_chats::OlderChats;
 use crate::onboarding::CliError;
-use crate::otlp_wire::{self, gunzip, unchunk};
+use crate::otlp_wire::{self, Chunks, Unreadable, gunzip};
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const LARGE_BODY_BYTES: usize = 64 * 1024;
+// why: a decoded request can take over 100 MB, and many at once would add up
+static LARGE_REQUESTS: Semaphore = Semaphore::const_new(2);
 const MAX_REMEMBERED_EVENTS: usize = 200_000;
 const ACCEPT_AGAIN: Duration = Duration::from_millis(200);
 const OTLP_CONN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -234,6 +238,10 @@ async fn answer(mut stream: TcpStream, receiver: OtlpReceiver) -> Result<()> {
         }
     };
     let is_protobuf = request.is_protobuf;
+    let _turn = match request.body.len() > LARGE_BODY_BYTES {
+        true => Some(LARGE_REQUESTS.acquire().await?),
+        false => None,
+    };
     let (code, body) = tokio::task::spawn_blocking(move || respond(&receiver, &request)).await?;
     let sent = write_http(&mut stream, code, is_protobuf, &body);
     tokio::time::timeout(OTLP_CONN_TIMEOUT, sent).await?
@@ -256,6 +264,15 @@ fn respond(receiver: &OtlpReceiver, request: &Request) -> (u16, Vec<u8>) {
         _ => return failed(404, "not found"),
     };
     let body = request.body.as_slice();
+    let decoded = |document: Result<Value, Unreadable>| {
+        document.map(Some).map_err(|e| match e {
+            Unreadable::Damaged => failed(400, "nothing saved: not complete OTLP protobuf"),
+            Unreadable::TooManyItems => failed(
+                413,
+                "nothing saved: more than 100000 records and attributes in one request, send smaller batches",
+            ),
+        })
+    };
     let document = match (path, is_protobuf) {
         ("/v1/metrics", _) => {
             let outcome = Outcome {
@@ -264,18 +281,21 @@ fn respond(receiver: &OtlpReceiver, request: &Request) -> (u16, Vec<u8>) {
             };
             return (200, outcome.otlp(is_protobuf, rejected_name));
         }
-        ("/v1/logs", true) => otlp_wire::decode_logs(body),
-        ("/v1/traces", true) => otlp_wire::decode_traces(body),
+        ("/v1/logs", true) => decoded(otlp_wire::decode_logs(body)),
+        ("/v1/traces", true) => decoded(otlp_wire::decode_traces(body)),
         (_, true) => return failed(415, "send JSON lines here, not protobuf"),
-        _ => serde_json::from_slice::<Value>(body)
+        _ => Ok(serde_json::from_slice::<Value>(body)
             .ok()
-            .filter(|d| d.get("resourceLogs").is_some() || d.get("resourceSpans").is_some()),
+            .filter(|d| d.get("resourceLogs").is_some() || d.get("resourceSpans").is_some())),
+    };
+    let document = match document {
+        Ok(document) => document,
+        Err(answer) => return answer,
     };
     let result = match document {
         Some(document) => receiver
             .store(&document)
             .map(|outcome| (200, outcome.otlp(is_protobuf, rejected_name))),
-        None if is_protobuf => return failed(400, "nothing saved: not complete OTLP protobuf"),
         None if body == b"{}" && path != "/v1/events" => return (200, b"{}".to_vec()),
         None => match receiver.store_lines(body) {
             Ok(Err(reason)) => return failed(400, &format!("nothing saved: {reason}")),
@@ -303,12 +323,17 @@ impl OtlpReceiver {
         }
     }
 
-    // why: what waits was said before the change, and belongs where the messages went until now
+    // why: holding memory across the flush and swap keeps waiting messages from landing on the wrong server
     fn take_over(&self, settings: CaptureSettings) {
+        let mut memory = locked(&self.memory);
         let now = self.settings();
         let goes_elsewhere = (&now.server, &now.namespace, now.send_from)
             != (&settings.server, &settings.namespace, settings.send_from);
-        if goes_elsewhere && let Err(e) = self.store_waiting(Duration::ZERO) {
+        if goes_elsewhere
+            && memory.lines.is_waiting(Duration::ZERO)
+            && let Err(e) =
+                self.store_what_locked(&mut memory, |lines| lines.add_waiting(Duration::ZERO))
+        {
             eprintln!("tapekeep: the last telemetry messages could not be stored: {e:#}");
         }
         *locked(&self.settings) = settings;
@@ -346,14 +371,23 @@ impl OtlpReceiver {
     }
 
     pub fn store_waiting(&self, age: Duration) -> Result<()> {
-        if locked(&self.memory).lines.is_waiting(age) {
-            self.store_what(|lines| lines.add_waiting(age))?;
+        let mut memory = locked(&self.memory);
+        if memory.lines.is_waiting(age) {
+            self.store_what_locked(&mut memory, |lines| lines.add_waiting(age))?;
         }
         Ok(())
     }
 
     fn store_what(&self, add: impl FnOnce(&mut JsonLines)) -> Result<Outcome> {
         let mut memory = locked(&self.memory);
+        self.store_what_locked(&mut memory, add)
+    }
+
+    fn store_what_locked(
+        &self,
+        memory: &mut Memory,
+        add: impl FnOnce(&mut JsonLines),
+    ) -> Result<Outcome> {
         let logged = Arc::clone(&memory.logged);
         // why: all of one request goes to one server, also when the settings change in the middle
         let settings = self.settings();
@@ -397,7 +431,7 @@ impl OtlpReceiver {
             outcome.notes.push((*note).to_string());
         }
         self.count_older(lines.older_chats, &settings);
-        self.tell_what_stays_here(&mut memory, &outcome);
+        self.tell_what_stays_here(memory, &outcome);
         Ok(outcome)
     }
 
@@ -565,17 +599,16 @@ async fn read_request(stream: &mut TcpStream) -> Result<Result<Request, Refusal>
     let too_large = Ok(Err(Refusal(413, "larger than 16 MiB")));
     match header("transfer-encoding") {
         Some("chunked") => {
-            let whole = loop {
-                let may_be_whole = body.ends_with(b"\r\n\r\n");
-                if let Some(whole) = may_be_whole.then(|| unchunk(&body)).flatten() {
-                    break whole;
+            let mut chunks = Chunks::default();
+            loop {
+                match chunks.take(&body) {
+                    Some(true) => break,
+                    None => return Ok(Err(Refusal(400, "the chunked body is damaged"))),
+                    Some(false) if body.len() > MAX_BODY_BYTES => return too_large,
+                    Some(false) => read_more(stream, &mut body).await?,
                 }
-                if body.len() > MAX_BODY_BYTES {
-                    return too_large;
-                }
-                read_more(stream, &mut body).await?;
-            };
-            body = whole;
+            }
+            body = chunks.joined;
         }
         Some(_) => return Ok(Err(Refusal(501, "unknown Transfer-Encoding"))),
         None => {

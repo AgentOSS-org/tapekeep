@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +13,8 @@ use tapekeep_auth::{
 use tapekeep_schema::{DEFAULT_WORKSPACE_ID, PROTOCOL_VERSION, Visibility, new_ulid};
 use tapekeep_server::own_server::{Connection, OnlyServer, prove_in};
 use tapekeep_server::{
-    AppState, build_router, current_binary_sha256, seed_demo_archive, tokens_css::render_tokens_css,
+    AppState, build_router, check_trusted_proxies, current_binary_sha256, is_https,
+    seed_demo_archive, tokens_css::render_tokens_css,
 };
 use tapekeep_store::{
     ArchiveStore, CallerContext, OperatorRecord, PostgresStore, SqliteStore, TeamRecord,
@@ -58,7 +60,7 @@ enum Command {
         listen: SocketAddr,
         #[arg(
             long,
-            help = "Set Secure attribute on session cookies (enable behind HTTPS)"
+            help = "Set Secure attribute on session cookies (always on with an https:// --public-url)"
         )]
         secure_cookies: bool,
         #[arg(
@@ -69,7 +71,7 @@ enum Command {
         trusted_proxies: Vec<String>,
         #[arg(
             long,
-            help = "Canonical external HTTPS base URL when served behind a reverse proxy"
+            help = "Canonical external HTTPS base URL when served behind a reverse proxy. With https://, browsers send the sign-in cookie only over HTTPS"
         )]
         public_url: Option<String>,
     },
@@ -80,6 +82,7 @@ enum Command {
         #[arg(
             long,
             env = "TAPEKEEP_INIT_PASSWORD",
+            hide_env_values = true,
             help = "Owner console password (also reads TAPEKEEP_INIT_PASSWORD)"
         )]
         password: String,
@@ -100,6 +103,7 @@ enum Command {
         #[arg(
             long,
             env = "TAPEKEEP_NEW_PASSWORD",
+            hide_env_values = true,
             help = "New console password (also reads TAPEKEEP_NEW_PASSWORD)"
         )]
         password: String,
@@ -129,7 +133,10 @@ enum Command {
         #[arg(long, help = "Write diagnostics report to a file instead of stdout")]
         out: Option<PathBuf>,
     },
-    #[command(about = "Create a WAL-consistent mode-0600 SQLite backup snapshot")]
+    #[command(
+        about = "Create a WAL-consistent mode-0600 SQLite backup snapshot",
+        long_about = "Create a WAL-consistent mode-0600 SQLite backup snapshot.\n\nA backup copies the entire archive database, including operator password hashes and token hashes and prefixes. Store it like a private database dump."
+    )]
     Backup {
         #[arg(help = "Destination backup file path")]
         dest: PathBuf,
@@ -157,7 +164,7 @@ enum UserAction {
         #[arg(
             long,
             default_value = "member",
-            help = "Role: owner, member, or auditor"
+            help = "Role: owner, admin, member, or auditor"
         )]
         role: String,
         #[arg(
@@ -169,6 +176,8 @@ enum UserAction {
         password: String,
         #[arg(long, default_value = "engineering", help = "Team slug")]
         team: String,
+        #[arg(long, help = "Create the team if it does not exist yet")]
+        create_team: bool,
     },
     #[command(about = "Disable a person: sign out their login and revoke all their tokens")]
     Disable {
@@ -214,6 +223,8 @@ enum TokenAction {
         scope: String,
         #[arg(long, default_value = "engineering", help = "Team slug")]
         team: String,
+        #[arg(long, help = "Create the team if it does not exist yet")]
+        create_team: bool,
         #[arg(
             long,
             help = "Optional allowed repository slug restriction (repeatable)"
@@ -268,6 +279,23 @@ fn known_team<'a>(teams: &'a [TeamRecord], slug: Option<&str>) -> anyhow::Result
     bail!("there is no team '{slug}', only: {}", known.join(", "))
 }
 
+async fn team_for(store: &dyn ArchiveStore, slug: &str, may_create: bool) -> Result<TeamRecord> {
+    let teams = store.list_teams().await?;
+    // why: `ensure_team` reads the name this way too
+    let slug = slug.trim().to_ascii_lowercase();
+    if may_create || teams.iter().any(|t| t.slug == slug) {
+        return Ok(store.ensure_team(&slug, &slug, Visibility::Team).await?);
+    }
+    if teams.is_empty() {
+        bail!("there is no team yet. Run `tapekeepd init` first, or add --create-team");
+    }
+    let known: Vec<&str> = teams.iter().map(|t| t.slug.as_str()).collect();
+    bail!(
+        "there is no team '{slug}', only: {}. Nothing was created. Name one of them with --team, or add --create-team for a new team",
+        known.join(", ")
+    )
+}
+
 fn first_owner(people: &[OperatorRecord]) -> Option<&OperatorRecord> {
     let owners = people
         .iter()
@@ -313,6 +341,12 @@ async fn main() -> Result<()> {
                 "`tapekeepd restore` applies to local SQLite WAL databases; use pg_restore for PostgreSQL"
             );
         }
+        // why: a running server would go on writing to the replaced file, and those chats would be lost
+        let _only = if cli.db.exists() {
+            Some(OnlyServer::of(&cli.db).await?)
+        } else {
+            None
+        };
         let prev = SqliteStore::restore_from(&cli.db, &src)?;
         println!(
             "Restored SQLite archive {} from {}.",
@@ -347,6 +381,7 @@ async fn main() -> Result<()> {
             tokens_css: render_tokens_css(),
             trusted_proxies: Vec::new(),
             public_url: None,
+            mcp_oauth: Default::default(),
         };
         let app = build_router(state);
         let listener = TcpListener::bind(listen).await?;
@@ -381,7 +416,25 @@ async fn main() -> Result<()> {
         );
     }
 
+    if let Command::Serve {
+        trusted_proxies, ..
+    } = &cli.cmd
+    {
+        check_trusted_proxies(trusted_proxies).map_err(anyhow::Error::msg)?;
+    }
+
+    let is_local_server = cli.postgres_url.is_none() && matches!(cli.cmd, Command::Serve { .. });
+    // why: an archive opened before the lock could be the old one that a restore is just replacing
+    let mut only = if is_local_server && cli.db.exists() {
+        Some(OnlyServer::of(&cli.db).await?)
+    } else {
+        None
+    };
     let (store, backend_label) = open_store(&cli.db, cli.postgres_url.as_deref()).await?;
+    // why: the lock lies beside the archive, so a new archive has to be made first
+    if is_local_server && only.is_none() {
+        only = Some(OnlyServer::of(&cli.db).await?);
+    }
 
     match cli.cmd {
         Command::Serve {
@@ -390,10 +443,6 @@ async fn main() -> Result<()> {
             trusted_proxies,
             public_url,
         } => {
-            let mut only = match &cli.postgres_url {
-                Some(_) => None,
-                None => Some(OnlyServer::of(&cli.db).await?),
-            };
             let stopped = store.revoke_tokens_made_in_other_names().await?;
             if !stopped.is_empty() {
                 eprintln!(
@@ -416,10 +465,11 @@ async fn main() -> Result<()> {
                 mcp_signer: McpSessionSigner::random(),
                 backend_label: backend_label.clone(),
                 binary_sha256: current_binary_sha256(),
-                secure_cookies,
+                secure_cookies: secure_cookies || public_url.as_deref().is_some_and(is_https),
                 tokens_css: render_tokens_css(),
                 trusted_proxies,
                 public_url,
+                mcp_oauth: Default::default(),
             };
             let app = build_router(state);
             let listener = TcpListener::bind(listen).await?;
@@ -462,10 +512,11 @@ async fn main() -> Result<()> {
                 role,
                 password,
                 team,
+                create_team,
             } => {
                 let role_enum = OperatorRole::parse_str(&role)
                     .ok_or_else(|| anyhow::anyhow!("invalid role '{role}'"))?;
-                let tm = store.ensure_team(&team, &team, Visibility::Team).await?;
+                let tm = team_for(store.as_ref(), &team, create_team).await?;
                 let phc = hash_password_sync(password, HashParams::default())?;
                 let op = store
                     .create_operator(&handle, &phc, role_enum, &tm.team_id)
@@ -559,11 +610,12 @@ async fn main() -> Result<()> {
                 handle,
                 scope,
                 team,
+                create_team,
                 repo,
             } => {
                 let scope_enum = TokenScope::parse_str(&scope)
                     .ok_or_else(|| anyhow::anyhow!("invalid scope '{scope}'"))?;
-                let tm = store.ensure_team(&team, &team, Visibility::Team).await?;
+                let tm = team_for(store.as_ref(), &team, create_team).await?;
                 let ops = store.list_operators(None).await?;
                 let (Some(owner), Some(first)) = (ops.first(), first_owner(&ops)) else {
                     bail!("no operators exist yet: run `tapekeepd init` first");
@@ -654,7 +706,7 @@ async fn main() -> Result<()> {
                 )
             };
             if let Some(path) = out {
-                std::fs::write(&path, &report)?;
+                write_private_file(&path, report.as_bytes())?;
                 println!("Wrote redacted diagnostics to {}", path.display());
             } else {
                 print!("{report}");
@@ -725,5 +777,63 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = term => {},
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // why: mode() only sets permissions on creation, so tighten an existing regular file too
+    #[cfg(unix)]
+    if file.metadata()?.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn write_private_file_sets_and_tightens_owner_only_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("doctor.json");
+        write_private_file(&fresh, br#"{"ok":true}"#).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), br#"{"ok":true}"#);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let wider = dir.path().join("existing.json");
+            std::fs::write(&wider, b"old").unwrap();
+            std::fs::set_permissions(&wider, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_private_file(&wider, b"new").unwrap();
+            let tightened = std::fs::metadata(&wider).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600);
+            assert_eq!(std::fs::read(&wider).unwrap(), b"new");
+
+            write_private_file(Path::new("/dev/null"), b"ignored").unwrap();
+        }
+    }
+
+    #[test]
+    fn backup_help_notes_password_and_token_hashes() {
+        let mut cmd = Cli::command();
+        let backup = cmd.find_subcommand_mut("backup").unwrap();
+        let help = backup.render_long_help().to_string();
+        assert!(help.contains("password hashes"));
+        assert!(help.contains("token hashes"));
     }
 }
