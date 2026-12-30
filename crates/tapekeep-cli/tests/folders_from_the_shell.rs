@@ -211,9 +211,19 @@ Unwatched Claude Code profiles: ~/.claude-1, ~/.claude-2 b
         ] {
             let out = output(home, &[option, folder, "discover"], &[]);
             let said = String::from_utf8(out.stderr).unwrap();
-            let note = format!("Note: {} does not exist", home.join("wrok").display());
+            let note = format!(
+                "Note: {} does not exist (skipped).",
+                home.join("wrok").display()
+            );
             assert!(said.contains(&note), "{folder}: {said}");
+            assert!(!said.contains("as soon as it appears"), "{folder}: {said}");
         }
+        let init_out = output(home, &["--claude-dir", "wrok", "init"], &[]);
+        let init_said = String::from_utf8(init_out.stderr).unwrap();
+        assert!(
+            init_said.contains("Tapekeep reads it as soon as it appears."),
+            "{init_said}"
+        );
         let out = output(home, &["--claude-dir", "work", "discover"], &[]);
         assert!(out.stderr.is_empty(), "{out:?}");
     }

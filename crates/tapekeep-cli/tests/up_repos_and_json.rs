@@ -6,10 +6,12 @@ mod ports;
 #[cfg(test)]
 mod up_repos_and_json {
     use std::fs;
+    use std::io::Write;
     use std::net::UdpSocket;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::process::{Command, Output};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -215,5 +217,126 @@ esac
             assert_eq!(out.status.code(), Some(2), "{out:?}");
         }
         assert!(!home.path("password-set").exists());
+    }
+
+    #[test]
+    fn init_json_and_policy_preservation_work_cleanly() {
+        let home = Home::new(NO_SERVER);
+        let out = home.run(&["init", "--allow-repo", "github.com/nikhil/demo", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let first: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(first["capture_all_repos"], false);
+        assert_eq!(first["allowed_repos"], json!(["github.com/nikhil/demo"]));
+        assert!(
+            first["config_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("config.toml")
+        );
+
+        let out = home.run(&["init", "--all-repos", "--namespace", "work", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let second: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(second["capture_all_repos"], true);
+        assert_eq!(second["namespace"], "work");
+
+        let out = home.run(&["init", "--namespace", "test_ro", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let third: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            third["capture_all_repos"], true,
+            "re-running init without repo flags must preserve capture_all_repos"
+        );
+        assert_eq!(third["namespace"], "test_ro");
+
+        let out = home.run(&["init", "--allow-repo", "github.com/acme/api", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let fourth: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(fourth["capture_all_repos"], false);
+        assert_eq!(fourth["allowed_repos"], json!(["github.com/acme/api"]));
+    }
+
+    #[test]
+    fn non_json_commands_reject_json_flag_with_structured_error() {
+        let home = Home::new(NO_SERVER);
+        for args in [
+            &["completions", "bash", "--json"][..],
+            &["demo", "--json"][..],
+            &["watch", "--json"][..],
+        ] {
+            let out = home.run(args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["error"]["code"], "E_INVALID_INPUT", "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn ingest_flush_wakes_running_watcher_and_drains_synchronously() {
+        let home = Home::with_two_repos();
+        let up = home.up(&["--interval-secs", "60", "--json"]);
+        assert!(up.status.success(), "{up:?}");
+
+        let run_ingest = |args: &[&str], payload: &str| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_tapekeep"))
+                .args(args)
+                .env_clear()
+                .env("HOME", home.dir.path())
+                .env("USER", "tester")
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let line1 = "{\"session_id\":\"flush-1\",\"timestamp\":\"2026-12-30T10:00:00Z\",\"role\":\"user\",\"content\":\"hello\"}\n";
+        let began = Instant::now();
+        let out = run_ingest(&["ingest", "--flush"], line1);
+        let took = began.elapsed();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            took < Duration::from_secs(10),
+            "flush should wake the 60s watcher promptly, took {took:?}"
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains("Flushed via the running Tapekeep watcher."),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("still to upload"), "{stdout}");
+
+        let line2 = "{\"session_id\":\"flush-2\",\"timestamp\":\"2026-12-30T10:00:01Z\",\"role\":\"user\",\"content\":\"world\"}\n";
+        let out = run_ingest(&["ingest", "--flush", "--json"], line2);
+        assert!(out.status.success(), "{out:?}");
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["waiting_uploads"], 0, "{answer}");
+        assert_eq!(answer["flushed_by_watcher"], true, "{answer}");
+
+        let down = home.run(&["down"]);
+        assert!(down.status.success(), "{down:?}");
+    }
+
+    #[test]
+    fn up_once_plain_output_explains_server_stays_running() {
+        let home = Home::with_two_repos();
+        let out = home.up(&["--once"]);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains(
+                "Recording: off (--once; local archive server stays running until `tapekeep down`)"
+            ),
+            "{stdout}"
+        );
     }
 }

@@ -1010,7 +1010,11 @@ fn card(
             "Already recording in another session. You can close this terminal.",
         );
     } else if end.is_once {
-        paragraph(Paint::Side, "Keep recording live: tapekeep up");
+        paragraph(
+            Paint::Text,
+            "Archive server is running without a background recorder (stop with `tapekeep down`).",
+        );
+        paragraph(Paint::Side, "Start background recording: tapekeep up");
     }
     lines
 }

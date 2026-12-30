@@ -45,8 +45,8 @@ use closed_logs::ClosedLogs;
 use collect::{
     ClosedFolder, Collected, Collecting, LeftOut, Progress, address_waiting, describe_stops,
     load_allowlist_stops, load_amp_status, load_closed_folders, load_last_poll_errors,
-    load_left_out, load_without_folder, logs_to_read, missing_from_archive, open_collector,
-    printable, server_id, still_being_written, upload_waiting,
+    load_left_out, load_without_folder, logs_to_read, missing_from_archive, printable, server_id,
+    still_being_written, upload_waiting,
 };
 use http_body_util::BodyExt;
 use joining::{OldArchive, command_to_leave, may_leave_team, usual_archive, what_goes_to};
@@ -81,7 +81,7 @@ use tapekeep_schema::{
     E_PROTOCOL_MISMATCH, E_SERVER_UNREACHABLE, E_USAGE, FeedbackCategory, HarnessKind,
     PROTOCOL_HEADER, PROTOCOL_VERSION, new_ulid,
 };
-use tapekeep_spool::{Limits, OverflowPolicy, Queue, QueueStatus};
+use tapekeep_spool::{Collector, Limits, OverflowPolicy, Queue, QueueStatus};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use url::Url;
 
@@ -362,7 +362,7 @@ enum Command {
         interval_secs: u64,
         #[arg(
             long,
-            help = "Bootstrap local archive, run one full backfill + drain cycle, and exit without recording in the background"
+            help = "Start the local archive server, import existing sessions once, and exit without a background recorder (tapekeepd stays running until `tapekeep down`)"
         )]
         once: bool,
         #[arg(
@@ -910,6 +910,10 @@ fn not_there_yet(dir: &Path) -> String {
         "Note: {} does not exist. Tapekeep reads it as soon as it appears.",
         dir.display()
     )
+}
+
+fn missing_one_shot_dir(dir: &Path) -> String {
+    format!("Note: {} does not exist (skipped).", dir.display())
 }
 
 fn claude_folders_not_read(
@@ -1552,9 +1556,22 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
     let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
     let cli_harness_dirs =
         parse_cli_harness_dirs(&cli.claude_dir, &cli.harness_dir).map_err(map_anyhow_error)?;
+    let keeps_or_watches = matches!(
+        cli.cmd,
+        Command::Init { .. }
+            | Command::Connect { .. }
+            | Command::Watch { once: false, .. }
+            | Command::Up { .. }
+            | Command::Service { .. }
+    );
     for dir in cli_harness_dirs.values().flatten() {
         if !json_mode && !dir.exists() {
-            eprintln!("{}", not_there_yet(dir));
+            let note = if keeps_or_watches {
+                not_there_yet(dir)
+            } else {
+                missing_one_shot_dir(dir)
+            };
+            eprintln!("{note}");
         }
     }
 
@@ -2277,6 +2294,13 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
         }
 
         Command::Demo { port, tapekeepd } => {
+            if json_mode {
+                return Err(CliError::new(
+                    E_INVALID_INPUT,
+                    "`tapekeep demo` runs an interactive demo server and does not emit JSON",
+                    "Run `tapekeep demo` without `--json`.",
+                ));
+            }
             let daemon_bin = resolve_tapekeepd_bin(tapekeepd);
             let status = ProcessCommand::new(&daemon_bin)
                 .args(["demo", "--listen", &format!("127.0.0.1:{port}")])
@@ -2686,6 +2710,13 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
         }
 
         Command::Completions { shell } => {
+            if json_mode {
+                return Err(CliError::new(
+                    E_INVALID_INPUT,
+                    "`tapekeep completions` prints a shell completion script, not JSON",
+                    "Run `tapekeep completions <shell>` without `--json`.",
+                ));
+            }
             let script = render_completions(&shell)?;
             let _ = write!(io::stdout(), "{script}");
             Ok(())
@@ -3328,7 +3359,11 @@ async fn run_legacy_commands(
             if let Some(name) = namespace {
                 cfg.namespace = name;
             }
-            cfg.capture_all_repos = all_repos;
+            if all_repos {
+                cfg.capture_all_repos = true;
+            } else if !allow_repo.is_empty() {
+                cfg.capture_all_repos = false;
+            }
             if !allow_repo.is_empty() {
                 cfg.allowed_repos = allow_repo;
             }
@@ -3341,26 +3376,42 @@ async fn run_legacy_commands(
             let saved = saved.path;
             explain_namespace(&before, &cfg);
             let _ = load_redactor(&config_dir, &state_dir)?;
-            println!(
-                "Initialized Tapekeep config at {} (mode 0600).",
-                saved.display()
-            );
-            println!(
-                "Capture policy: {}",
-                if cfg.capture_all_repos {
-                    "all discovered repos (honoring .traceignore)".to_string()
-                } else if cfg.allowed_repos.is_empty() {
-                    "explicit opt-in allowlist (currently empty: pass --allow-repo <slug> or --all-repos)".to_string()
-                } else {
-                    format!("opt-in allowlist: {}", cfg.allowed_repos.join(", "))
-                }
-            );
             let ignore = load_global_traceignore(&config_dir)?;
             // why: init never sends every repo without --all-repos, and that is the yes
             let sending = Sending::new(&before, &cfg, true);
             let old_chats = sending.ask(&cfg, &ignore, &state_dir)?;
-            if let Some(line) = old_chats.and_then(|old| old.line) {
-                println!("{line}");
+            let older_note = old_chats.and_then(|old| old.line);
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "config_path": saved,
+                        "namespace": cfg.namespace,
+                        "capture_all_repos": cfg.capture_all_repos,
+                        "allowed_repos": cfg.allowed_repos,
+                        "workspace_roots": cfg.workspace_roots,
+                        "server_url": cfg.server_url,
+                        "older_chats_note": older_note,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Initialized Tapekeep config at {} (mode 0600).",
+                    saved.display()
+                );
+                println!(
+                    "Capture policy: {}",
+                    if cfg.capture_all_repos {
+                        "all discovered repos (honoring .traceignore)".to_string()
+                    } else if cfg.allowed_repos.is_empty() {
+                        "explicit opt-in allowlist (currently empty: pass --allow-repo <slug> or --all-repos)".to_string()
+                    } else {
+                        format!("opt-in allowlist: {}", cfg.allowed_repos.join(", "))
+                    }
+                );
+                if let Some(line) = older_note {
+                    println!("{line}");
+                }
             }
         }
 
@@ -3373,6 +3424,14 @@ async fn run_legacy_commands(
             workspace,
             otlp_listen,
         } => {
+            if json_mode && !once {
+                return Err(CliError::new(
+                    E_INVALID_INPUT,
+                    "`tapekeep watch` runs continuously and cannot print one JSON value",
+                    "Run `tapekeep watch` without `--json`, or use `tapekeep watch --once --json` / `tapekeep up --json`.",
+                )
+                .into());
+            }
             let registered = match StartedBy::of_this_process() {
                 StartedBy::Up if !once => {
                     Some(background::Registered::take(&state_dir, interval_secs).await?)
@@ -3455,7 +3514,22 @@ async fn run_legacy_commands(
                 let collected = collecting
                     .run(&cfg, &mut collector, &mut amp, |_| ())
                     .await?;
-                if let Some(line) = still_being_written(collected.waiting) {
+                if json_mode {
+                    let queue = QueueStatus::read(&state_dir, &server_id(&cfg))?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "completed": true,
+                            "events": collected.events,
+                            "logs": collected.logs,
+                            "still_being_written": collected.waiting,
+                            "errors": collected.errors,
+                            "closed_folders": collected.closed,
+                            "without_folder": collected.without_folder,
+                            "queue": queue,
+                        }))?
+                    );
+                } else if let Some(line) = still_being_written(collected.waiting) {
                     eprintln!("tapekeep: {line}");
                 }
             } else {
@@ -3870,7 +3944,13 @@ async fn run_legacy_commands(
                     }
                 }
                 match records {
-                    Recorder::Nobody => {}
+                    Recorder::Nobody => {
+                        if once {
+                            println!(
+                                "  Recording: off (--once; local archive server stays running until `tapekeep down`)"
+                            );
+                        }
+                    }
                     Recorder::Service => {
                         println!("  Recording: in the background, by user service")
                     }
@@ -4097,23 +4177,71 @@ async fn run_legacy_commands(
                 report.print();
             }
             let mut sent_uploads = None;
+            let mut flushed_by_watcher = false;
             if flush && let (Some(u), Some(t)) = (cfg.server_url.as_deref(), cfg.token.as_deref()) {
-                if let Some(mut collector) = open_collector(&state_dir, Limits::default()).await? {
+                let server = server_id(&cfg);
+                if let Some(mut collector) = Collector::open(&state_dir, Limits::default())? {
                     let http = build_pinned_client()?;
                     address_waiting(&cfg, &state_dir, &mut collector)?;
-                    let sent =
-                        upload_waiting(&http, u, t, &server_id(&cfg), &mut collector).await?;
+                    let sent = upload_waiting(&http, u, t, &server, &mut collector).await?;
                     sent_uploads = Some(sent);
                     if !json_mode {
                         println!("Sent {sent} upload(s) to {u}.");
                     }
-                } else if !json_mode {
-                    println!("The running Tapekeep watcher uploads them.");
+                } else {
+                    let before_waiting = QueueStatus::read(&state_dir, &server)?.waiting_uploads;
+                    if before_waiting == 0 {
+                        flushed_by_watcher = true;
+                    } else {
+                        let flush_req = state_dir.join(collect::FLUSH_REQUEST);
+                        let nonce = format!(
+                            "{}-{}",
+                            std::process::id(),
+                            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                        );
+                        let _ = fs::write(&flush_req, &nonce);
+                        let began = Instant::now();
+                        while began.elapsed() < Duration::from_secs(15) {
+                            if let Some(mut collector) =
+                                Collector::open(&state_dir, Limits::default())?
+                            {
+                                let _ = fs::remove_file(&flush_req);
+                                let http = build_pinned_client()?;
+                                address_waiting(&cfg, &state_dir, &mut collector)?;
+                                let sent =
+                                    upload_waiting(&http, u, t, &server, &mut collector).await?;
+                                sent_uploads = Some(sent);
+                                if !json_mode {
+                                    println!("Sent {sent} upload(s) to {u}.");
+                                }
+                                break;
+                            }
+                            let status = QueueStatus::read(&state_dir, &server)?;
+                            if status.waiting_uploads == 0 {
+                                flushed_by_watcher = true;
+                                break;
+                            }
+                            if !flush_req.exists() && status.waiting_reason.is_some() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        if fs::read_to_string(&flush_req).ok().as_deref() == Some(nonce.as_str()) {
+                            let _ = fs::remove_file(&flush_req);
+                        }
+                    }
+                    if sent_uploads.is_none() && !json_mode {
+                        if flushed_by_watcher {
+                            println!("Flushed via the running Tapekeep watcher.");
+                        } else {
+                            println!("The running Tapekeep watcher uploads them.");
+                        }
+                    }
                 }
                 if !json_mode {
                     print_missing(
                         "Archive: ",
-                        &QueueStatus::read(&state_dir, &server_id(&cfg))?,
+                        &QueueStatus::read(&state_dir, &server)?,
                         load_last_poll_errors(&state_dir).len(),
                         &load_closed_folders(&state_dir),
                     );
@@ -4124,6 +4252,7 @@ async fn run_legacy_commands(
             if json_mode {
                 let mut answer = report.to_json();
                 answer["sent_uploads"] = serde_json::json!(sent_uploads);
+                answer["flushed_by_watcher"] = serde_json::json!(flushed_by_watcher);
                 answer["waiting_uploads"] = serde_json::json!(
                     QueueStatus::read(&state_dir, &server_id(&cfg))?.waiting_uploads
                 );

@@ -6,6 +6,14 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `tapekeep ingest --flush` now wakes a running background watcher and waits for queued uploads to drain before returning instead of leaving entries pending.
+- `tapekeep init --json` now prints valid JSON instead of plain text, and `tapekeep watch --once --json` emits JSON while `completions --json`, `demo --json`, and continuous `watch --json` return structured `E_INVALID_INPUT` errors instead of silently ignoring `--json`.
+- Re-running `tapekeep init` without `--all-repos` or `--allow-repo` (for example `tapekeep init --namespace ...`) now preserves the existing `capture_all_repos` setting instead of resetting it to `false`.
+- One-shot read-only commands such as `tapekeep discover --claude-dir <missing>` now report that the missing directory was skipped instead of promising to read it when it appears.
+- Clarified in `tapekeep up --help` and `tapekeep up --once` output that `--once` keeps the local `tapekeepd` archive server running without starting a background recorder.
+
 ## [1.0.7] - 2026-12-30
 
 ### Changed
