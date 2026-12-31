@@ -11,6 +11,13 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - Added server-side behavioral signals (`retry-loop`, `cache-thrash`, `secret-in-prompt`, `scope-drift`, `latency-spike`), span and session scores, evaluation datasets and run comparisons, read-only access-scoped SQL queries (`POST /v1/sql`), an authenticated live SSE stream (`GET /v1/stream`), server-side `?signal=` session filtering, and read-only MCP tools (`query_sql`, `list_signals`, `list_eval_runs`) across SQLite and PostgreSQL.
 - Added the v2 observability console with a live-tailing Traces table, nested span waterfall with TTFT markers and pullout scoring/dataset promotion, and dedicated Signals (`/signals`), Evals & Datasets (`/evals`), and SQL & Dashboards (`/sql`) views.
 - Added `tapekeep sql`, `tapekeep signals`, `tapekeep score`, `tapekeep dataset`, and `tapekeep eval run`/`compare` (with `--fail-below` CI gating), OTLP GenAI span enrichment (`duration_ms`, `ttft_ms`, `span_kind`, `cost_usd`, parent span links), and lightweight zero-dependency Python (`sdks/python`) and TypeScript (`sdks/typescript`) tracing SDKs.
+- Interactive first-install TUI (`tapekeep hello`): running `curl -fsSL https://get.tapekeep.dev/install.sh | sh` (or `install.ps1` in Windows Terminal) now opens a live 76×21 cassette card before asking any question — showing your real local AI session count, 26-week activity heatmap, and expiring Claude Code sessions, with `←`/`→` week scrubbing, `s` to save a shareable PNG card, `c` to copy a shareable text summary, and `Enter` to launch guided setup (`tapekeep up`).
+- `tapekeepd update [--check] [--auto on|off] [--json]` so server operators can update natively from either the client or server CLI.
+
+### Changed
+
+- Streamlined `install.sh` to reuse one connection per step (`--fail-early`) and prefer `.tar.xz` when published in signed `releases.json`, keeping interactive install + TUI card under 15 seconds on a 10 Mbit/s 80 ms link (verified by `tests/install-moment.py`).
+- Pruned `tapekeep --help` and `tapekeepd --help` to grouped, single-screen summaries and added `help --all` on both CLIs to list every command including rare and plumbing subcommands.
 
 ### Fixed
 

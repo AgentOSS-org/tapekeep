@@ -184,15 +184,20 @@ class Machine:
 
 
 CURL_STUB = """#!/bin/sh
-url= out=
+url=
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -o) out="$2"; shift 2 ;;
+    -D|--proto|--connect-timeout|--speed-limit|--speed-time) shift 2 ;;
+    -o)
+      out="$2"
+      cp "@SERVED@/${url#https://get.tapekeep.dev/}" "$out"
+      url=
+      shift 2
+      ;;
     https://*) url="$1"; shift ;;
     *) shift ;;
   esac
 done
-cp "@SERVED@/${url#https://get.tapekeep.dev/}" "$out"
 """
 
 

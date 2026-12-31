@@ -396,6 +396,9 @@ PY
 ./target/debug/tapekeepd --db "$TMP_DIR/restored.db" check > "$TMP_DIR/check-restored.txt"
 grep -q "sqlite" "$TMP_DIR/check-restored.txt"
 
+echo "[tapekeep-gate] checking install.sh first-install timing and verification (install-moment.py)..."
+python3 -IB tests/install-moment.py
+
 echo "[tapekeep-gate] verifying archive daemon has zero lead-capture routes..."
 if grep -rn "interest_leads\|/interest/releases\|/interest/enterprise" crates/tapekeep-server/src/; then
   echo "FAIL: tapekeepd must never contain public lead-capture routes or tables" >&2

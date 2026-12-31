@@ -117,19 +117,32 @@ mod ux_polish {
         assert!(root.status.success());
         let stdout = String::from_utf8_lossy(&root.stdout);
         for section in [
-            "Quick Start:",
-            "Search & Export:",
-            "Collect & Connect:",
-            "Manage & Diagnostics:",
+            "Start here:",
+            "Every day:",
+            "Connect & fix:",
+            "tapekeep help --all",
         ] {
             assert!(stdout.contains(section), "missing {section}:\n{stdout}");
+        }
+        assert!(
+            stdout.lines().count() <= 36,
+            "main help should fit on one screen (got {} lines):\n{stdout}",
+            stdout.lines().count()
+        );
+
+        let all_help = cli_cmd(&dir).args(["help", "--all"]).output().unwrap();
+        assert!(all_help.status.success());
+        let all_out = String::from_utf8_lossy(&all_help.stdout);
+        assert!(all_out.contains("More commands:"), "{all_out}");
+        for cmd in ["dataset", "discover", "completions", "uninstall", "watch"] {
+            assert!(all_out.contains(cmd), "missing {cmd}:\n{all_out}");
         }
 
         let export_help = cli_cmd(&dir).args(["export", "--help"]).output().unwrap();
         assert!(export_help.status.success());
         let out = String::from_utf8_lossy(&export_help.stdout);
         assert!(out.contains("'-'"), "{out}");
-        assert!(!out.contains("Quick Start:"), "{out}");
+        assert!(!out.contains("Start here:"), "{out}");
     }
 
     #[test]

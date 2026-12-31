@@ -126,7 +126,7 @@ jobs:
           for b in ${{ matrix.bins }}; do
             cp "target/${{ matrix.target }}/release/${b}" dist/stage/
           done
-          cp LICENSE NOTICE crates/tapekeep-server/assets/fonts/IBM-PLEX-OFL.txt dist/stage/
+          cp LICENSE NOTICE crates/tapekeep-server/assets/fonts/IBM-PLEX-OFL.txt crates/tapekeep-cli/assets/OFL-MartianMono.txt dist/stage/
           cargo metadata --format-version 1 --locked > dist/metadata.json
           cat > dist/licenses.py <<'PY'
           import json, pathlib

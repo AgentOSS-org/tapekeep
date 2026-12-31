@@ -2,6 +2,16 @@
 # why: strict POSIX sh detached-signature-verified 1-line installer pulling from https://get.tapekeep.dev
 set -eu
 
+# why: macOS has no parts of a second in `date`, so there a started second counts in full
+now_ms() {
+  now="$(date +%s%N 2>/dev/null)" || now=""
+  case "$now" in
+    '' | *[!0-9]*) printf '%s000' "$(date +%s 2>/dev/null || echo 0)" ;;
+    *) printf '%s' "$((now / 1000000))" ;;
+  esac
+}
+STARTED="$(now_ms)"
+
 SLUG="tapekeep"
 DOMAIN="tapekeep.dev"
 BASE_URL="https://get.tapekeep.dev"
@@ -528,13 +538,12 @@ stop_reels() {
   printf '\r\033[K'
 }
 
-# why: without a limit, a server that stops in the middle would keep an update waiting for ever
+# why: one connection per step saves round trips on slow links; without a limit a stalled server would hang
 fetch() {
-  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 20 --speed-limit 1000 --speed-time 30 "$@"
+  curl -fsSL --fail-early --proto '=https' --tlsv1.2 --connect-timeout 10 --speed-limit 1000 --speed-time 30 "$@"
 }
 
-get() {
-  fetch "$1" -D "${WORK_DIR}/head" -o "$2" 2>"${WORK_DIR}/err" || failed $? "$1"
+check_not_html() {
   case "$(head -c 64 "$2" | LC_ALL=C tr -d '\000 \t\r\n')" in
     '<'*) ;;
     *) return 0 ;;
@@ -630,9 +639,13 @@ verify_signature() {
 
 if [ "$VERSION" = "latest" ]; then
   start_reels "looking for the newest version"
-  get "${BASE_URL}/releases.json" "${WORK_DIR}/releases.json"
-  get "${BASE_URL}/releases.json.sig" "${WORK_DIR}/releases.json.sig"
+  fetch -D "${WORK_DIR}/head" \
+    "${BASE_URL}/releases.json" -o "${WORK_DIR}/releases.json" \
+    "${BASE_URL}/releases.json.sig" -o "${WORK_DIR}/releases.json.sig" \
+    2>"${WORK_DIR}/err" || failed $? "${BASE_URL}/releases.json"
   stop_reels
+  check_not_html "${BASE_URL}/releases.json" "${WORK_DIR}/releases.json"
+  check_not_html "${BASE_URL}/releases.json.sig" "${WORK_DIR}/releases.json.sig"
   verify_signature releases.json
   LATEST="$(sed -n 's/.*"latest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${WORK_DIR}/releases.json" | head -n 1)"
   if [ -z "$LATEST" ]; then
@@ -654,6 +667,13 @@ case "$VERSION" in
   *) VERSION="v${VERSION}" ;;
 esac
 
+# why: the same programs are ~40% smaller as xz, and signed releases.json says whether this release has them
+if [ "$OS_RAW" = Darwin ] || command -v xz >/dev/null 2>&1; then
+  if [ -f "${WORK_DIR}/releases.json" ] && grep -Fq "\"${VERSION}/${SLUG}-${TARGET}.tar.xz\"" "${WORK_DIR}/releases.json" 2>/dev/null; then
+    ARCHIVE="${SLUG}-${TARGET}.tar.xz"
+  fi
+fi
+
 REL_URL="${BASE_URL}/${VERSION}"
 
 if [ "$LOOK" -eq 0 ]; then
@@ -661,10 +681,15 @@ if [ "$LOOK" -eq 0 ]; then
 fi
 LABEL="${SLUG} ${VERSION#v}"
 start_reels "downloading"
-get "${REL_URL}/SHA256SUMS" "${WORK_DIR}/SHA256SUMS"
-get "${REL_URL}/SHA256SUMS.sig" "${WORK_DIR}/SHA256SUMS.sig"
-get "${REL_URL}/${ARCHIVE}" "${WORK_DIR}/${ARCHIVE}"
+fetch -D "${WORK_DIR}/head" \
+  "${REL_URL}/SHA256SUMS" -o "${WORK_DIR}/SHA256SUMS" \
+  "${REL_URL}/SHA256SUMS.sig" -o "${WORK_DIR}/SHA256SUMS.sig" \
+  "${REL_URL}/${ARCHIVE}" -o "${WORK_DIR}/${ARCHIVE}" \
+  2>"${WORK_DIR}/err" || failed $? "${REL_URL}/SHA256SUMS"
 stop_reels
+check_not_html "${REL_URL}/SHA256SUMS" "${WORK_DIR}/SHA256SUMS"
+check_not_html "${REL_URL}/SHA256SUMS.sig" "${WORK_DIR}/SHA256SUMS.sig"
+check_not_html "${REL_URL}/${ARCHIVE}" "${WORK_DIR}/${ARCHIVE}"
 draw_reels 0 6
 archive_bytes="$(wc -c < "${WORK_DIR}/${ARCHIVE}")"
 ticked "downloaded" "$((archive_bytes / 1000000)) MB from ${BASE_URL#https://}"
@@ -698,7 +723,10 @@ fi
 mkdir -p "${WORK_DIR}/unpack" "$BIN_DIR"
 remove_unfinished
 # why: with -o root doesn't take over the owner in the archive, a user that a small container doesn't have
-tar -xzof "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}/unpack"
+case "$ARCHIVE" in
+  *.xz) tar -xJof "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}/unpack" ;;
+  *) tar -xzof "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}/unpack" ;;
+esac
 
 if [ ! -f "${WORK_DIR}/unpack/${SLUG}" ]; then
   printf 'error: primary binary %s missing from %s\n' "$SLUG" "$ARCHIVE" >&2
@@ -895,7 +923,8 @@ next_step() {
 # why: the installer cannot change the PATH of the window it runs in, so what it prints must work there as it stands
 start_later() {
   printf '\n  Next step:  %s\n' "${BOLD}${CLI_PREFIX} up${RESET}"
-  printf '  Or a demo:  %s\n\n' "${BOLD}${CLI_PREFIX} demo${RESET}"
+  printf '  Or a demo:  %s\n' "${BOLD}${CLI_PREFIX} demo${RESET}"
+  printf '  Your card:  %s\n\n' "${BOLD}${CLI_PREFIX} hello${RESET}"
   if [ "$has_path" -eq 1 ] || [ "$window_told" -eq 1 ] || [ "$path_shell" = fish ]; then return 0; fi
   printf '  To type just %s in this window, run this first:\n    %s\n\n' "$SLUG" "$path_line"
 }
@@ -938,23 +967,44 @@ talk_to_the_person() {
     next_step "Next step, without sudo:" "up"
     return 0
   fi
-  if [ "$has_path" -eq 0 ]; then
-    offer_path
-    printf '\n'
-  fi
   joined="$(team_server)" || joined=""
   if [ -n "$joined" ]; then
+    if [ "$has_path" -eq 0 ]; then
+      offer_path
+      printf '\n'
+    fi
     printf '  This computer is set up for %s already.\n' "$joined"
     next_step "To see how it is doing:" "status"
     return 0
   fi
-  if ! ask "Start Tapekeep now?"; then
-    start_later
-    return 0
+  if [ -n "$TTY_STATE" ]; then
+    stty -icanon -echo min 0 time 0 </dev/tty
+    dd bs=4096 count=1 </dev/tty >/dev/null 2>&1 || true
+    stty "$TTY_STATE" </dev/tty
   fi
-  cleanup
-  trap - EXIT INT TERM
-  exec "${BIN_DIR}/${SLUG}" up </dev/tty
+  card=0
+  "${BIN_DIR}/${SLUG}" hello --installed-at "$STARTED" </dev/tty || card=$?
+  [ -z "$TTY_STATE" ] || stty "$TTY_STATE" </dev/tty
+  if [ "$has_path" -eq 0 ]; then
+    offer_path
+    printf '\n'
+  fi
+  if [ "$card" -eq 10 ]; then
+    cleanup
+    trap - EXIT INT TERM
+    exec "${BIN_DIR}/${SLUG}" up </dev/tty
+  fi
+  if [ "$card" -eq 11 ]; then
+    if ! ask "Start Tapekeep now?"; then
+      start_later
+      return 0
+    fi
+    cleanup
+    trap - EXIT INT TERM
+    exec "${BIN_DIR}/${SLUG}" up </dev/tty
+  fi
+  start_later
+  return 0
 }
 
 if [ "$LOOK" -eq 1 ]; then

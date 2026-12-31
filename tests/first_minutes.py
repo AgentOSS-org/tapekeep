@@ -161,12 +161,22 @@ class Terminal:
 
     def run(self, line, seconds=60, until=None, answers={}):
         before, asked, began, answers = self.text(), [], time.monotonic(), dict(answers)
+        before_save, before_keep = before.count("save image"), before.count("keep them")
         self.kinds, typed_at, again = [], began, False
         self.send(line)
         time.sleep(.4)
         how = "nothing"
         while time.monotonic() - began < seconds:
             last = self.last_line()
+            now = self.text()
+            if now.count("save image") > before_save and now.count("keep them") > before_keep and "card" not in asked:
+                asked.append("card")
+                self.kinds.append("card")
+                print(f"(card shown {time.monotonic() - typed_at:.1f} s after the last key)", flush=True)
+                self.type(answers.get("card", "\r"))
+                typed_at = time.monotonic()
+                time.sleep(.2)
+                continue
             kind = kind_of(last)
             if kind and last not in asked:
                 asked.append(last)
@@ -382,7 +392,7 @@ def says_no(shell=None):
     one = Terminal(f"says no{' in ' + shell if shell else ''}", shell)
     if args.way == "cmd":
         one.run("powershell -NoLogo")
-    how, text, took, asked = one.run(line_of_the_website(), 120, until=lambda: health() is not None, answers={"PATH": "n\r", "Start": "n\r"})
+    how, text, took, asked = one.run(line_of_the_website(), 120, until=lambda: health() is not None, answers={"card": "q\r" if WINDOWS else "q", "PATH": "n\r", "Start": "n\r"})
     if not asked:
         row("look", "says no", "this installer asks nothing")
     else:
@@ -402,7 +412,7 @@ def says_no(shell=None):
 def one_line_in_cmd():
     # why: a cmd window that started PowerShell keeps its old PATH, so the installer has to say it
     one = Terminal("one line in cmd")
-    text = one.run(f'powershell -NoLogo -c "{PS}"', 120, answers={"Start": "n\r"})[1]
+    text = one.run(f'powershell -NoLogo -c "{PS}"', 120, answers={"card": "q\r", "Start": "n\r"})[1]
     knows = re.search(r"tapekeep \d", one.run("tapekeep --version")[1].split("\n", 1)[-1])
     note(knows or "open a new window" in text, "one line in cmd", "says that a new window is needed", f"this window doesn't find tapekeep, and it says: {text.splitlines()[-6:]}", "confuses")
     one.close()
@@ -497,7 +507,7 @@ def password_question():
 def path_for_bash():
     # why: bash on a Mac reads other start files than zsh, so the PATH line can land in the wrong one
     one = Terminal("bash", "bash")
-    how, text, took, asked = one.run(SH, 120, until=lambda: health() is not None, answers={"Start": "n\r"})
+    how, text, took, asked = one.run(SH, 120, until=lambda: health() is not None, answers={"card": "q", "Start": "n\r"})
     lines = rc_lines()
     had = not any("PATH" in question for question in asked)
     if had:
@@ -560,7 +570,7 @@ def purge_while_a_window_is_open(two):
     up.wait_ready(20)
     up.close()
     # why: the program is gone after the first try, so a second one starts with installing it again
-    two.run(line_of_the_website() if args.way != "cmd" else f'powershell -NoLogo -c "{PS}"', 120, answers={"Start": "n\r"})
+    two.run(line_of_the_website() if args.way != "cmd" else f'powershell -NoLogo -c "{PS}"', 120, answers={"card": "q\r" if WINDOWS else "q", "PATH": "n\r", "Start": "n\r"})
     two.close()
     return Terminal("after installing again")
 
@@ -696,7 +706,7 @@ def journey():
         row("look", "PATH after a plain uninstall", "still has our folder" if "tapekeep" in fresh_env()["PATH"].lower() else "is clean")
     one.close()
     one = Terminal("a new window, install again", "powershell" if args.way == "cmd" else None)
-    text = one.run(line, 180, answers={"Start": "n\r"})[1]
+    text = one.run(line, 180, answers={"card": "q\r" if WINDOWS else "q", "Start": "n\r"})[1]
     note(re.search(r"\binstalled\b", text, re.I), "install again over the kept archive", "works", f"failed: {text.splitlines()[-4:-1]}")
     two.close()
     two = Terminal("second window, new")
