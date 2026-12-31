@@ -2461,6 +2461,7 @@ mod tests {
             duration_ms: None,
             ttft_ms: None,
             cost_usd: None,
+            cost_estimated: None,
             span_kind: None,
         }
     }
@@ -2717,6 +2718,7 @@ mod tests {
             duration_ms: None,
             ttft_ms: None,
             cost_usd: None,
+            cost_estimated: None,
             span_kind: None,
         };
         let (counts, _) = r.scrub_event(&mut ev, true).unwrap();

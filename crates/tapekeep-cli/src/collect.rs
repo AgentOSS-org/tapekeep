@@ -26,6 +26,7 @@ use crate::amp::{self, AmpServer, AmpStatus, Step};
 use crate::background::Installed;
 use crate::closed_logs::{ClosedLogs, describe_place};
 use crate::first_run::{self, Facts};
+use crate::heartbeat::Heartbeat;
 use crate::joining::usual_archive;
 use crate::older_chats::OlderChats;
 use crate::onboarding::CliError;
@@ -524,7 +525,23 @@ impl Collecting<'_> {
         cfg: &mut ClientConfig,
         limits: Limits,
         every: Duration,
+        start: (Option<Collector>, AmpServer),
+        refresh: impl FnMut(&mut ClientConfig) -> bool,
+    ) -> std::result::Result<(), CliError> {
+        let heartbeat = Heartbeat::start(self.http);
+        self.watch_until_told(cfg, limits, every, start, &heartbeat, refresh)
+            .await?;
+        heartbeat.stop().await;
+        Ok(())
+    }
+
+    async fn watch_until_told(
+        &self,
+        cfg: &mut ClientConfig,
+        limits: Limits,
+        every: Duration,
         (mut collector, mut amp): (Option<Collector>, AmpServer),
+        heartbeat: &Heartbeat,
         mut refresh: impl FnMut(&mut ClientConfig) -> bool,
     ) -> std::result::Result<(), CliError> {
         let installed = Installed::now();
@@ -543,7 +560,10 @@ impl Collecting<'_> {
                     collector = self.start(limits).await?;
                 }
                 match &mut collector {
-                    Some(collector) => self.run(cfg, collector, &mut amp, |_| ()).await.map(|_| ()),
+                    Some(collector) => {
+                        heartbeat.collects(cfg);
+                        self.run(cfg, collector, &mut amp, |_| ()).await.map(|_| ())
+                    }
                     None => anyhow::bail!(
                         "another Tapekeep is already collecting; this one takes over when it stops"
                     ),

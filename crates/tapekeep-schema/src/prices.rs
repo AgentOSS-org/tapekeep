@@ -1,6 +1,10 @@
 use std::fmt;
 
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc, Weekday};
+use serde_json::Value;
+
+use crate::observability::span_cost;
+use crate::{HarnessKind, token_count};
 
 pub const PRICES_AS_OF: &str = "2026-12-22";
 
@@ -366,6 +370,134 @@ pub fn cost_of(model: &str, r: &Request) -> Result<Cost, LeftOut> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    InOutput,
+    Apart,
+    Unclear,
+}
+
+pub type Tokens = [i64; 5];
+
+// why: what a tool's own log says about one request, beyond the token counts, decides whether and how it can be priced
+#[derive(Debug, Clone)]
+pub struct Logged {
+    pub write_5m: i64,
+    pub write_1h: i64,
+    pub is_fast: bool,
+    pub is_us_only: bool,
+    pub may_be_several: bool,
+    pub has_special_tier: bool,
+    pub hides_cached_part: bool,
+    pub thinking: Thinking,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Priced {
+    pub cost: Cost,
+    pub unpriced_writes: i64,
+    pub unclear_thinking: i64,
+}
+
+pub fn needs_raw_log(harness: HarnessKind) -> bool {
+    matches!(harness, HarnessKind::ClaudeCode | HarnessKind::Copilot)
+}
+
+impl Logged {
+    pub fn of(harness: HarnessKind, dedup_key: &str, raw_json: &str) -> Self {
+        let raw: Value = if needs_raw_log(harness) {
+            serde_json::from_str(raw_json).unwrap_or_default()
+        } else {
+            Value::Null
+        };
+        let logged = &raw["message"]["usage"];
+        let writes = &logged["cache_creation"];
+        let has_calls_apart = match harness {
+            HarnessKind::Goose => !dedup_key.contains(":totals:"),
+            HarnessKind::Copilot => raw["type"] == "session.usage_record",
+            HarnessKind::Aider | HarnessKind::Grok => false,
+            _ => true,
+        };
+        Self {
+            write_5m: token_count(writes["ephemeral_5m_input_tokens"].as_i64()),
+            write_1h: token_count(writes["ephemeral_1h_input_tokens"].as_i64()),
+            is_fast: logged["speed"] == "fast",
+            is_us_only: logged["inference_geo"] == "us",
+            may_be_several: !has_calls_apart,
+            has_special_tier: logged["service_tier"]
+                .as_str()
+                .is_some_and(|tier| !matches!(tier, "" | "standard")),
+            hides_cached_part: harness == HarnessKind::Cursor
+                || (harness == HarnessKind::Copilot
+                    && !matches!(
+                        raw["type"].as_str(),
+                        Some("session.usage_record" | "session.shutdown")
+                    )),
+            thinking: match harness {
+                HarnessKind::GeminiCli | HarnessKind::OpenCode => Thinking::Apart,
+                HarnessKind::Codex => Thinking::InOutput,
+                _ => Thinking::Unclear,
+            },
+        }
+    }
+
+    pub fn price(&self, model: &str, at: DateTime<Utc>, tokens: Tokens) -> Result<Priced, LeftOut> {
+        let [input, output, cache_read, cache_write, thinking] = tokens.map(|n| n.max(0));
+        let (write_5m, write_1h) = (self.write_5m.max(0), self.write_1h.max(0));
+        let request = Request {
+            at,
+            input,
+            output: match self.thinking {
+                Thinking::Apart => output + thinking,
+                Thinking::InOutput | Thinking::Unclear => output,
+            },
+            cache_read,
+            write_5m,
+            write_1h,
+            write_unknown: (cache_write - write_5m - write_1h).max(0),
+            is_fast: self.is_fast,
+            is_us_only: self.is_us_only,
+            may_be_several: self.may_be_several,
+        };
+        let cost = cost_of(model, &request)?;
+        if self.has_special_tier {
+            return Err(LeftOut::ServiceTier);
+        }
+        if self.hides_cached_part {
+            return Err(LeftOut::CachedPart);
+        }
+        Ok(Priced {
+            cost,
+            unpriced_writes: request.write_unknown,
+            unclear_thinking: match self.thinking {
+                Thinking::Unclear => thinking,
+                Thinking::Apart | Thinking::InOutput => 0,
+            },
+        })
+    }
+}
+
+pub fn estimate_usage(
+    harness: HarnessKind,
+    model: &str,
+    at: DateTime<Utc>,
+    tokens: Tokens,
+    dedup_key: &str,
+    raw_json: &str,
+) -> Option<f64> {
+    if find(model).is_none() || tokens.iter().all(|n| *n <= 0) {
+        return None;
+    }
+    let priced = Logged::of(harness, dedup_key, raw_json)
+        .price(model, at, tokens)
+        .ok()?;
+    span_cost(Some(priced.cost.usd))
+}
+
+pub fn has_price(model: &str) -> bool {
+    find(model).is_some()
+}
+
 // why: Chinese public holidays are off-peak too, but the page gives no dates; they count as peak here
 fn is_deepseek_peak(at: DateTime<Utc>) -> bool {
     !matches!(at.weekday(), Weekday::Sat | Weekday::Sun) && matches!(at.hour(), 1..=3 | 6..=9)
@@ -513,6 +645,56 @@ mod tests {
             let got = cost_of(model, &request(M, 0, 0));
             assert_eq!(got, Err(LeftOut::UnknownModel), "{model}");
         }
+    }
+
+    #[test]
+    fn an_estimate_needs_a_known_model_tokens_and_a_log_that_hides_nothing() {
+        let noon = at("2026-12-22T12:00:00Z");
+        let estimate = |harness, model: &str, tokens, key: &str, raw: &str| {
+            estimate_usage(harness, model, noon, tokens, key, raw)
+        };
+        let claude = HarnessKind::ClaudeCode;
+        let opus = "claude-opus-5-6";
+        let near = |got: Option<f64>, usd: f64| {
+            assert!((got.unwrap() - usd).abs() < 1e-9, "{got:?}, expected {usd}");
+        };
+        near(estimate(claude, opus, [M, M, M, 0, 0], "k", "{}"), 24.2);
+        let writes = r#"{"message":{"usage":{"cache_creation":{"ephemeral_5m_input_tokens":1000000,"ephemeral_1h_input_tokens":1000000}}}}"#;
+        near(
+            estimate(claude, opus, [0, 0, 0, 2 * M, 0], "k", writes),
+            13.0,
+        );
+        let batch = r#"{"message":{"usage":{"service_tier":"batch"}}}"#;
+        for (harness, model, tokens, key, raw) in [
+            (claude, "model-1", [M, M, 0, 0, 0], "k", "{}"),
+            (claude, opus, [0; 5], "k", "{}"),
+            (claude, opus, [M, M, 0, 0, 0], "k", batch),
+            (HarnessKind::Cursor, opus, [M, M, 0, 0, 0], "k", "{}"),
+            (
+                HarnessKind::Goose,
+                "gpt-6.2-sol",
+                [M, 0, 0, 0, 0],
+                "goose:s:totals:1",
+                "{}",
+            ),
+        ] {
+            let got = estimate(harness, model, tokens, key, raw);
+            assert_eq!(got, None, "{harness:?} {model} {raw}");
+        }
+        near(
+            estimate(
+                HarnessKind::GeminiCli,
+                "gemini-4-neon",
+                [0, M, 0, 0, M],
+                "k",
+                "",
+            ),
+            30.0,
+        );
+        near(
+            estimate(HarnessKind::Codex, "gpt-6.2-sol", [0, M, 0, 0, M], "k", ""),
+            10.0,
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tapekeep_harnesses::json_lines::{HasLog, JsonLines};
 use tapekeep_harnesses::{DiscoveryConfig, has_session_log};
 use tapekeep_redact::Redactor;
+use tapekeep_schema::prices;
 use tapekeep_schema::{
     E_INTERNAL, E_USAGE, EventKind, EventRecord, HarnessKind, derive_event_uid, derive_session_uid,
 };
@@ -22,7 +23,6 @@ use crate::json_import::{ImportReport, ImportTarget, import_lines};
 use crate::older_chats::OlderChats;
 use crate::onboarding::CliError;
 use crate::otlp_wire::{self, Chunks, GenAiSpan, Unreadable, gunzip};
-use crate::prices;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -601,9 +601,16 @@ fn enrich(events: &mut [EventRecord], spans: &[GenAiSpan<'_>]) -> Result<()> {
                 .cloned()
                 .unwrap_or_else(|| span_uid(&event.session_uid, span.trace, parent))
         });
+        let (cost, is_estimated) = match span.cost {
+            Some(told) => (Some(told), Some(false)),
+            None => match estimate(event) {
+                Some(usd) => (Some(usd), Some(true)),
+                None => (None, None),
+            },
+        };
         let metrics = json!({
             "duration_ms":span.duration_ms(), "ttft_ms":span.ttft_ms,
-            "span_kind":span.kind, "cost_usd":span.cost.or_else(||estimate(event)),
+            "span_kind":span.kind, "cost_usd":cost, "cost_estimated":is_estimated,
         });
         // The v1 event type ignores additive fields, so also retain the
         // measurements in the redacted raw record when reading a v1 spool.

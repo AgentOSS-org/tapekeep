@@ -4,6 +4,8 @@ use serde_json::Value;
 pub const MAX_SQL_ROWS: u32 = 1000;
 pub const DEFAULT_SQL_ROWS: u32 = 200;
 pub const MAX_DRY_RUN_SESSIONS: u32 = 200;
+pub const DEFAULT_BACKFILL_SESSIONS: u32 = 2000;
+pub const MAX_BACKFILL_SESSIONS: u32 = 5000;
 
 pub const SPAN_KINDS: [&str; 6] = ["trace", "agent", "llm", "tool", "retrieval", "error"];
 pub const SIGNAL_SEVERITIES: [&str; 3] = ["high", "medium", "info"];
@@ -211,6 +213,25 @@ pub struct SignalTestResult {
     pub sessions_scanned: i64,
     pub matched_count: i64,
     pub matches: Vec<SignalTestMatch>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_costs: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillResult {
+    pub sessions_scanned: i64,
+    pub rules_evaluated: i64,
+    pub hits_added: i64,
+    pub costs_estimated: i64,
+    pub prices_as_of: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

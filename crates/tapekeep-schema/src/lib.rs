@@ -9,8 +9,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod account;
+pub mod collectors;
 pub mod observability;
 pub mod own_server;
+pub mod prices;
 
 pub const WIRE_SCHEMA_VERSION: u32 = 1;
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -514,6 +516,8 @@ pub struct EventRecord {
     pub ttft_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_estimated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span_kind: Option<String>,
 }

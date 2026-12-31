@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::time::Duration;
 
+use axum::body::to_bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -15,8 +16,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tapekeep_auth::{TokenScope, hash_opaque_secret};
 use tapekeep_schema::observability::{
-    NewDataset, NewDatasetItem, NewEvalRun, NewScore, NewSignalRule, SignalRulePatch,
-    SqlQueryRequest,
+    BackfillRequest, NewDataset, NewDatasetItem, NewEvalRun, NewScore, NewSignalRule,
+    SignalRulePatch, SqlQueryRequest,
 };
 use tapekeep_schema::{
     E_AUTH_REQUIRED, E_CONFLICT, E_FORBIDDEN, E_INTERNAL, E_INVALID_INPUT, E_NOT_FOUND,
@@ -33,11 +34,12 @@ use crate::{
 
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const MAX_RUN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BACKFILL_BYTES: usize = 4 * 1024;
 const DEFAULT_HITS: u32 = 50;
 const DEFAULT_ITEMS: u32 = 200;
 const DEFAULT_RUNS: u32 = 50;
 
-type Answer = Result<Response, Response>;
+pub(crate) type Answer = Result<Response, Response>;
 type Asked = Query<HashMap<String, String>>;
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -48,6 +50,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/v1/sessions/{uid}/scores", get(session_scores))
         .route("/v1/signals", get(list_signals).post(create_signal))
         .route("/v1/signals/hits", get(list_signal_hits))
+        .route("/v1/signals/backfill", post(backfill_signals))
         .route(
             "/v1/signals/{id}",
             patch(update_signal).delete(delete_signal),
@@ -78,6 +81,7 @@ pub(crate) fn describe() -> Value {
             "post": { "summary": "Add a signal rule: retry_loop, cache_thrash, secret_in_prompt, scope_drift or latency_spike with limits of your own. Needs an owner or admin" }
         },
         "/v1/signals/hits": { "get": { "summary": "What the signal rules found, newest first. `signal` and `session` narrow it" } },
+        "/v1/signals/backfill": { "post": { "summary": "Run the rules that are on over the newest sessions that you may read, and estimate missing costs from list prices. `rule_id` picks one rule, `limit` is 2000 and at most 5000, `include_costs` is true. Running it again adds nothing twice" } },
         "/v1/signals/{id}": {
             "patch": { "summary": "Turn a rule on or off, or change its text, severity, limits or webhook address. Takes the id or the name. Needs an owner or admin" },
             "delete": { "summary": "Delete a rule of your own and what it found. Built-in rules can only be turned off. Needs an owner or admin" }
@@ -111,7 +115,7 @@ fn sign_in_first() -> Response {
     )
 }
 
-fn refused(e: StoreError) -> Response {
+pub(crate) fn refused(e: StoreError) -> Response {
     let (status, code, hint) = match &e {
         StoreError::InvalidInput(_) => (
             StatusCode::BAD_REQUEST,
@@ -155,12 +159,15 @@ fn refused(e: StoreError) -> Response {
     api_error(status, code, message, hint)
 }
 
-fn answer(status: StatusCode, done: Result<impl Serialize, StoreError>) -> Answer {
+pub(crate) fn answer(status: StatusCode, done: Result<impl Serialize, StoreError>) -> Answer {
     let done = done.map_err(refused)?;
     Ok(with_protocol_header((status, Json(done)).into_response()))
 }
 
-async fn reader(state: &AppState, headers: &HeaderMap) -> Result<CallerContext, Response> {
+pub(crate) async fn reader(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<CallerContext, Response> {
     check_protocol_version(headers)?;
     authenticate_any(state, headers)
         .await
@@ -334,6 +341,67 @@ async fn test_signal(
     let caller = reader_who_posts(&state, &headers).await?;
     let told = state.store.test_signal_rule(&caller, &id).await;
     answer(StatusCode::OK, told)
+}
+
+// why: an upload token must not learn how many sessions there are, and it gets told why instead of being asked to sign in
+async fn backfiller(state: &AppState, headers: &HeaderMap) -> Result<CallerContext, Response> {
+    check_protocol_version(headers)?;
+    if let Some(caller) = authenticate_change(state, headers).await? {
+        return Ok(caller);
+    }
+    let Some(bearer) = extract_bearer(headers) else {
+        return Err(sign_in_first());
+    };
+    let known = state
+        .store
+        .verify_bearer_token(&hash_opaque_secret(&bearer))
+        .await
+        .map_err(refused)?;
+    Err(match known {
+        Some(_) => api_error(
+            StatusCode::FORBIDDEN,
+            E_FORBIDDEN,
+            "this token can only upload",
+            "Use a token with `--scope read` or `--scope admin`, or sign in at `/login`.",
+        ),
+        None => sign_in_first(),
+    })
+}
+
+async fn backfill_signals(State(state): State<AppState>, request: Request) -> Answer {
+    let caller = backfiller(&state, request.headers()).await;
+    let (caller, request) = let_in(caller, request).await?;
+    let body = to_bytes(request.into_body(), MAX_BACKFILL_BYTES).await;
+    let asked: BackfillRequest = match body {
+        Ok(body) if body.trim_ascii().is_empty() => BackfillRequest::default(),
+        Ok(body) => serde_json::from_slice(&body).map_err(|e| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                E_INVALID_INPUT,
+                format!("invalid JSON: {e}"),
+                "Send a JSON object, like {\"limit\": 2000}, or nothing.",
+            )
+        })?,
+        Err(_) => {
+            return Err(api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                E_INVALID_INPUT,
+                format!("this request may have at most {MAX_BACKFILL_BYTES} bytes"),
+                "Send a JSON object, like {\"limit\": 2000}, or nothing.",
+            ));
+        }
+    };
+    // why: a browser that closes meanwhile must not leave a half-finished run without its audit entry
+    let run = tokio::spawn(async move { state.store.backfill_signals(&caller, asked).await });
+    let done = run.await.map_err(|e| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            E_INTERNAL,
+            e.to_string(),
+            "Run it again. What it has added already is kept.",
+        )
+    })?;
+    answer(StatusCode::OK, done)
 }
 
 async fn list_datasets(State(state): State<AppState>, headers: HeaderMap) -> Answer {

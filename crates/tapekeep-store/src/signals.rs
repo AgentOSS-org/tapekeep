@@ -643,6 +643,81 @@ pub(crate) async fn seed_built_ins(db: &dyn Db, only_team: Option<&str>) -> Resu
     Ok(())
 }
 
+pub(crate) struct ReadyRule {
+    team_id: String,
+    rule: SignalRule,
+    check: Check,
+}
+
+impl ReadyRule {
+    pub fn signal_id(&self) -> &str {
+        &self.rule.signal_id
+    }
+}
+
+async fn enabled_rules(db: &dyn Db, teams: Vec<String>) -> Result<Vec<ReadyRule>, StoreError> {
+    let rows = db
+        .rows(
+            &format!(
+                "SELECT {RULE_COLUMNS}, r.team_id FROM signal_rules r
+                 WHERE r.team_id {} AND r.enabled AND r.mode = 'deterministic'
+                 ORDER BY r.signal_id",
+                db.who().in_teams
+            ),
+            &args![teams],
+        )
+        .await?;
+    let ready = rows.iter().filter_map(|row| {
+        let rule = rule_from_row(row).rule;
+        Some(ReadyRule {
+            team_id: row.text(11),
+            check: Check::parse(&rule.rule_json).ok()?,
+            rule,
+        })
+    });
+    Ok(ready.collect())
+}
+
+pub(crate) async fn ready_rules(
+    db: &dyn Db,
+    caller: &CallerContext,
+    only: Option<&str>,
+) -> Result<Vec<ReadyRule>, StoreError> {
+    let mut rules = enabled_rules(db, caller.team_ids.clone()).await?;
+    let Some(only) = only else {
+        return Ok(rules);
+    };
+    let wanted = find(db, caller, only).await?.rule;
+    if wanted.mode == SignalMode::Llm {
+        return Err(bad_input(LLM_STAYS_OFF));
+    }
+    if !wanted.enabled {
+        return Err(bad_input(format!(
+            "signal rule '{}' is turned off. Turn it on first",
+            wanted.name
+        )));
+    }
+    rules.retain(|r| r.rule.signal_id == wanted.signal_id);
+    if rules.is_empty() {
+        Check::parse(&wanted.rule_json)?;
+    }
+    Ok(rules)
+}
+
+pub(crate) async fn add_hits(
+    db: &dyn Db,
+    team_id: &str,
+    session_uid: &str,
+    ready: &ReadyRule,
+) -> Result<usize, StoreError> {
+    if ready.team_id != team_id {
+        return Ok(0);
+    }
+    let found = ready.check.findings(db, session_uid).await?;
+    let new = settle(db, team_id, session_uid, &ready.rule, found, Outdated::Keep);
+    Ok(new.await?.len())
+}
+
 // why: runs in the transaction of the upload, so a session is never stored without its hits
 pub(crate) async fn after_upload(
     db: &dyn Db,
@@ -652,32 +727,14 @@ pub(crate) async fn after_upload(
     is_watched: bool,
 ) -> Result<Vec<LiveEvent>, StoreError> {
     let touched = touched_by(batch, stored_sessions);
-    let rows = db
-        .rows(
-            &format!(
-                "SELECT {RULE_COLUMNS} FROM signal_rules r
-                 WHERE r.team_id = $1 AND r.enabled AND r.mode = 'deterministic'
-                 ORDER BY r.signal_id"
-            ),
-            &args![team_id],
-        )
-        .await?;
-    let rules: Vec<(SignalRule, Check)> = rows
-        .iter()
-        .map(|row| rule_from_row(row).rule)
-        .filter_map(|rule| {
-            Check::parse(&rule.rule_json)
-                .ok()
-                .map(|check| (rule, check))
-        })
-        .collect();
+    let rules = enabled_rules(db, vec![team_id.to_string()]).await?;
     let mut notices = Vec::new();
     for (&session_uid, now) in &touched {
         let mut hits = Vec::new();
-        for (rule, check) in &rules {
+        for ReadyRule { rule, check, .. } in &rules {
             if check.can_have_changed(now) {
                 let found = check.findings(db, session_uid).await?;
-                hits.extend(settle(db, team_id, session_uid, rule, found).await?);
+                hits.extend(settle(db, team_id, session_uid, rule, found, Outdated::Delete).await?);
             }
         }
         if is_watched {
@@ -687,6 +744,13 @@ pub(crate) async fn after_upload(
     Ok(notices)
 }
 
+// why: somebody who only asks for missing hits must not delete one that others may be looking at
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outdated {
+    Delete,
+    Keep,
+}
+
 // why: entries can arrive in any order and any number of times, and the stored hits must come out the same
 async fn settle(
     db: &dyn Db,
@@ -694,6 +758,7 @@ async fn settle(
     session_uid: &str,
     rule: &SignalRule,
     found: Vec<Finding>,
+    outdated: Outdated,
 ) -> Result<Vec<SignalHitNotice>, StoreError> {
     let stored = db
         .rows(
@@ -753,6 +818,9 @@ async fn settle(
         if written > 0 {
             new.push(hit);
         }
+    }
+    if outdated == Outdated::Keep {
+        return Ok(new);
     }
     for gone in stored.values() {
         db.run(

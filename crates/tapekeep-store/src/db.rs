@@ -88,6 +88,7 @@ pub(crate) enum Cell {
     Text(String),
     Int(i64),
     Real(f64),
+    Bytes(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +115,13 @@ impl Row {
 
     pub fn int(&self, at: usize) -> i64 {
         self.opt_int(at).unwrap_or(0)
+    }
+
+    pub fn bytes(&self, at: usize) -> Option<&[u8]> {
+        match self.0.get(at) {
+            Some(Cell::Bytes(v)) => Some(v),
+            _ => None,
+        }
     }
 
     pub fn flag(&self, at: usize) -> bool {
@@ -175,9 +183,8 @@ impl Db for SqliteDb<'_> {
                         ValueRef::Null => Cell::Null,
                         ValueRef::Integer(v) => Cell::Int(v),
                         ValueRef::Real(v) => Cell::Real(v),
-                        ValueRef::Text(v) | ValueRef::Blob(v) => {
-                            Cell::Text(String::from_utf8_lossy(v).into_owned())
-                        }
+                        ValueRef::Text(v) => Cell::Text(String::from_utf8_lossy(v).into_owned()),
+                        ValueRef::Blob(v) => Cell::Bytes(v.to_vec()),
                     })
                 })
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -208,6 +215,9 @@ fn pg_cell(row: &tokio_postgres::Row, at: usize) -> Result<Cell, StoreError> {
         Type::INT4 => row.try_get(at).map(|v: Option<i32>| int(v.map(i64::from))),
         Type::BOOL => row.try_get(at).map(|v: Option<bool>| int(v.map(i64::from))),
         Type::FLOAT8 => row.try_get(at).map(real),
+        Type::BYTEA => row
+            .try_get(at)
+            .map(|v: Option<Vec<u8>>| v.map_or(Cell::Null, Cell::Bytes)),
         _ => {
             return Err(StoreError::Postgres(format!(
                 "column {at} has the unexpected type {kind}"

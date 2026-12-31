@@ -6,18 +6,20 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use tapekeep_auth::{HashParams, OperatorRole, TokenScope, hash_password_sync, mint_scoped_token};
+use tapekeep_schema::collectors::{CollectorStatus, RecordingState};
 use tapekeep_schema::observability::{
-    EvalCaseResult, EvalCaseStatus, NewDataset, NewDatasetItem, NewEvalRun, NewScore,
-    NewSignalRule, ScoreSource, SignalHit, SignalMode, SignalRulePatch,
+    BackfillRequest, EvalCaseResult, EvalCaseStatus, NewDataset, NewDatasetItem, NewEvalRun,
+    NewScore, NewSignalRule, ScoreSource, SignalHit, SignalMode, SignalRulePatch,
 };
+use tapekeep_schema::prices::PRICES_AS_OF;
 use tapekeep_schema::{
     BatchEnvelope, EventKind, EventRecord, FileOp, FileTouchRecord, HarnessKind, RedactionProof,
     SessionUpsert, ToolCallRecord, ToolStatus, UsageRecord, Visibility, WIRE_SCHEMA_VERSION,
     new_ulid,
 };
 use tapekeep_store::{
-    ArchiveStore, CallerContext, NewTokenParams, PageStart, PostgresStore, SessionFilter,
-    SignalHitFilter, SqliteStore, StoreError,
+    ArchiveStore, CallerContext, NewHeartbeat, NewTokenParams, PageStart, PostgresStore,
+    SessionFilter, SignalHitFilter, SqliteStore, StoreError,
 };
 
 const API: &str = "github.com/acme/api";
@@ -167,6 +169,7 @@ impl Team {
             duration_ms: None,
             ttft_ms: None,
             cost_usd: None,
+            cost_estimated: None,
             span_kind: None,
         }
     }
@@ -1660,11 +1663,11 @@ async fn datasets_have_unique_names_and_their_items_come_in_pages() {
 const COLUMNS_OF_VIEWS: [(&str, &str); 7] = [
     (
         "v_traces",
-        "trace_uid, harness, actor_handle, repo_slug, git_branch, primary_model, title, started_at, event_count, error_count, input_tokens, output_tokens, cache_read_tokens, cache_hit_ratio, cost_usd, duration_ms, redaction_count",
+        "trace_uid, harness, actor_handle, repo_slug, git_branch, primary_model, title, started_at, event_count, error_count, input_tokens, output_tokens, cache_read_tokens, cache_hit_ratio, cost_usd, cost_estimated, duration_ms, redaction_count",
     ),
     (
         "v_spans",
-        "span_uid, trace_uid, parent_span_uid, seq_num, event_kind, span_kind, role, model, tool_name, tool_status, occurred_at, duration_ms, ttft_ms, cost_usd, input_tokens, output_tokens, cache_read_tokens, redaction_count",
+        "span_uid, trace_uid, parent_span_uid, seq_num, event_kind, span_kind, role, model, tool_name, tool_status, occurred_at, duration_ms, ttft_ms, cost_usd, cost_estimated, input_tokens, output_tokens, cache_read_tokens, redaction_count",
     ),
     (
         "v_scores",
@@ -2041,12 +2044,345 @@ async fn live_events_carry_what_happened_to_the_people_who_may_know() {
     }
 }
 
+const PRICED: &str = "claude-opus-5-6";
+
+impl Team {
+    fn priced(&self, session: &str, n: i64, fresh: i64) -> EventRecord {
+        EventRecord {
+            model: Some(PRICED.into()),
+            ..self.tokens(session, n, fresh, 0)
+        }
+    }
+
+    async fn costs(&self, session: &str) -> (Vec<(Option<f64>, bool)>, (Option<f64>, bool)) {
+        let start = PageStart::Offset(0);
+        let uid = self.uid(session);
+        let page = self
+            .store
+            .get_session_page(&self.ann, &uid, false, 50, start)
+            .await
+            .unwrap();
+        let micros = |usd: Option<f64>| usd.map(|c| (c * 1e7).round() / 1e7);
+        let events = page.events.iter();
+        let events = events.map(|e| (micros(e.cost_usd), e.cost_estimated));
+        let all = (micros(page.session.cost_usd), page.session.cost_estimated);
+        (events.collect(), all)
+    }
+
+    async fn backfill(&self, by: &CallerContext, asked: BackfillRequest) -> [i64; 4] {
+        let done = self.store.backfill_signals(by, asked).await;
+        let done = done.unwrap_or_else(|e| panic!("{}: {e}", self.db));
+        assert_eq!(done.prices_as_of, PRICES_AS_OF);
+        [
+            done.sessions_scanned,
+            done.rules_evaluated,
+            done.hits_added,
+            done.costs_estimated,
+        ]
+    }
+}
+
+#[tokio::test]
+async fn a_missing_cost_is_estimated_once_and_marked() {
+    for t in teams().await {
+        let first = t.priced("cost", 1, 1000);
+        let mut same_reply = t.priced("cost", 2, 1000);
+        same_reply.usage.clone_from(&first.usage);
+        let unknown = t.tokens("cost", 3, 1000, 0);
+        let mut empty = t.priced("cost", 4, 0);
+        empty.usage.as_mut().unwrap().output_tokens = 0;
+        let mut charged = t.priced("cost", 5, 1000);
+        charged.cost_usd = Some(0.5);
+        let ses = t.session("cost", API, Visibility::Team);
+        let batch = vec![first.clone(), same_reply, unknown, empty, charged];
+        t.upload(&t.ann, vec![ses], batch).await;
+        let none = (None, false);
+        let (events, all) = t.costs("cost").await;
+        let expected = [(Some(0.0042), true), none, none, none, (Some(0.5), false)];
+        assert_eq!(events, expected, "{}", t.db);
+        assert_eq!(all, (Some(0.5042), true), "{}", t.db);
+        let filter = SessionFilter {
+            limit: 5,
+            ..SessionFilter::default()
+        };
+        let list = t.store.list_sessions(&t.ann, &filter).await.unwrap();
+        assert!(list[0].cost_estimated, "{}", t.db);
+        let is_true = |v: &Value| *v == json!(true) || *v == json!(1);
+        let traces = t.sql(&t.ann, "SELECT cost_estimated FROM v_traces").await;
+        assert!(is_true(&traces[0][0]), "{}: {traces:?}", t.db);
+        let spans = t
+            .sql(
+                &t.ann,
+                "SELECT cost_estimated FROM v_spans ORDER BY seq_num",
+            )
+            .await;
+        let marked: Vec<bool> = spans.iter().map(|row| is_true(&row[0])).collect();
+        assert_eq!(marked, [true, false, false, false, false], "{}", t.db);
+
+        let mut longer = first.clone();
+        longer.usage.as_mut().unwrap().output_tokens = 1010;
+        for again in [longer, first.clone()] {
+            t.upload(&t.ann, vec![], vec![again]).await;
+            let (events, _) = t.costs("cost").await;
+            assert_eq!(events[0], (Some(0.0242), true), "{}", t.db);
+        }
+
+        let mut told = first.clone();
+        told.cost_usd = Some(0.01);
+        for again in [told, first] {
+            t.upload(&t.ann, vec![], vec![again]).await;
+            let (events, all) = t.costs("cost").await;
+            assert_eq!(events[0], (Some(0.01), false), "{}", t.db);
+            assert_eq!(all, (Some(0.51), false), "{}", t.db);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_estimate_of_the_collector_stays_one_until_a_real_cost_arrives() {
+    for t in teams().await {
+        let mut guess = t.event("guess", 1);
+        (guess.cost_usd, guess.cost_estimated) = (Some(0.3), Some(true));
+        let mut flag_only = t.event("guess", 2);
+        flag_only.cost_estimated = Some(true);
+        let mut real = guess.clone();
+        (real.cost_usd, real.cost_estimated) = (Some(0.2), None);
+        let ses = t.session("guess", API, Visibility::Team);
+        t.upload(&t.ann, vec![ses], vec![guess.clone(), flag_only])
+            .await;
+        let (events, all) = t.costs("guess").await;
+        assert_eq!(events, [(Some(0.3), true), (None, false)], "{}", t.db);
+        assert_eq!(all, (Some(0.3), true), "{}", t.db);
+        for again in [real, guess] {
+            t.upload(&t.ann, vec![], vec![again]).await;
+            let (events, _) = t.costs("guess").await;
+            assert_eq!(events[0], (Some(0.2), false), "{}", t.db);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_backfill_finds_what_a_new_rule_missed_and_adds_it_once() {
+    for t in teams().await {
+        t.fill().await;
+        let rule = json!({"kind": "retry_loop", "min_consecutive": 2});
+        let made = t
+            .store
+            .create_signal_rule(&t.owner, custom("two-failures", rule))
+            .await;
+        let signal_id = made.unwrap().rule.signal_id;
+        assert!(t.hits(&t.owner, "two-failures").await.is_empty());
+        let only = |rule: &str| BackfillRequest {
+            rule_id: Some(rule.into()),
+            ..BackfillRequest::default()
+        };
+        let mut live = t.store.live_events().unwrap();
+        assert_eq!(
+            t.backfill(&t.ann, only("retry-loop")).await,
+            [3, 1, 0, 0],
+            "{}",
+            t.db
+        );
+        assert_eq!(
+            t.backfill(&t.ann, only("two-failures")).await,
+            [3, 1, 3, 0],
+            "{}",
+            t.db
+        );
+        assert_eq!(
+            t.backfill(&t.ann, only(&signal_id)).await,
+            [3, 1, 0, 0],
+            "{}",
+            t.db
+        );
+        let in_web = limited(&t.owner, &[WEB]);
+        assert_eq!(
+            t.backfill(&in_web, BackfillRequest::default()).await,
+            [2, 6, 1, 0],
+            "{}: what a person cannot see stays as it was",
+            t.db
+        );
+        let all = BackfillRequest::default;
+        assert_eq!(t.backfill(&t.owner, all()).await, [4, 6, 0, 0], "{}", t.db);
+        assert_eq!(t.hits(&t.owner, "two-failures").await.len(), 4, "{}", t.db);
+        assert!(live.try_recv().is_err(), "{}: old news", t.db);
+        let one = BackfillRequest {
+            limit: Some(1),
+            ..all()
+        };
+        assert_eq!(t.backfill(&t.owner, one).await, [1, 6, 0, 0], "{}", t.db);
+
+        let other = Team::new(t.db, Arc::clone(&t.store)).await;
+        assert_eq!(
+            other.backfill(&other.owner, all()).await,
+            [0, 5, 0, 0],
+            "{}",
+            t.db
+        );
+        let theirs = other
+            .store
+            .backfill_signals(&other.owner, only(&signal_id))
+            .await;
+        assert!(matches!(theirs, Err(StoreError::NotFound(_))), "{}", t.db);
+        let off = SignalRulePatch {
+            enabled: Some(false),
+            ..SignalRulePatch::default()
+        };
+        t.store
+            .update_signal_rule(&t.owner, "two-failures", off)
+            .await
+            .unwrap();
+        assert_eq!(t.backfill(&t.owner, all()).await, [4, 5, 0, 0], "{}", t.db);
+        let limit = |n| BackfillRequest {
+            limit: Some(n),
+            ..all()
+        };
+        for bad in [only("two-failures"), only(" "), limit(0), limit(5001)] {
+            let refused = t.store.backfill_signals(&t.owner, bad.clone()).await;
+            assert!(
+                matches!(refused, Err(StoreError::InvalidInput(_))),
+                "{}: {bad:?}",
+                t.db
+            );
+        }
+        let audit = t.store.list_audit(&t.owner, 50).await.unwrap();
+        let noted = audit.iter().filter(|e| e.action == "signals.backfill");
+        assert_eq!(noted.count(), 4, "{}", t.db);
+    }
+}
+
+#[tokio::test]
+async fn a_backfill_of_many_sessions_reaches_all_of_them() {
+    for t in teams().await {
+        let names: Vec<String> = (0..60).map(|n| format!("many{n:02}")).collect();
+        let sessions = names.iter().map(|n| t.session(n, API, Visibility::Team));
+        let events = names.iter().flat_map(|name| {
+            (1..=2)
+                .map(|n| t.call(name, n, "Bash", ToolStatus::Error))
+                .collect::<Vec<_>>()
+        });
+        t.upload(&t.ann, sessions.collect(), events.collect()).await;
+        let rule = json!({"kind": "retry_loop", "min_consecutive": 2});
+        t.store
+            .create_signal_rule(&t.owner, custom("two-failures", rule))
+            .await
+            .unwrap();
+        let all = BackfillRequest::default;
+        assert_eq!(
+            t.backfill(&t.owner, all()).await,
+            [60, 6, 60, 0],
+            "{}",
+            t.db
+        );
+        assert_eq!(t.backfill(&t.owner, all()).await, [60, 6, 0, 0], "{}", t.db);
+    }
+}
+
+fn beat(client: &str, status: CollectorStatus) -> NewHeartbeat {
+    NewHeartbeat {
+        client_id: Some(client.into()),
+        status,
+        collector_version: Some("1.1.1".into()),
+    }
+}
+
+impl Team {
+    async fn states(&self, by: &CallerContext) -> Vec<(String, RecordingState, i64)> {
+        let found = self.store.collectors_status(by).await.unwrap();
+        assert_eq!(found.stale_after_secs, 180);
+        assert_eq!(found.self_handle, by.actor_handle);
+        assert!(found.developers[0].is_self, "{}", self.db);
+        assert_eq!(found.developers.iter().filter(|d| d.is_self).count(), 1);
+        let short = &self.prefix[self.prefix.len() - 12..];
+        let mut states: Vec<_> = found
+            .developers
+            .iter()
+            .map(|d| {
+                let name = d.actor_handle.trim_end_matches(short);
+                (name.to_string(), d.state, d.active_collectors)
+            })
+            .collect();
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+        states
+    }
+}
+
+#[tokio::test]
+async fn each_person_shows_whether_they_record() {
+    use RecordingState::{Never, Recording, Stopped};
+    let is = |name: &str, state, active| (name.to_string(), state, active);
+    for t in teams().await {
+        assert_eq!(
+            t.states(&t.ann).await,
+            [is("ann", Never, 0), is("own", Never, 0)],
+            "{}",
+            t.db
+        );
+        for client in ["laptop", "desktop"] {
+            let told = beat(client, CollectorStatus::Active);
+            t.store.note_heartbeat(&t.ann, told).await.unwrap();
+        }
+        let ses = t.session("up", WEB, Visibility::Private);
+        t.upload(&t.bob, vec![ses], vec![t.event("up", 1)]).await;
+        let expected = [
+            is("ann", Recording, 2),
+            is("bob", Recording, 1),
+            is("own", Never, 0),
+        ];
+        assert_eq!(t.states(&t.owner).await, expected, "{}", t.db);
+        let found = t.store.collectors_status(&t.bob).await.unwrap();
+        assert!(found.developers[0].last_upload_at.is_some(), "{}", t.db);
+        let ann = found
+            .developers
+            .iter()
+            .find(|d| d.actor_handle == t.ann.actor_handle);
+        assert!(ann.unwrap().last_upload_at.is_none(), "{}", t.db);
+
+        for client in ["laptop", "desktop"] {
+            let told = beat(client, CollectorStatus::Stopped);
+            t.store.note_heartbeat(&t.ann, told).await.unwrap();
+        }
+        assert_eq!(t.states(&t.ann).await[0], is("ann", Stopped, 0), "{}", t.db);
+
+        let in_api = limited(&t.ann, &[API]);
+        assert_eq!(
+            t.states(&in_api).await,
+            [is("ann", Stopped, 0)],
+            "{}: only people of these repos",
+            t.db
+        );
+        let other = Team::new(t.db, Arc::clone(&t.store)).await;
+        let theirs = t.store.collectors_status(&other.owner).await.unwrap();
+        assert_eq!(theirs.developers.len(), 1, "{}", t.db);
+        for bad in ["a\nb", &"x".repeat(129)] {
+            let told = beat(bad, CollectorStatus::Active);
+            let refused = t.store.note_heartbeat(&t.ann, told).await;
+            assert!(
+                matches!(refused, Err(StoreError::InvalidInput(_))),
+                "{}",
+                t.db
+            );
+        }
+        for n in 0..60 {
+            let told = beat(&format!("c{n}"), CollectorStatus::Active);
+            t.store.note_heartbeat(&t.ann, told).await.unwrap();
+        }
+        assert_eq!(
+            t.states(&t.ann).await[0],
+            is("ann", Recording, 50),
+            "{}",
+            t.db
+        );
+    }
+}
+
 const TO_VERSION_1_0_8: &str = "
 DROP TABLE eval_results; DROP TABLE eval_runs; DROP TABLE dataset_items; DROP TABLE datasets;
 DROP TABLE signal_hits; DROP TABLE signal_rules; DROP TABLE scores;
 DROP INDEX idx_events_session_spans;
 ALTER TABLE events DROP COLUMN duration_ms; ALTER TABLE events DROP COLUMN ttft_ms;
 ALTER TABLE events DROP COLUMN cost_usd; ALTER TABLE events DROP COLUMN span_kind;
+ALTER TABLE events DROP COLUMN cost_estimated; DROP TABLE collector_heartbeats;
 ";
 
 async fn check_upgraded(t: &Team, before: &tapekeep_store::SessionDetail) {
@@ -2184,6 +2520,106 @@ async fn a_postgres_archive_of_version_1_0_8_keeps_everything_and_gets_the_rules
         (5, false),
         "a start undid a change"
     );
+}
+
+const TO_VERSION_1_1_0: &str = "
+DROP INDEX idx_events_session_spans;
+UPDATE events SET cost_usd = NULL;
+ALTER TABLE events DROP COLUMN cost_estimated; DROP TABLE collector_heartbeats;
+CREATE INDEX idx_events_session_spans
+    ON events(session_uid, redaction_count, duration_ms, ttft_ms, cost_usd);
+DELETE FROM signal_hits;
+";
+
+async fn check_upgraded_from_1_1_0(t: &Team) {
+    let none = (None, false);
+    assert_eq!(t.costs("old").await.0, [none; 4], "{}", t.db);
+    assert!(t.hits(&t.ann, "retry-loop").await.is_empty());
+    let without_costs = BackfillRequest {
+        include_costs: Some(false),
+        ..BackfillRequest::default()
+    };
+    let all = BackfillRequest::default;
+    let first = t.backfill(&t.ann, without_costs).await;
+    assert_eq!(first, [1, 5, 1, 0], "{}", t.db);
+    assert_eq!(t.backfill(&t.ann, all()).await, [1, 5, 0, 1], "{}", t.db);
+    assert_eq!(t.backfill(&t.ann, all()).await, [1, 5, 0, 0], "{}", t.db);
+    let (events, all) = t.costs("old").await;
+    assert_eq!(events[3], (Some(0.0042), true), "{}", t.db);
+    assert_eq!(all, (Some(0.0042), true), "{}", t.db);
+    let told = beat("laptop", CollectorStatus::Active);
+    t.store.note_heartbeat(&t.ann, told).await.unwrap();
+    let views = "SELECT t.cost_estimated, s.cost_estimated FROM v_traces t
+                 JOIN v_spans s ON s.trace_uid = t.trace_uid WHERE s.cost_usd > 0";
+    assert_eq!(t.sql(&t.ann, views).await.len(), 1, "{}", t.db);
+}
+
+async fn session_of_1_1_0(t: &Team) {
+    old_session(t).await;
+    t.upload(&t.ann, vec![], vec![t.priced("old", 4, 1000)])
+        .await;
+}
+
+#[tokio::test]
+async fn an_archive_of_version_1_1_0_learns_of_estimates_and_collectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let open = || Arc::new(SqliteStore::open(&path).unwrap());
+    let mut t = Team::new("sqlite file", open()).await;
+    session_of_1_1_0(&t).await;
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(&format!("{TO_VERSION_1_1_0} PRAGMA user_version = 7;"))
+        .unwrap();
+    t.store = open();
+    t.store = open();
+    check_upgraded_from_1_1_0(&t).await;
+    let index = "SELECT sql FROM sqlite_master WHERE name = 'idx_events_session_spans'";
+    let index: String = db.query_row(index, [], |row| row.get(0)).unwrap();
+    assert!(index.contains("cost_estimated"), "{index}");
+}
+
+#[tokio::test]
+async fn a_postgres_archive_of_version_1_1_0_learns_of_estimates_and_collectors() {
+    let Ok(shared) = std::env::var("TAPEKEEP_TEST_POSTGRES_URL") else {
+        eprintln!("NOT CHECKED on PostgreSQL: TAPEKEEP_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let connect = async |url: &str| {
+        let (db, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        db
+    };
+    let admin = connect(&shared).await;
+    for sql in [
+        "DROP DATABASE IF EXISTS upgrade_v11_test",
+        "CREATE DATABASE upgrade_v11_test",
+    ] {
+        admin.batch_execute(sql).await.unwrap();
+    }
+    let url = shared.replace("/postgres", "/upgrade_v11_test");
+    assert_ne!(url, shared, "the address must end in /postgres");
+    let open = async || Arc::new(PostgresStore::connect(&url).await.unwrap());
+    let mut t = Team::new("postgres", open().await).await;
+    session_of_1_1_0(&t).await;
+    let db = connect(&url).await;
+    for sql in [
+        "DROP VIEW tk_sql_traces, tk_sql_spans",
+        TO_VERSION_1_1_0,
+        "CREATE VIEW tk_sql_traces AS SELECT cost_usd, duration_ms FROM events",
+        "CREATE VIEW tk_sql_spans AS SELECT cost_usd, duration_ms FROM events",
+        "DELETE FROM tapekeep_schema_migrations WHERE version >= 11",
+    ] {
+        db.batch_execute(sql).await.unwrap();
+    }
+    let (first, second) = tokio::join!(open(), open());
+    t.store = second;
+    drop(first);
+    check_upgraded_from_1_1_0(&t).await;
+    let index = "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_events_session_spans'";
+    let index: String = db.query_one(index, &[]).await.unwrap().get(0);
+    assert!(index.contains("cost_estimated"), "{index}");
 }
 
 #[tokio::test]

@@ -12,9 +12,9 @@ use tapekeep_harnesses::{
     AdapterTier, DiscoveredSource, DiscoveryConfig, adapter_for, discover_all,
 };
 use tapekeep_redact::{REDACTOR_VERSION, Redactor, TraceIgnore};
-use tapekeep_schema::{EventRecord, HarnessKind, ToolStatus, UsageRecord, token_count};
+use tapekeep_schema::prices::{LeftOut, Logged, PRICES_AS_OF, Tokens};
+use tapekeep_schema::{EventRecord, HarnessKind, ToolStatus, UsageRecord};
 
-use crate::prices::{self, LeftOut, PRICES_AS_OF, Request};
 use crate::tables::{clean, for_reader};
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,42 +169,12 @@ struct UsageEntry {
     model: String,
     at: DateTime<Utc>,
     tokens: Tokens,
-    write_5m: i64,
-    write_1h: i64,
-    is_fast: bool,
-    is_us_only: bool,
-    may_be_several: bool,
-    has_special_tier: bool,
-    hides_cached_part: bool,
-    thinking: Thinking,
-}
-
-type Tokens = [i64; 5];
-
-#[derive(Clone, Copy, PartialEq)]
-enum Thinking {
-    InOutput,
-    Apart,
-    Unclear,
+    logged: Logged,
 }
 
 impl UsageEntry {
     fn new(harness: HarnessKind, ev: &EventRecord, u: &UsageRecord) -> Self {
         let model = ev.model.as_deref().filter(|s| !s.is_empty());
-        let raw: Value = match harness {
-            HarnessKind::ClaudeCode | HarnessKind::Copilot => {
-                serde_json::from_str(&ev.raw_verbatim_json).unwrap_or_default()
-            }
-            _ => Value::Null,
-        };
-        let logged = &raw["message"]["usage"];
-        let writes = &logged["cache_creation"];
-        let has_calls_apart = match harness {
-            HarnessKind::Goose => !u.dedup_key.contains(":totals:"),
-            HarnessKind::Copilot => raw["type"] == "session.usage_record",
-            HarnessKind::Aider | HarnessKind::Grok => false,
-            _ => true,
-        };
         Self {
             dedup_key: u.dedup_key.clone(),
             model: model.unwrap_or("unknown").to_string(),
@@ -216,25 +186,7 @@ impl UsageEntry {
                 u.cache_write_tokens,
                 u.reasoning_tokens,
             ],
-            write_5m: token_count(writes["ephemeral_5m_input_tokens"].as_i64()),
-            write_1h: token_count(writes["ephemeral_1h_input_tokens"].as_i64()),
-            is_fast: logged["speed"] == "fast",
-            is_us_only: logged["inference_geo"] == "us",
-            may_be_several: !has_calls_apart,
-            has_special_tier: logged["service_tier"]
-                .as_str()
-                .is_some_and(|tier| !matches!(tier, "" | "standard")),
-            hides_cached_part: harness == HarnessKind::Cursor
-                || (harness == HarnessKind::Copilot
-                    && !matches!(
-                        raw["type"].as_str(),
-                        Some("session.usage_record" | "session.shutdown")
-                    )),
-            thinking: match harness {
-                HarnessKind::GeminiCli | HarnessKind::OpenCode => Thinking::Apart,
-                HarnessKind::Codex => Thinking::InOutput,
-                _ => Thinking::Unclear,
-            },
+            logged: Logged::of(harness, &u.dedup_key, &ev.raw_verbatim_json),
         }
     }
 
@@ -242,48 +194,27 @@ impl UsageEntry {
         for (mine, theirs) in self.tokens.iter_mut().zip(later.tokens) {
             *mine = (*mine).max(theirs);
         }
-        self.write_5m = self.write_5m.max(later.write_5m);
-        self.write_1h = self.write_1h.max(later.write_1h);
+        let (mine, theirs) = (&mut self.logged, &later.logged);
+        mine.write_5m = mine.write_5m.max(theirs.write_5m);
+        mine.write_1h = mine.write_1h.max(theirs.write_1h);
     }
 
     fn price(&self, bill: &mut Bill) {
-        let [input, output, cache_read, cache_write, thinking] = self.tokens.map(|n| n.max(0));
-        let all = input + output + cache_read + cache_write + thinking;
+        let all = self.tokens.iter().map(|n| (*n).max(0)).sum();
         if all == 0 {
             return;
         }
-        let (write_5m, write_1h) = (self.write_5m.max(0), self.write_1h.max(0));
-        let request = Request {
-            at: self.at,
-            input,
-            output: match self.thinking {
-                Thinking::Apart => output + thinking,
-                Thinking::InOutput | Thinking::Unclear => output,
-            },
-            cache_read,
-            write_5m,
-            write_1h,
-            write_unknown: (cache_write - write_5m - write_1h).max(0),
-            is_fast: self.is_fast,
-            is_us_only: self.is_us_only,
-            may_be_several: self.may_be_several,
-        };
-        let cost = match prices::cost_of(&self.model, &request) {
+        let priced = match self.logged.price(&self.model, self.at, self.tokens) {
             Err(why) => return bill.leave_out(why, &self.model, all),
-            Ok(_) if self.has_special_tier => {
-                return bill.leave_out(LeftOut::ServiceTier, &self.model, all);
-            }
-            Ok(_) if self.hides_cached_part => {
-                return bill.leave_out(LeftOut::CachedPart, &self.model, all);
-            }
-            Ok(cost) => cost,
+            Ok(priced) => priced,
         };
-        if request.write_unknown > 0 {
-            bill.leave_out(LeftOut::CacheWrite, &self.model, request.write_unknown);
+        if priced.unpriced_writes > 0 {
+            bill.leave_out(LeftOut::CacheWrite, &self.model, priced.unpriced_writes);
         }
-        if self.thinking == Thinking::Unclear && thinking > 0 {
-            bill.leave_out(LeftOut::Thinking, &self.model, thinking);
+        if priced.unclear_thinking > 0 {
+            bill.leave_out(LeftOut::Thinking, &self.model, priced.unclear_thinking);
         }
+        let cost = priced.cost;
         let sum = bill.by_model.entry(self.model.clone()).or_default();
         sum.0 += cost.usd;
         sum.1 += cost.cache_saved_usd;

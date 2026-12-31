@@ -217,6 +217,51 @@ allowed_repos = []
     }
 
     #[test]
+    fn a_backfill_says_what_it_scanned_and_added() {
+        let done = json!({"sessions_scanned":1685,"rules_evaluated":5,"hits_added":42,
+            "costs_estimated":914,"prices_as_of":"2026-12-22"});
+        let asked = json_call(
+            &["signals", "backfill"],
+            "POST /v1/signals/backfill",
+            done.clone(),
+        );
+        assert_eq!(asked, json!({"limit":2000,"include_costs":true}));
+        let (out, _) = run(&["signals", "backfill"], vec![Reply(200, done)], 0);
+        assert_eq!(
+            stdout(out),
+            "Scanned 1,685 traces across 5 rules: 42 new signal hits, 914 trace costs estimated (API list prices as of 2026-12-22).\n"
+        );
+        let args = [
+            "signals",
+            "backfill",
+            "--rule",
+            "retry-loop",
+            "--limit",
+            "5000",
+            "--no-costs",
+        ];
+        let one = json!({"sessions_scanned":1,"rules_evaluated":1,"hits_added":1,
+            "costs_estimated":0,"prices_as_of":"2026-12-22"});
+        let (out, requests) = run(&args, vec![Reply(200, one)], 0);
+        assert_eq!(
+            requests[0].body,
+            json!({"rule_id":"retry-loop","limit":5000,"include_costs":false})
+        );
+        assert_eq!(
+            stdout(out),
+            "Scanned 1 trace across 1 rule: 1 new signal hit.\n"
+        );
+        for limit in ["0", "5001"] {
+            run(&["signals", "backfill", "--limit", limit], vec![], 2);
+        }
+        let busy = json!({"error":{"code":"E_CONFLICT","message":"a backfill is running already",
+            "hint":"Wait."}});
+        let (out, _) = run(&["signals", "backfill"], vec![Reply(409, busy)], 5);
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(said.contains("a backfill is running already"), "{said}");
+    }
+
+    #[test]
     fn scores_use_human_source_and_optional_span() {
         let body = json_call(
             &[
