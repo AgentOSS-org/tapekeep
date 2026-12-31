@@ -13,6 +13,20 @@ export function isBuiltInSignal(name: string): boolean {
   return BUILT_IN_SIGNALS.includes(name);
 }
 
+// why: the server stores a judge rule but nothing runs it yet, so it answers 400 to turning one on or testing it
+export const JUDGE_NOT_RUN = "LLM-judge rules are stored, but no part of Tapekeep runs them yet, so they stay off.";
+
+export function isJudgeRule(rule: { readonly mode: string }): boolean {
+  return rule.mode === "llm";
+}
+
+// why: daily_7d is seven windows of 24 hours that end now, oldest first, and not calendar days
+export function sparkDayLabel(at: number, of: number): string {
+  const back = of - 1 - at;
+  if (back <= 0) return "last 24 hours";
+  return back === 1 ? "1 day earlier" : `${back} days earlier`;
+}
+
 export function severityTone(severity: string): Tone {
   if (severity === "high" || severity === "critical") return "danger";
   if (severity === "medium") return "warn";
@@ -177,7 +191,7 @@ export function ruleExpression(rule: { readonly mode: string; readonly rule_json
 }
 
 export function hitsBadge(rule: SignalRule): { readonly text: string; readonly tone: Tone } {
-  if (!rule.enabled) return { text: rule.mode === "llm" ? "Off by default" : "Disabled", tone: "plain" };
+  if (!rule.enabled) return { text: isJudgeRule(rule) ? "Stored, not run" : "Disabled", tone: "plain" };
   if (rule.hits_24h > 0) {
     return {
       text: `${rule.hits_24h.toLocaleString("en-US")} hit${rule.hits_24h === 1 ? "" : "s"} / 24h`,
@@ -193,8 +207,9 @@ export function hitsBadge(rule: SignalRule): { readonly text: string; readonly t
 export function signalNameProblem(name: string, taken: ReadonlyArray<string>): string | null {
   const trimmed = name.trim();
   if (!trimmed) return "Give the rule a name.";
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(trimmed)) {
-    return "Use lowercase letters, digits and single dashes, like cost-spike.";
+  // why: the same check as the server, so a name it takes is never refused here
+  if (!/^[a-z0-9][a-z0-9.-]*$/.test(trimmed)) {
+    return "Use lowercase letters, digits, dashes and dots, starting with a letter or digit, like cost-spike.";
   }
   if (trimmed.length > 64) return "Keep the name to 64 characters or fewer.";
   return taken.includes(trimmed) ? `A rule named ${trimmed} already exists.` : null;

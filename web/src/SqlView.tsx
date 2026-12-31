@@ -199,6 +199,9 @@ export function SqlView({ backend }: { readonly backend: string }) {
               <div className="sql-views" title="The only tables a query may read">
                 Views: {VIEWS}
               </div>
+              <div className="sql-views" title="What reads the same on SQLite and PostgreSQL">
+                Dates are text: started_at &gt;= &apos;2026-12-01&apos; · yes/no columns: WHERE enabled
+              </div>
               <div className="snippet-row">
                 <span className="snippet-lbl">Agent MCP</span>
                 <code className="snippet-text" title={mcp}>

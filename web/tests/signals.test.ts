@@ -7,6 +7,7 @@ import {
   filterBySignal,
   hitsBadge,
   isBuiltInSignal,
+  isJudgeRule,
   parseRuleJson,
   ruleExpression,
   severityTone,
@@ -14,6 +15,7 @@ import {
   signalNameProblem,
   sortedBadges,
   sparkBars,
+  sparkDayLabel,
 } from "../src/signals.ts";
 
 const badge = (name: string, severity: string, count = 1) => ({ signal_id: `sig_${name}`, name, severity, count });
@@ -118,6 +120,44 @@ test("the sparkline fills its box, keeps empty days visible and marks the worst 
   assert.equal(sparkBars([Number.NaN, -4, 2], "medium")[0]!.value, 0);
 });
 
+test("a sparkline bar is named after its window of 24 hours, the newest last", () => {
+  assert.deepEqual(
+    [0, 1, 2, 3, 4, 5, 6].map((at) => sparkDayLabel(at, 7)),
+    [
+      "6 days earlier",
+      "5 days earlier",
+      "4 days earlier",
+      "3 days earlier",
+      "2 days earlier",
+      "1 day earlier",
+      "last 24 hours",
+    ],
+  );
+  assert.equal(sparkDayLabel(0, 1), "last 24 hours");
+});
+
+test("the five rules the server seeds read as one line each", () => {
+  const seeded: ReadonlyArray<readonly [string, string]> = [
+    ['{"kind":"retry_loop","min_consecutive":3}', "retry_loop(min_consecutive=3)"],
+    [
+      '{"kind":"cache_thrash","min_input_tokens":80000,"max_cache_ratio":0.25}',
+      "cache_thrash(min_input_tokens=80000, max_cache_ratio=0.25)",
+    ],
+    ['{"kind":"secret_in_prompt","min_redactions":1}', "secret_in_prompt(min_redactions=1)"],
+    [
+      '{"kind":"scope_drift","paths":"migrations/|auth/|security/"}',
+      'scope_drift(paths="migrations/|auth/|security/")',
+    ],
+    [
+      '{"kind":"latency_spike","max_ttft_ms":5000,"max_duration_ms":60000}',
+      "latency_spike(max_ttft_ms=5000, max_duration_ms=60000)",
+    ],
+  ];
+  for (const [stored, line] of seeded) {
+    assert.equal(ruleExpression(rule({ rule_json: JSON.parse(stored) as unknown })), line);
+  }
+});
+
 test("the rule shown on a card is the rule that is stored", () => {
   assert.equal(
     ruleExpression(rule({ rule_json: { expr: "input_tokens > 80000 AND cache_hit_ratio < 0.25" } })),
@@ -151,14 +191,22 @@ test("the hits badge says what the last day looked like", () => {
   assert.deepEqual(hitsBadge(rule({ hits_7d: 11 })), { text: "11 / 7d", tone: "plain" });
   assert.deepEqual(hitsBadge(rule()), { text: "Healthy", tone: "ok" });
   assert.deepEqual(hitsBadge(rule({ enabled: false, hits_24h: 9 })), { text: "Disabled", tone: "plain" });
-  assert.deepEqual(hitsBadge(rule({ enabled: false, mode: "llm" })), { text: "Off by default", tone: "plain" });
+  assert.deepEqual(hitsBadge(rule({ enabled: false, mode: "llm" })), { text: "Stored, not run", tone: "plain" });
+  assert.equal(isJudgeRule(rule({ mode: "llm" })), true);
+  assert.equal(isJudgeRule(rule()), false);
 });
 
-test("a new rule needs a name that reads like the built-in ones and is not taken", () => {
+test("a new rule needs a name the server takes and that is not taken", () => {
   assert.equal(signalNameProblem("cost-spike", ["retry-loop"]), null);
+  assert.equal(signalNameProblem("team.cost-spike.v2", []), null);
+  assert.equal(signalNameProblem("9-lives", []), null);
+  assert.equal(signalNameProblem("a".repeat(64), []), null);
+  assert.match(signalNameProblem("a".repeat(65), [])!, /64/);
   assert.match(signalNameProblem("", [])!, /name/);
   assert.match(signalNameProblem("Cost Spike", [])!, /lowercase/);
+  assert.match(signalNameProblem("cost_spike", [])!, /lowercase/);
   assert.match(signalNameProblem("-x", [])!, /lowercase/);
+  assert.match(signalNameProblem(".x", [])!, /lowercase/);
   assert.match(signalNameProblem("retry-loop", ["retry-loop"])!, /already exists/);
   assert.equal(isBuiltInSignal("latency-spike"), true);
   assert.equal(isBuiltInSignal("cost-spike"), false);

@@ -26,21 +26,19 @@ import {
   useReconnect,
 } from "./shared";
 import {
+  JUDGE_NOT_RUN,
   SPARK_H,
   SPARK_W,
   hitsBadge,
   isBuiltInSignal,
+  isJudgeRule,
   parseRuleJson,
   ruleExpression,
   severityTone,
   signalNameProblem,
   sparkBars,
+  sparkDayLabel,
 } from "./signals";
-
-function daysAgo(at: number, of: number): string {
-  const back = of - 1 - at;
-  return back === 0 ? "today" : back === 1 ? "yesterday" : `${back} days ago`;
-}
 
 function Sparkline({ rule }: { readonly rule: SignalRule }) {
   const bars = sparkBars(rule.daily_7d, rule.severity);
@@ -51,7 +49,7 @@ function Sparkline({ rule }: { readonly rule: SignalRule }) {
       viewBox={`0 0 ${SPARK_W} ${SPARK_H}`}
       preserveAspectRatio="none"
       role="img"
-      aria-label={`${rule.name} hits per day, oldest first: ${bars.map((b) => b.value).join(", ")}`}
+      aria-label={`${rule.name} hits per 24 hours, oldest first: ${bars.map((b) => b.value).join(", ")}`}
     >
       {bars.map((bar, at) => (
         <rect
@@ -62,7 +60,7 @@ function Sparkline({ rule }: { readonly rule: SignalRule }) {
           width={bar.width}
           height={bar.height}
         >
-          <title>{`${daysAgo(at, bars.length)}: ${bar.value} hit${bar.value === 1 ? "" : "s"}`}</title>
+          <title>{`${sparkDayLabel(at, bars.length)}: ${bar.value} hit${bar.value === 1 ? "" : "s"}`}</title>
         </rect>
       ))}
     </svg>
@@ -96,7 +94,7 @@ function SignalCard({
 }) {
   const [confirming, setConfirming] = useState(false);
   const badge = hitsBadge(rule);
-  const judge = rule.mode === "llm";
+  const judge = isJudgeRule(rule);
   const tone = severityTone(rule.severity);
   const cls = ["signal-card", `signal-${tone}`, rule.enabled ? "" : "signal-off"].filter(Boolean).join(" ");
   return (
@@ -123,13 +121,15 @@ function SignalCard({
             className="switch"
             aria-checked={rule.enabled}
             aria-label={`${rule.name} enabled`}
-            disabled={!canManage || busy}
+            disabled={!canManage || busy || (judge && !rule.enabled)}
             title={
-              canManage
-                ? rule.enabled
-                  ? "Disable this rule"
-                  : "Enable this rule"
-                : "Only an owner or admin can turn rules on or off"
+              judge && !rule.enabled
+                ? JUDGE_NOT_RUN
+                : canManage
+                  ? rule.enabled
+                    ? "Disable this rule"
+                    : "Enable this rule"
+                  : "Only an owner or admin can turn rules on or off"
             }
             onClick={() => onToggle(rule)}
           >
@@ -137,9 +137,13 @@ function SignalCard({
           </button>
           <span>
             {rule.severity} ·{" "}
-            {rule.webhook_url
-              ? `alert → ${webhookHost(rule.webhook_url)}`
-              : `${rule.hits_7d.toLocaleString()} hits / 7d`}
+            {rule.hits_7d.toLocaleString()} hits / 7d
+            {rule.webhook_url ? (
+              <span title="Saved with the rule. This tapekeepd does not post hits to it.">
+                {" "}
+                · webhook saved: {webhookHost(rule.webhook_url)}
+              </span>
+            ) : null}
           </span>
         </span>
         <span className="bar-group">
@@ -166,9 +170,11 @@ function SignalCard({
           ) : null}
           {confirming ? null : (
             <>
-              <button type="button" className="btn" onClick={() => onTest(rule)}>
-                Test rule
-              </button>
+              {judge ? null : (
+                <button type="button" className="btn" onClick={() => onTest(rule)}>
+                  Test rule
+                </button>
+              )}
               <button type="button" className="btn" onClick={() => onViewTraces(rule.name)}>
                 View traces →
               </button>
@@ -237,7 +243,7 @@ function NewSignalDrawer({
           mode,
           rule_json: parsed?.ok ? parsed.value : { prompt: prompt.trim() },
           severity,
-          // why: a judge rule sends redacted spans to a model, so it starts off until somebody turns it on
+          // why: the server keeps a judge rule off, and answers 400 to a request that turns one on
           enabled: mode === "deterministic" && enabled,
           webhook_url: webhook.trim() || null,
         }),
@@ -288,7 +294,7 @@ function NewSignalDrawer({
               aria-pressed={mode === "llm"}
               onClick={() => setMode("llm")}
             >
-              LLM judge (opt-in)
+              LLM judge (stored only)
             </button>
           </div>
         </div>
@@ -354,10 +360,7 @@ function NewSignalDrawer({
           </>
         ) : (
           <>
-            <Field
-              label="Judge prompt"
-              hint="Evaluated on redacted spans only, by the model endpoint your team configures."
-            >
+            <Field label="Judge prompt" hint="Saved with the rule as written. Nothing reads it yet.">
               <textarea
                 className="code-input"
                 rows={5}
@@ -367,12 +370,15 @@ function NewSignalDrawer({
               />
             </Field>
             <div className="notice notice-inline" role="note">
-              LLM-judge rules are strictly opt-in. This one is created disabled and sends nothing
-              until an owner or admin enables it.
+              {JUDGE_NOT_RUN} This one is saved disabled, sends nothing to any model, and cannot be
+              turned on or tested in this version.
             </div>
           </>
         )}
-        <Field label="Webhook URL" hint="Optional. Hits are posted here with redacted text only.">
+        <Field
+          label="Webhook URL"
+          hint="Optional. Saved with the rule and shown to owners and admins only. This tapekeepd does not post hits to it."
+        >
           <input
             className="input"
             type="url"
@@ -577,7 +583,7 @@ export function SignalsView({
       hits7: list.reduce((sum, r) => sum + r.hits_7d, 0),
     };
   }, [rules]);
-  const hasJudge = (rules ?? []).some((r) => r.mode === "llm");
+  const hasJudge = (rules ?? []).some(isJudgeRule);
 
   return (
     <div className="page-wrap">
@@ -594,8 +600,8 @@ export function SignalsView({
         }
       >
         Behavioral monitoring built into <code>tapekeepd</code>. Deterministic rules run locally on
-        every ingested trace with <strong>zero LLM calls</strong>; teams can optionally attach
-        their own model for semantic LLM-judge signals.
+        every ingested trace with <strong>zero LLM calls</strong>. LLM-judge rules can be saved,
+        but nothing runs them yet.
       </PageHead>
 
       {unsupported ? (
@@ -652,19 +658,19 @@ export function SignalsView({
                       <strong className="signal-name">llm-judge</strong>
                       <div className="pill-row">
                         <Pill tone="purple">Optional BYO LLM</Pill>
-                        <Pill>Off by default</Pill>
+                        <Pill>Stored, not run</Pill>
                       </div>
                     </div>
                     <div className="signal-desc">
-                      A plain-English semantic judge, evaluated asynchronously on redacted spans by
-                      a model endpoint your team configures. No judge rule exists yet.
+                      A plain-English semantic judge. You can save its prompt as a rule now; no part
+                      of Tapekeep runs judge rules yet. No judge rule exists.
                     </div>
                     <pre className="signal-rule">{`prompt: ${JSON.stringify(JUDGE_PROMPT)}`}</pre>
                     <div className="signal-foot">
-                      <span className="signal-meta">Strictly opt-in · sends nothing until enabled</span>
+                      <span className="signal-meta">Stays off · sends nothing to any model</span>
                       {canManage ? (
                         <button type="button" className="btn" onClick={() => setDrawer("llm")}>
-                          Configure
+                          Save a prompt
                         </button>
                       ) : null}
                     </div>

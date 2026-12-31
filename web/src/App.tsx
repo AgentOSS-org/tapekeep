@@ -532,11 +532,17 @@ function useLiveTail(signedIn: boolean): {
       onEvent: tell,
       onStatus: (next) => {
         setStatus(next);
-        // why: an older tapekeepd has no stream, so the console reads again on a timer instead
-        if (next === "unsupported" && pollTimer === 0) {
+        // why: an older tapekeepd has no stream and a busy one answers 503 to one more, so the console reads again on a timer until a stream is open
+        const reads = next === "unsupported" || next === "reconnecting";
+        if (reads && pollTimer === 0) {
           pollTimer = window.setInterval(() => {
             if (!document.hidden) tell({ type: "poll" });
           }, LIVE_POLL_MS);
+        } else if (!reads && pollTimer !== 0) {
+          window.clearInterval(pollTimer);
+          pollTimer = 0;
+          // why: the stream has no event ids, so what happened while it was closed is never sent again
+          if (next === "live") tell({ type: "poll" });
         }
       },
     });
@@ -577,7 +583,8 @@ const LIVE_TEXT: Readonly<Record<LiveState, { readonly label: string; readonly t
   connecting: { label: "CONNECTING", title: "Opening the live stream. Click to pause." },
   reconnecting: {
     label: "RECONNECTING",
-    title: "The live stream dropped and the console is trying again. Click to pause.",
+    title:
+      "The live stream is not open (it dropped, or the server has no room for one more) and the console is trying again. Until then it reads the list again every 10 seconds. Click to pause.",
   },
   polling: {
     label: "LIVE · POLL",

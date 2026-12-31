@@ -608,13 +608,18 @@ export function createDataset(name: string, description: string): Promise<Datase
   return requestJson<DatasetSummary>("/v1/datasets", sendJson("POST", { name, description }));
 }
 
+export const DATASET_ITEMS_PER_REQUEST = 200;
+
+// why: the server sends a dataset's cases in order of item_uid, a page at a time, and after names the last one already read
 export async function fetchDatasetItems(
   dataset: string,
-  limit = 200,
+  after: string | null,
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<DatasetItem>> {
+  const params = new URLSearchParams({ limit: String(DATASET_ITEMS_PER_REQUEST) });
+  if (after) params.set("after", after);
   const data = await requestJson<unknown>(
-    `/v1/datasets/${encodeURIComponent(dataset)}/items?limit=${limit}`,
+    `/v1/datasets/${encodeURIComponent(dataset)}/items?${params.toString()}`,
     withSignal(signal),
   );
   return listIn<DatasetItem>(data, "items");

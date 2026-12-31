@@ -7,6 +7,7 @@ import {
   type EvalCompareCase,
   type EvalRunDetail,
   type EvalRunSummary,
+  DATASET_ITEMS_PER_REQUEST,
   compareEvalRuns,
   createDataset,
   deleteDatasetItem,
@@ -166,18 +167,44 @@ function CasesPanel({
   const [items, setItems] = useState<ReadonlyArray<DatasetItem> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   useEffect(() => {
     const request = new AbortController();
     setItems(null);
     setError(null);
-    fetchDatasetItems(dataset.dataset_id, 200, request.signal)
-      .then(setItems)
+    setHasMore(false);
+    setLoadingMore(false);
+    fetchDatasetItems(dataset.dataset_id, null, request.signal)
+      .then((page) => {
+        setItems(page);
+        setHasMore(page.length === DATASET_ITEMS_PER_REQUEST);
+      })
       .catch((err) => {
         if (!request.signal.aborted && !isAbort(err)) setError(errorText(err, "Failed to load cases."));
       });
     return () => request.abort();
   }, [dataset.dataset_id]);
+
+  const loadMore = async () => {
+    const last = items?.at(-1)?.item_uid;
+    if (!last || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await fetchDatasetItems(dataset.dataset_id, last);
+      // why: a case removed while the page was on its way must not make one already listed appear twice
+      setItems((known) => {
+        const listed = new Set((known ?? []).map((i) => i.item_uid));
+        return [...(known ?? []), ...page.filter((i) => !listed.has(i.item_uid))];
+      });
+      setHasMore(page.length === DATASET_ITEMS_PER_REQUEST);
+    } catch (err) {
+      showToast(errorText(err, "Failed to load more cases."));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const remove = async (item: DatasetItem) => {
     setConfirming(null);
@@ -265,6 +292,17 @@ function CasesPanel({
           ))}
         </tbody>
       </table>
+      {hasMore ? (
+        <div className="table-more">
+          <span>
+            {items.length.toLocaleString()} of {Math.max(dataset.item_count, items.length).toLocaleString()} cases
+            loaded
+          </span>
+          <button type="button" className="dev-link" disabled={loadingMore} onClick={() => void loadMore()}>
+            {loadingMore ? "Loading..." : "Load more"}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
