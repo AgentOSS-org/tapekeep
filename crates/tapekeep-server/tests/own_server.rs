@@ -106,9 +106,8 @@ mod own_server {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("archive.db");
         let store: Arc<dyn ArchiveStore> = Arc::new(SqliteStore::open(&db).unwrap());
-        let token = seed_demo_archive(&store, "demo", "demo-pass-12345")
-            .await
-            .unwrap();
+        let demo_pw = format!("demo-{}", tapekeep_schema::new_ulid());
+        let token = seed_demo_archive(&store, "demo", &demo_pw).await.unwrap();
         drop(store);
         let (port, _held) = super::ports::reserve();
         let listen = format!("127.0.0.1:{port}");

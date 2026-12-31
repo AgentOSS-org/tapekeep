@@ -25,7 +25,6 @@ use tokio::net::TcpListener;
 
 use common::{TestArchive, empty_archive};
 
-const PASSWORD: &str = "made-up-password-42";
 const API: &str = "github.com/acme/api";
 const WEB: &str = "github.com/acme/web";
 
@@ -34,6 +33,7 @@ struct Server {
     http: Client,
     owner: CallerContext,
     team_id: String,
+    password: String,
     archive: TestArchive,
 }
 
@@ -50,7 +50,8 @@ impl Server {
         let archive = empty_archive().await;
         let store = Arc::clone(&archive.store);
         let team = store.ensure_team("t", "T", Visibility::Team).await.unwrap();
-        let phc = hash_password_sync(PASSWORD.into(), HashParams::fast_for_tests()).unwrap();
+        let password = format!("pw-{}", new_ulid());
+        let phc = hash_password_sync(password.clone(), HashParams::fast_for_tests()).unwrap();
         for (handle, role) in [
             ("owner", OperatorRole::Owner),
             ("adam", OperatorRole::Admin),
@@ -97,6 +98,7 @@ impl Server {
             http: Client::new(),
             owner,
             team_id: team.team_id,
+            password,
             archive,
         }
     }
@@ -129,7 +131,7 @@ impl Server {
         let login = http
             .post(format!("{}/login", self.url))
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(format!("handle={handle}&password={PASSWORD}"))
+            .body(format!("handle={handle}&password={}", self.password))
             .send()
             .await
             .unwrap();
@@ -941,9 +943,9 @@ async fn the_live_stream_tells_each_person_only_what_they_may_read() {
             };
             let expected = usize::from(visible.contains(&uid));
             for event in ["trace_ingested", "signal_hit", "score_created"] {
-                assert_eq!(count(event), expected, "{event} {uid}: {text}");
+                assert_eq!(count(event), expected, "{event}: {text}");
             }
-            assert_eq!(text.contains(uid), expected == 1, "{uid}: {text}");
+            assert_eq!(text.contains(uid), expected == 1, "{text}");
         }
     }
     let log = s.archive.store.list_audit(&s.owner, 50).await.unwrap();

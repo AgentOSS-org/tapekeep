@@ -202,8 +202,8 @@ fn view_sql(view: &str, who: &Who, fence: Fence) -> String {
     }
 }
 
-fn who_in_sqlite(secret: &str) -> Who {
-    let told = |column: &str| format!("(SELECT {column} FROM temp.{secret}_who)");
+fn who_in_sqlite(prefix: &str) -> Who {
+    let told = |column: &str| format!("(SELECT {column} FROM temp.{prefix}_who)");
     Who {
         schema: "main.",
         in_teams: format!("IN (SELECT value FROM json_each({}))", told("teams")),
@@ -308,7 +308,7 @@ fn sqlite_failure(e: rusqlite::Error) -> StoreError {
 }
 
 // why: the second guard. A name that only this query knows marks the inner views, so nothing in the user's text can pass for one
-fn may_read(ctx: &AuthContext<'_>, secret: &str, named: &BTreeSet<String>) -> bool {
+fn may_read(ctx: &AuthContext<'_>, prefix: &str, named: &BTreeSet<String>) -> bool {
     match ctx.action {
         AuthAction::Select | AuthAction::Recursive => true,
         AuthAction::Function { function_name } => {
@@ -324,9 +324,9 @@ fn may_read(ctx: &AuthContext<'_>, secret: &str, named: &BTreeSet<String>) -> bo
         } if ctx.database_name.is_none() && named.contains(&table_name.to_lowercase()) => true,
         AuthAction::Read { table_name, .. } => {
             VIEWS.contains(&table_name)
-                || table_name.starts_with(secret)
+                || table_name.starts_with(prefix)
                 || matches!(table_name, "json_each" | "json_tree")
-                || (ctx.accessor.is_some_and(|a| a.starts_with(secret))
+                || (ctx.accessor.is_some_and(|a| a.starts_with(prefix))
                     && TABLES_OF_VIEWS.contains(&table_name))
         }
         _ => false,
@@ -336,7 +336,7 @@ fn may_read(ctx: &AuthContext<'_>, secret: &str, named: &BTreeSet<String>) -> bo
 fn set_up_views(
     conn: &Connection,
     caller: &CallerContext,
-    secret: &str,
+    prefix: &str,
 ) -> Result<(), rusqlite::Error> {
     let has_statistics = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM main.sqlite_master WHERE name = 'sqlite_stat1')",
@@ -344,10 +344,10 @@ fn set_up_views(
         |r| r.get(0),
     )?;
     conn.execute_batch(&format!(
-        "CREATE TEMP TABLE {secret}_who (teams TEXT, handle TEXT, can_audit INTEGER, repos TEXT)"
+        "CREATE TEMP TABLE {prefix}_who (teams TEXT, handle TEXT, can_audit INTEGER, repos TEXT)"
     ))?;
     conn.execute(
-        &format!("INSERT INTO temp.{secret}_who VALUES (?1, ?2, ?3, ?4)"),
+        &format!("INSERT INTO temp.{prefix}_who VALUES (?1, ?2, ?3, ?4)"),
         params![
             json!(caller.team_ids).to_string(),
             caller.actor_handle,
@@ -355,25 +355,25 @@ fn set_up_views(
             caller.allowed_repos.as_ref().map(|r| json!(r).to_string()),
         ],
     )?;
-    let who = who_in_sqlite(secret);
+    let who = who_in_sqlite(prefix);
     for view in VIEWS {
         let select = view_sql(view, &who, Fence::Sqlite { has_statistics });
         conn.execute_batch(&format!(
-            "CREATE TEMP VIEW {secret}_{view} AS {select};
-             CREATE TEMP VIEW {view} AS SELECT * FROM temp.{secret}_{view};"
+            "CREATE TEMP VIEW {prefix}_{view} AS {select};
+             CREATE TEMP VIEW {view} AS SELECT * FROM temp.{prefix}_{view};"
         ))?;
     }
     Ok(())
 }
 
-fn clean_up(conn: &Connection, secret: &str) -> Result<(), rusqlite::Error> {
+fn clean_up(conn: &Connection, prefix: &str) -> Result<(), rusqlite::Error> {
     conn.execute_batch("PRAGMA query_only = OFF; PRAGMA automatic_index = ON;")?;
     for view in VIEWS {
         conn.execute_batch(&format!(
-            "DROP VIEW IF EXISTS temp.{view}; DROP VIEW IF EXISTS temp.{secret}_{view};"
+            "DROP VIEW IF EXISTS temp.{view}; DROP VIEW IF EXISTS temp.{prefix}_{view};"
         ))?;
     }
-    conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{secret}_who"))
+    conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{prefix}_who"))
 }
 
 pub(crate) fn run_on_sqlite(
@@ -382,8 +382,8 @@ pub(crate) fn run_on_sqlite(
     query: &CheckedQuery,
     limit: usize,
 ) -> Result<SqlQueryResponse, StoreError> {
-    let secret = format!("tk_{}", new_ulid().to_ascii_lowercase());
-    let ready = set_up_views(conn, caller, &secret)
+    let prefix = format!("tk_{}", new_ulid().to_ascii_lowercase());
+    let ready = set_up_views(conn, caller, &prefix)
         // why: an index that SQLite builds for one query could run a condition of the user on hidden rows
         .and_then(|()| conn.execute_batch("PRAGMA automatic_index = OFF; PRAGMA query_only = ON;"));
     let limits = [
@@ -398,24 +398,24 @@ pub(crate) fn run_on_sqlite(
             before.push((limit, conn.limit(limit)?));
             conn.set_limit(limit, value)?;
         }
-        let answer = guarded(conn, &secret, query, limit);
+        let answer = guarded(conn, &prefix, query, limit);
         for (limit, value) in before {
             conn.set_limit(limit, value)?;
         }
         answer
     });
-    clean_up(conn, &secret)?;
+    clean_up(conn, &prefix)?;
     answer
 }
 
 fn guarded(
     conn: &mut Connection,
-    secret: &str,
+    prefix: &str,
     query: &CheckedQuery,
     limit: usize,
 ) -> Result<SqlQueryResponse, StoreError> {
     let start = Instant::now();
-    let (known, named) = (secret.to_string(), query.names().clone());
+    let (known, named) = (prefix.to_string(), query.names().clone());
     conn.authorizer(Some(move |ctx: AuthContext<'_>| {
         if may_read(&ctx, &known, &named) {
             Authorization::Allow
