@@ -4940,12 +4940,23 @@ fn resolve_demo_port(requested: Option<u16>) -> (u16, bool) {
 }
 
 fn resolve_demo_port_for(requested: Option<u16>, default_port: u16) -> (u16, bool) {
+    resolve_demo_port_with(requested, default_port, |port| {
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    })
+}
+
+fn resolve_demo_port_with(
+    requested: Option<u16>,
+    default_port: u16,
+    can_bind: impl FnOnce(u16) -> bool,
+) -> (u16, bool) {
     if let Some(port) = requested {
         return (port, false);
     }
-    match std::net::TcpListener::bind(("127.0.0.1", default_port)) {
-        Ok(_) => (default_port, false),
-        Err(_) => (0, true),
+    if can_bind(default_port) {
+        (default_port, false)
+    } else {
+        (0, true)
     }
 }
 
@@ -6530,10 +6541,20 @@ mod tests {
         );
         drop(held);
 
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let free_port = probe.local_addr().unwrap().port();
-        drop(probe);
-        assert_eq!(resolve_demo_port_for(None, free_port), (free_port, false));
+        // why: port 0 always binds an open loopback port without racing parallel tests
+        assert_eq!(resolve_demo_port_for(None, 0), (0, false));
+        assert_eq!(
+            resolve_demo_port_with(None, DEFAULT_PORT, |_| true),
+            (DEFAULT_PORT, false)
+        );
+        assert_eq!(
+            resolve_demo_port_with(None, DEFAULT_PORT, |_| false),
+            (0, true)
+        );
+        assert_eq!(
+            resolve_demo_port_with(Some(8888), DEFAULT_PORT, |_| false),
+            (8888, false)
+        );
     }
 
     #[test]
