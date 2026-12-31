@@ -763,12 +763,19 @@ impl<'a> Watcher<'a> {
         let mut again = Command::new(&self.program);
         again.args(std::env::args_os().skip(1));
         #[cfg(unix)]
-        drop(registered);
-        #[cfg(unix)]
-        return Err(std::os::unix::process::CommandExt::exec(&mut again));
+        {
+            again.env_remove(crate::background::REPLACING_PID);
+            drop(registered);
+            Err(std::os::unix::process::CommandExt::exec(&mut again))
+        }
         #[cfg(not(unix))]
         {
             outlive_ctrl_c(&mut again);
+            // why: tell the replacement watcher which predecessor pid is intentionally handing off `watcher.lock`
+            again.env(
+                crate::background::REPLACING_PID,
+                std::process::id().to_string(),
+            );
             let started = again.spawn();
             // why: `down` must find one of the two at any moment, so the new one is up before this one lets go
             std::thread::sleep(Duration::from_secs(1));

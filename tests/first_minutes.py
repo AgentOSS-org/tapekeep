@@ -161,15 +161,15 @@ class Terminal:
 
     def run(self, line, seconds=60, until=None, answers={}):
         before, asked, began, answers = self.text(), [], time.monotonic(), dict(answers)
+        before_save, before_keep = before.count("save image"), before.count("keep them")
         self.kinds, typed_at, again = [], began, False
         self.send(line)
         time.sleep(.4)
         how = "nothing"
         while time.monotonic() - began < seconds:
             last = self.last_line()
-            with self.lock:
-                visible = "\n".join(line.rstrip() for line in self.screen.display)
-            if "save image" in visible and "keep them" in visible and "card" not in asked:
+            now = self.text()
+            if now.count("save image") > before_save and now.count("keep them") > before_keep and "card" not in asked:
                 asked.append("card")
                 self.kinds.append("card")
                 print(f"(card shown {time.monotonic() - typed_at:.1f} s after the last key)", flush=True)
