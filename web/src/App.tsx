@@ -18,52 +18,84 @@ import {
   type FailureAggregate,
   type KindCounts,
   type ListedSession,
+  type LiveTailStatus,
   type PrincipalInfo,
+  type ScoreRecord,
   type SessionCounts,
   type SessionDetail,
   type SessionFamily,
   type SessionKind,
   type SessionSummary,
+  type SignalRule,
   type StoredEvent,
   fetchAdminOverview,
+  fetchDatasets,
   fetchFailures,
   fetchFamily,
   fetchMe,
   fetchSessionCounts,
   fetchSessionDetail,
+  fetchSessionScores,
   fetchSessions,
+  fetchSignalHits,
+  fetchSignals,
   fetchStats,
   isAbort,
   isUnreachable,
+  isUnsupported,
   loginWithPassword,
   logoutSession,
   mintAdminToken,
+  openLiveTail,
   revokeAdminToken,
   setSignInExpiredHandler,
 } from "./api";
+import { EvalsView } from "./EvalsView";
+import { formatDurationMs, formatScore, formatUsd, isNumber, scoreTone, shortUid } from "./format";
+import { SignalsView } from "./SignalsView";
+import { AddToDatasetModal, ScorePanel } from "./SpanPanels";
+import { SqlView } from "./SqlView";
+import {
+  type LiveEvent,
+  type LiveFeed,
+  Pill,
+  RECONNECT_MS,
+  type ShowToast,
+  Toast,
+  copyTextToClipboard,
+  errorText,
+  overlayOpen,
+  useReconnect,
+  useToast,
+} from "./shared";
+import {
+  LOW_SCORE_BELOW,
+  filterByLowScore,
+  filterBySignal,
+  severityTone,
+  signalFacets,
+  sortedBadges,
+} from "./signals";
+import {
+  type ComputedSpan,
+  MAX_SPAN_DEPTH,
+  buildWaterfallSpans,
+  foldSpans,
+  isEmptyRecord,
+} from "./spans";
 
 type Route =
   | { readonly kind: "login" }
   | { readonly kind: "sessions" }
   | { readonly kind: "session"; readonly uid: string }
+  | { readonly kind: "signals" }
+  | { readonly kind: "evals" }
+  | { readonly kind: "sql" }
   | { readonly kind: "failures" }
   | { readonly kind: "admin" };
 
 type ZoomLevel = 1 | 2 | 4 | 8 | 16 | 32;
 type SpanFilter = "all" | "tools" | "errors" | "redacted" | "empty";
-
-interface ComputedSpan {
-  readonly event: StoredEvent;
-  readonly index: number;
-  readonly offsetMs: number;
-  readonly durationMs: number;
-  readonly startUnit: number;
-  readonly widthUnit: number;
-  readonly kindLabel: string;
-  readonly kindTone: "user" | "asst" | "meta" | "tool" | "err";
-  readonly barTone: "user" | "asst" | "meta" | "tool" | "ok" | "err";
-  readonly summary: string;
-}
 
 interface MinimapSlot {
   readonly key: string;
@@ -80,7 +112,7 @@ const ZOOM_LEVELS: ReadonlyArray<ZoomLevel> = [1, 2, 4, 8, 16, 32];
 const VIRTUALIZE_THRESHOLD = 150;
 const OVERSCAN_ROWS = 24;
 const SESSIONS_PER_PAGE = 120;
-const RECONNECT_MS = 5000;
+const EMPTY_SET: ReadonlySet<string> = new Set();
 
 interface SessionFilters {
   readonly query: string;
@@ -89,6 +121,8 @@ interface SessionFilters {
   readonly repo: string;
   readonly onlyErrors: boolean;
   readonly onlySubAgents: boolean;
+  readonly signal: string;
+  readonly lowScore: boolean;
 }
 
 type Unfolded = ReadonlyMap<string, ReadonlyArray<ListedSession>>;
@@ -163,6 +197,8 @@ function filtersFromSearch(search: string): SessionFilters {
     repo: params.get("repo") ?? "",
     onlyErrors: params.get("has_error") === "true",
     onlySubAgents: params.get("kind") === "subagents",
+    signal: params.get("signal") ?? "",
+    lowScore: params.get("score") === "low",
   };
 }
 
@@ -174,6 +210,8 @@ function filtersToParams(f: SessionFilters): URLSearchParams {
   if (f.repo.trim()) params.set("repo", f.repo.trim());
   if (f.onlyErrors) params.set("has_error", "true");
   if (f.onlySubAgents) params.set("kind", "subagents");
+  if (f.signal) params.set("signal", f.signal);
+  if (f.lowScore) params.set("score", "low");
   return params;
 }
 
@@ -210,45 +248,8 @@ function countsOf(counts: Counted | null): KindCounts {
   };
 }
 
-function errorText(err: unknown, fallback: string): string {
-  return err instanceof Error ? err.message : fallback;
-}
-
-function useReconnect(
-  offline: boolean,
-  setOffline: (offline: boolean) => void,
-  retry: () => void,
-) {
-  useEffect(() => {
-    if (!offline) return;
-    let stopped = false;
-    let timer = 0;
-    const wait = () => {
-      timer = window.setTimeout(() => void check(), RECONNECT_MS);
-    };
-    const check = async () => {
-      const reachable = await fetchMe().then(
-        () => true,
-        (err: unknown) => !isUnreachable(err),
-      );
-      if (stopped) return;
-      if (reachable) {
-        setOffline(false);
-        retry();
-      } else {
-        wait();
-      }
-    };
-    wait();
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-    };
-  }, [offline, setOffline, retry]);
-}
-
 function isShortcutChord(ev: KeyboardEvent): boolean {
-  return ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey;
+  return ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey || overlayOpen();
 }
 
 function dropButtonFocus() {
@@ -289,41 +290,15 @@ function ExportLink({
 function parseLocation(pathname: string): Route {
   if (pathname === "/login") return { kind: "login" };
   if (pathname === "/failures") return { kind: "failures" };
+  if (pathname === "/signals") return { kind: "signals" };
+  if (pathname === "/evals") return { kind: "evals" };
+  if (pathname === "/sql") return { kind: "sql" };
   if (pathname === "/settings/admin") return { kind: "admin" };
   if (pathname.startsWith("/session/")) {
     const uid = decodeURIComponent(pathname.slice("/session/".length));
     if (uid.length > 0) return { kind: "session", uid };
   }
   return { kind: "sessions" };
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // why: fall back to textarea selection when Clipboard API is blocked on plain-HTTP VPC origins
-    }
-  }
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  ta.setAttribute("readonly", "");
-  ta.className = "sr-copy-buf";
-  document.body.appendChild(ta);
-  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  ta.focus();
-  ta.select();
-  let ok = false;
-  try {
-    ok = document.execCommand("copy");
-  } catch {
-    ok = false;
-  } finally {
-    document.body.removeChild(ta);
-    prevFocus?.focus();
-  }
-  return ok;
 }
 
 function renderRedactedText(text: string): ReactNode {
@@ -376,28 +351,6 @@ function formatRelativeAge(iso: string): string {
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return `${diffHr}h`;
   return `${Math.floor(diffHr / 24)}d`;
-}
-
-function formatDurationMs(ms: number): string {
-  if (ms <= 0) return "0s";
-  if (ms < 999.5) return `${Math.max(1, Math.round(ms))}ms`;
-  if (ms < 9950) return `${(ms / 1000).toFixed(1)}s`;
-  const sec = Math.round(ms / 1000);
-  if (sec < 60) return `${sec}s`;
-  return `${Math.floor(sec / 60)}m ${sec % 60}s`;
-}
-
-function extractRawDurationMs(rawJson: string | null): number | null {
-  if (!rawJson) return null;
-  try {
-    const parsed = JSON.parse(rawJson) as { readonly duration_ms?: unknown };
-    if (typeof parsed.duration_ms === "number" && Number.isFinite(parsed.duration_ms) && parsed.duration_ms >= 0) {
-      return parsed.duration_ms;
-    }
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 function formatPrettyJson(raw: string): string {
@@ -488,112 +441,8 @@ const RawJson = memo(function RawJson({ raw }: { readonly raw: string }) {
   return jsonPieces(formatPrettyJson(raw)).map((piece, idx) => <span key={idx}>{piece}</span>);
 });
 
-function isEmptyRecord(ev: StoredEvent): boolean {
-  return (
-    ev.event_kind === "meta" &&
-    !ev.text_body.trim() &&
-    !ev.tool_name &&
-    !ev.error_summary
-  );
-}
-
 function emptyRecordsHidden(count: number): string {
   return `${count.toLocaleString()} empty record${count === 1 ? "" : "s"} hidden`;
-}
-
-function buildWaterfallSpans(events: ReadonlyArray<StoredEvent>): {
-  readonly spans: ReadonlyArray<ComputedSpan>;
-  readonly totalMs: number;
-} {
-  if (events.length === 0) {
-    return { spans: [], totalMs: 0 };
-  }
-  const parsedTs = events.map((ev) => Date.parse(ev.occurred_at));
-  const firstValid = parsedTs.find((t) => !Number.isNaN(t)) ?? 0;
-  const rawOffsets = parsedTs.map((t, i) =>
-    Number.isNaN(t) ? i * 1000 : Math.max(0, t - firstValid),
-  );
-  const maxRawOffset = rawOffsets[rawOffsets.length - 1] ?? 0;
-  const useSequenceFallback = maxRawOffset <= 0 && events.length > 1;
-
-  const offsets = useSequenceFallback
-    ? events.map((_, i) => i * 1000)
-    : rawOffsets;
-
-  const durations = events.map((ev, i) => {
-    const fromRaw = extractRawDurationMs(ev.raw_verbatim_json);
-    if (fromRaw !== null) return Math.max(10, fromRaw);
-    const nextOff = offsets[i + 1];
-    const curOff = offsets[i] ?? 0;
-    if (nextOff !== undefined && nextOff > curOff) {
-      return Math.max(20, Math.min(nextOff - curOff, 60000));
-    }
-    return 400;
-  });
-
-  let totalMs = 0;
-  for (let i = 0; i < events.length; i += 1) {
-    const end = (offsets[i] ?? 0) + (durations[i] ?? 0);
-    if (end > totalMs) totalMs = end;
-  }
-  const safeTotal = Math.max(totalMs, 100);
-
-  const spans: ComputedSpan[] = events.map((ev, index) => {
-    const off = offsets[index] ?? 0;
-    const dur = durations[index] ?? 0;
-    const isErr = ev.tool_status === "error" || Boolean(ev.error_summary);
-    const isTool = Boolean(ev.tool_name) || ev.role === "tool" || ev.event_kind.includes("tool");
-    const isEmpty = isEmptyRecord(ev);
-    const isUser = !isEmpty && (ev.role === "user" || ev.event_kind === "user_msg");
-
-    let kindLabel = (ev.role ?? ev.event_kind).toUpperCase();
-    let kindTone: ComputedSpan["kindTone"] = "asst";
-    let barTone: ComputedSpan["barTone"] = "asst";
-
-    if (isErr) {
-      kindLabel = ev.tool_name ? `ERR ${ev.tool_name}` : "ERROR";
-      kindTone = "err";
-      barTone = "err";
-    } else if (isTool) {
-      kindLabel = ev.tool_name ? `TOOL ${ev.tool_name}` : "TOOL";
-      kindTone = "tool";
-      barTone = ev.tool_status === "ok" && ev.tool_name === "bash" ? "ok" : "tool";
-    } else if (isUser) {
-      kindLabel = "USER";
-      kindTone = "user";
-      barTone = "user";
-    } else if (ev.event_kind === "meta") {
-      kindLabel = "META";
-      kindTone = "meta";
-      barTone = "meta";
-    } else {
-      kindLabel = ev.event_kind === "thinking" ? "THINK" : "ASST";
-      kindTone = "asst";
-      barTone = "asst";
-    }
-
-    const startUnit = Math.max(0, Math.min(992, (off / safeTotal) * 1000));
-    const widthUnit = Math.max(6, Math.min(1000 - startUnit, (dur / safeTotal) * 1000));
-    const nothingSaid = isEmpty ? (ev.role ?? "empty record") : ev.event_kind;
-    const firstLine = (ev.error_summary || ev.text_body.trim() || nothingSaid)
-      .replace(/\s+/g, " ")
-      .trim();
-
-    return {
-      event: ev,
-      index,
-      offsetMs: off,
-      durationMs: dur,
-      startUnit,
-      widthUnit,
-      kindLabel,
-      kindTone,
-      barTone,
-      summary: firstLine,
-    };
-  });
-
-  return { spans, totalMs };
 }
 
 function buildMinimapSlots(
@@ -640,6 +489,124 @@ function buildMinimapSlots(
 
 export const SIGNED_OUT_KEY = "tapekeep-signed-out";
 
+const LIVE_PAUSED_KEY = "tapekeep-live-tail";
+const LIVE_POLL_MS = 10000;
+
+type LiveState = "live" | "connecting" | "reconnecting" | "polling" | "paused";
+
+function livePauseStored(): boolean {
+  try {
+    return window.localStorage.getItem(LIVE_PAUSED_KEY) === "paused";
+  } catch {
+    return false;
+  }
+}
+
+function useLiveTail(signedIn: boolean): {
+  readonly state: LiveState;
+  readonly toggle: () => void;
+  readonly feed: LiveFeed;
+} {
+  const [paused, setPaused] = useState(livePauseStored);
+  const [status, setStatus] = useState<LiveTailStatus>("connecting");
+  const listeners = useRef(new Set<(event: LiveEvent) => void>());
+  const feed = useMemo<LiveFeed>(
+    () => ({
+      subscribe(listener) {
+        listeners.current.add(listener);
+        return () => {
+          listeners.current.delete(listener);
+        };
+      },
+    }),
+    [],
+  );
+
+  useEffect(() => {
+    if (!signedIn || paused) return;
+    const tell = (event: LiveEvent) => {
+      for (const listener of [...listeners.current]) listener(event);
+    };
+    let pollTimer = 0;
+    const tail = openLiveTail({
+      onEvent: tell,
+      onStatus: (next) => {
+        setStatus(next);
+        // why: an older tapekeepd has no stream, so the console reads again on a timer instead
+        if (next === "unsupported" && pollTimer === 0) {
+          pollTimer = window.setInterval(() => {
+            if (!document.hidden) tell({ type: "poll" });
+          }, LIVE_POLL_MS);
+        }
+      },
+    });
+    return () => {
+      tail.close();
+      window.clearInterval(pollTimer);
+    };
+  }, [signedIn, paused]);
+
+  const toggle = useCallback(() => {
+    const next = !paused;
+    try {
+      window.localStorage.setItem(LIVE_PAUSED_KEY, next ? "paused" : "live");
+    } catch {
+      // why: private browsing or full storage must not stop the pill from working for this visit
+    }
+    setPaused(next);
+  }, [paused]);
+
+  const state: LiveState = paused
+    ? "paused"
+    : status === "live"
+      ? "live"
+      : status === "unsupported"
+        ? "polling"
+        : status === "connecting"
+          ? "connecting"
+          : "reconnecting";
+  return { state, toggle, feed };
+}
+
+const LIVE_TEXT: Readonly<Record<LiveState, { readonly label: string; readonly title: string }>> = {
+  live: {
+    label: "LIVE",
+    title:
+      "Live tail is on: new traces, signal hits and scores arrive from /v1/stream as they are ingested. Click to pause.",
+  },
+  connecting: { label: "CONNECTING", title: "Opening the live stream. Click to pause." },
+  reconnecting: {
+    label: "RECONNECTING",
+    title: "The live stream dropped and the console is trying again. Click to pause.",
+  },
+  polling: {
+    label: "LIVE · POLL",
+    title:
+      "This tapekeepd has no /v1/stream, so the console reads the list again every 10 seconds. Click to pause.",
+  },
+  paused: { label: "PAUSED", title: "Live tail is paused. Click to resume." },
+};
+
+function LivePill({ state, onToggle }: { readonly state: LiveState; readonly onToggle: () => void }) {
+  const text = LIVE_TEXT[state];
+  return (
+    <div className="tb-live">
+      <button
+        type="button"
+        className={`live-pill live-pill-${state}`}
+        aria-pressed={state !== "paused"}
+        aria-label={`Live tail: ${text.label}`}
+        title={text.title}
+        onClick={onToggle}
+      >
+        <span className="live-dot" aria-hidden="true" />
+        <span>{text.label}</span>
+        <span className="live-host">· {window.location.host}</span>
+      </button>
+    </div>
+  );
+}
+
 export function App() {
   const [route, setRoute] = useState<Route>(() => parseLocation(window.location.pathname));
   const [me, setMe] = useState<PrincipalInfo | null>(null);
@@ -647,6 +614,10 @@ export function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [expired, setExpired] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [signalRules, setSignalRules] = useState<ReadonlyArray<SignalRule> | null>(null);
+  const [datasetCount, setDatasetCount] = useState<number | null>(null);
+  const { toast, showToast } = useToast();
+  const live = useLiveTail(me !== null);
   const listSnapshot = useRef<SessionListSnapshot | null>(null);
   const restoreList = useRef(false);
   const lastPerson = useRef<string | null>(null);
@@ -697,6 +668,23 @@ export function App() {
     }
   }, []);
 
+  // why: an older tapekeepd answers 404 for both, and then the tabs simply show no count
+  const refreshSignals = useCallback(async () => {
+    try {
+      setSignalRules(await fetchSignals());
+    } catch {
+      setSignalRules(null);
+    }
+  }, []);
+
+  const refreshDatasets = useCallback(async () => {
+    try {
+      setDatasetCount((await fetchDatasets()).length);
+    } catch {
+      setDatasetCount(null);
+    }
+  }, []);
+
   const refreshAuth = useCallback(async () => {
     try {
       const info = await fetchMe();
@@ -704,15 +692,21 @@ export function App() {
       if (lastPerson.current !== info.actor_handle) {
         listSnapshot.current = null;
         setStats(null);
+        setSignalRules(null);
+        setDatasetCount(null);
       }
       lastPerson.current = info.actor_handle;
       setMe(info);
       setExpired(false);
       void refreshStats();
+      void refreshSignals();
+      void refreshDatasets();
     } catch {
       setExpired(false);
       setMe(null);
       setStats(null);
+      setSignalRules(null);
+      setDatasetCount(null);
       if (window.location.pathname !== "/login") {
         window.history.replaceState({}, "", "/login");
         setRoute({ kind: "login" });
@@ -720,11 +714,46 @@ export function App() {
     } finally {
       setAuthChecked(true);
     }
-  }, [refreshStats]);
+  }, [refreshStats, refreshSignals, refreshDatasets]);
 
   useEffect(() => {
     void refreshAuth();
   }, [refreshAuth]);
+
+  useEffect(() => {
+    let statsTimer = 0;
+    let signalsTimer = 0;
+    // why: a signal hit names only the trace's id, and the trace's own event a moment earlier carried its title
+    const titles = new Map<string, string>();
+    const off = live.feed.subscribe((event) => {
+      if (event.type === "trace_ingested" && event.data.title) {
+        if (titles.size >= 200) titles.clear();
+        titles.set(event.data.session_uid, event.data.title);
+      }
+      if (event.type === "signal_hit") {
+        const title = titles.get(event.data.session_uid);
+        showToast(
+          `Signal ${event.data.signal_name} fired on ${title ? `"${title}"` : shortUid(event.data.session_uid)}`,
+        );
+        if (signalsTimer === 0) {
+          signalsTimer = window.setTimeout(() => {
+            signalsTimer = 0;
+            void refreshSignals();
+          }, 1500);
+        }
+      } else if ((event.type === "trace_ingested" || event.type === "poll") && statsTimer === 0) {
+        statsTimer = window.setTimeout(() => {
+          statsTimer = 0;
+          void refreshStats();
+        }, 2000);
+      }
+    });
+    return () => {
+      off();
+      window.clearTimeout(statsTimer);
+      window.clearTimeout(signalsTimer);
+    };
+  }, [live.feed, refreshStats, refreshSignals, showToast]);
 
   const handleOpenSession = useCallback(
     (uid: string) => navigate(`/session/${encodeURIComponent(uid)}`),
@@ -755,6 +784,8 @@ export function App() {
     listSnapshot.current = null;
     setMe(null);
     setStats(null);
+    setSignalRules(null);
+    setDatasetCount(null);
     navigate("/login");
     // why: this fails when the browser's storage is full, so this page has to be cleared before it
     window.localStorage.setItem(SIGNED_OUT_KEY, String(Date.now()));
@@ -765,6 +796,16 @@ export function App() {
     const denom = stats.total_input_tokens + stats.total_cache_read_tokens;
     return denom > 0 ? `${Math.round((stats.total_cache_read_tokens / denom) * 100)}%` : "-";
   }, [stats]);
+
+  const handleViewSignalTraces = useCallback(
+    (name: string) => navigate(`/sessions?signal=${encodeURIComponent(name)}`),
+    [navigate],
+  );
+
+  const hits24h = useMemo(
+    () => (signalRules ?? []).reduce((sum, rule) => sum + (rule.enabled ? rule.hits_24h : 0), 0),
+    [signalRules],
+  );
 
   if (!authChecked) {
     return (
@@ -815,7 +856,44 @@ export function App() {
             aria-current={route.kind === "sessions" || route.kind === "session" ? "page" : undefined}
             onClick={() => navigate("/sessions")}
           >
-            Sessions
+            Traces
+          </button>
+          <button
+            type="button"
+            className="nav-tab"
+            aria-current={route.kind === "signals" ? "page" : undefined}
+            onClick={() => navigate("/signals")}
+          >
+            Signals
+            {signalRules ? (
+              <span
+                className={hits24h > 0 ? "tab-count tab-count-alert" : "tab-count"}
+                title={`${hits24h.toLocaleString()} signal hits in the last 24 hours`}
+              >
+                {hits24h.toLocaleString()}
+              </span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            className="nav-tab"
+            aria-current={route.kind === "evals" ? "page" : undefined}
+            onClick={() => navigate("/evals")}
+          >
+            Evals &amp; Datasets
+            {datasetCount !== null ? (
+              <span className="tab-count" title={`${datasetCount.toLocaleString()} datasets`}>
+                {datasetCount.toLocaleString()}
+              </span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            className="nav-tab"
+            aria-current={route.kind === "sql" ? "page" : undefined}
+            onClick={() => navigate("/sql")}
+          >
+            SQL &amp; Dashboards
           </button>
           <button
             type="button"
@@ -837,6 +915,7 @@ export function App() {
           ) : null}
         </div>
         <div className="topbar-right">
+          <LivePill state={live.state} onToggle={live.toggle} />
           {stats ? (
             <div className="kpi-ticker" aria-label="Archive summary metrics">
               <span>
@@ -859,7 +938,7 @@ export function App() {
           <span className="tb-meta">
             {me.actor_handle} ({me.role})
           </span>
-          <span className="tb-meta">{me.backend}</span>
+          <span className="tb-meta tb-backend">{me.backend}</span>
           <button
             type="button"
             className="tb-action"
@@ -886,6 +965,8 @@ export function App() {
             restored={restoreList.current ? listSnapshot.current : null}
             onLeave={handleLeaveList}
             onProblem={setNotice}
+            live={live.feed}
+            signalRules={signalRules}
           />
         ) : null}
         {route.kind === "session" ? (
@@ -895,8 +976,29 @@ export function App() {
             onOpen={handleOpenSession}
             onBack={handleBackToSessions}
             onProblem={setNotice}
+            live={live.feed}
+            showToast={showToast}
+            onDatasetsChanged={refreshDatasets}
           />
         ) : null}
+        {route.kind === "signals" ? (
+          <SignalsView
+            canManage={me.can_manage}
+            live={live.feed}
+            onViewTraces={handleViewSignalTraces}
+            onOpenSession={handleOpenSession}
+            onChanged={setSignalRules}
+            showToast={showToast}
+          />
+        ) : null}
+        {route.kind === "evals" ? (
+          <EvalsView
+            onOpenSession={handleOpenSession}
+            onChanged={setDatasetCount}
+            showToast={showToast}
+          />
+        ) : null}
+        {route.kind === "sql" ? <SqlView backend={me.backend} /> : null}
         {route.kind === "failures" ? (
           <div className="shell-stage">
             <div className="shell-tracks" aria-hidden="true">
@@ -920,6 +1022,7 @@ export function App() {
           </div>
         ) : null}
       </main>
+      <Toast toast={toast} />
     </div>
   );
 }
@@ -1192,6 +1295,19 @@ interface RowActions {
   readonly fold: (uid: string, idx: number, open: boolean) => void;
 }
 
+const BADGES_PER_ROW = 2;
+
+function sessionDurationMs(s: SessionSummary): number | null {
+  if (isNumber(s.duration_ms) && s.duration_ms >= 0) return s.duration_ms;
+  const ms = Date.parse(s.ended_at) - Date.parse(s.started_at);
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
+}
+
+// why: an older tapekeepd sends none of these, and three empty columns would only take room from the titles
+function hasObservability(s: SessionSummary): boolean {
+  return s.signals !== undefined || isNumber(s.avg_score) || isNumber(s.cost_usd);
+}
+
 // why: a chat can unfold thousands of rows, and a key press must not draw all of them again
 const SessionListRow = memo(function SessionListRow({
   session: s,
@@ -1199,23 +1315,32 @@ const SessionListRow = memo(function SessionListRow({
   idx,
   selected,
   unfolded,
+  wide,
+  fresh,
   actions,
   onActor,
+  onSignal,
 }: {
   readonly session: ListedSession;
   readonly depth: number;
   readonly idx: number;
   readonly selected: boolean;
   readonly unfolded: boolean;
+  readonly wide: boolean;
+  readonly fresh: boolean;
   readonly actions: { readonly current: RowActions };
   readonly onActor: (handle: string) => void;
+  readonly onSignal: (name: string) => void;
 }) {
   const cachePct = computeCachePct(s);
+  const badges = wide ? sortedBadges(s.signals) : [];
+  const duration = wide ? sessionDurationMs(s) : null;
   const chat = depth === 0 ? s.parents[0] : undefined;
   const foldable = depth === 0 && s.sub_agents > 0;
   const inFamily = foldable || depth > 0 || chat !== undefined;
   return (
     <tr
+      className={fresh ? "row-fresh" : undefined}
       data-selected={selected ? "true" : "false"}
       onClick={() => actions.current.open(s.session_uid, idx)}
     >
@@ -1276,6 +1401,54 @@ const SessionListRow = memo(function SessionListRow({
       <td className="mono muted" title={s.repo_slug ?? "-"}>
         {shortRepo(s.repo_slug)}
       </td>
+      {wide ? (
+        <>
+          <td>
+            {badges.length === 0 ? (
+              <span className="muted">{s.signals ? "clean" : "-"}</span>
+            ) : (
+              <span className="pill-row pill-row-tight">
+                {badges.slice(0, BADGES_PER_ROW).map((badge) => (
+                  <button
+                    key={badge.name}
+                    type="button"
+                    className={`pill pill-btn pill-${severityTone(badge.severity)}`}
+                    title={`${badge.name}: ${badge.count} hit${badge.count === 1 ? "" : "s"} (${badge.severity}). Click to show only traces with this signal.`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onSignal(badge.name);
+                    }}
+                  >
+                    {badge.name}
+                    {badge.count > 1 ? ` ×${badge.count}` : ""}
+                  </button>
+                ))}
+                {badges.length > BADGES_PER_ROW ? (
+                  <span
+                    className="pill"
+                    title={badges
+                      .slice(BADGES_PER_ROW)
+                      .map((badge) => badge.name)
+                      .join(", ")}
+                  >
+                    +{badges.length - BADGES_PER_ROW}
+                  </span>
+                ) : null}
+              </span>
+            )}
+          </td>
+          <td>
+            {isNumber(s.avg_score) ? (
+              <Pill tone={scoreTone(s.avg_score)} title="Average of the scores on this trace">
+                {formatScore(s.avg_score)}
+              </Pill>
+            ) : (
+              <span className="muted">-</span>
+            )}
+          </td>
+          <td className="num-cell">{duration === null ? "-" : formatDurationMs(duration)}</td>
+        </>
+      ) : null}
       <td className="num-cell">{s.event_count}</td>
       <td>
         <span className="cache-inline">
@@ -1298,7 +1471,10 @@ const SessionListRow = memo(function SessionListRow({
               />
             </svg>
           ) : null}
-          <span>{formatCachePct(s)}</span>
+          <span>
+            {formatCachePct(s)}
+            {wide && isNumber(s.cost_usd) ? ` · ${formatUsd(s.cost_usd)}` : ""}
+          </span>
         </span>
       </td>
       <td className="num-cell">
@@ -1321,12 +1497,16 @@ function SessionsView({
   restored,
   onLeave,
   onProblem,
+  live,
+  signalRules,
 }: {
   readonly onOpen: (uid: string) => void;
   readonly onRefreshed: () => void;
   readonly restored: SessionListSnapshot | null;
   readonly onLeave: (snapshot: SessionListSnapshot) => void;
   readonly onProblem: (message: string | null) => void;
+  readonly live: LiveFeed;
+  readonly signalRules: ReadonlyArray<SignalRule> | null;
 }) {
   const [initial] = useState(() => filtersFromSearch(window.location.search));
   const [snapshot] = useState(() =>
@@ -1343,6 +1523,10 @@ function SessionsView({
   const [repo, setRepo] = useState(initial.repo);
   const [onlyErrors, setOnlyErrors] = useState(initial.onlyErrors);
   const [onlySubAgents, setOnlySubAgents] = useState(initial.onlySubAgents);
+  const [signal, setSignal] = useState(initial.signal);
+  const [lowScore, setLowScore] = useState(initial.lowScore);
+  const [hitSessions, setHitSessions] = useState<ReadonlySet<string> | null>(null);
+  const [fresh, setFresh] = useState<ReadonlySet<string>>(EMPTY_SET);
   const [selectedIdx, setSelectedIdx] = useState(snapshot?.selectedIdx ?? 0);
   const [loading, setLoading] = useState(snapshot === null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -1354,8 +1538,9 @@ function SessionsView({
   const skipFirstLoad = useRef(snapshot !== null);
 
   const filterParams = useMemo(
-    () => filtersToParams({ query, harness, actor, repo, onlyErrors, onlySubAgents }),
-    [query, harness, actor, repo, onlyErrors, onlySubAgents],
+    () =>
+      filtersToParams({ query, harness, actor, repo, onlyErrors, onlySubAgents, signal, lowScore }),
+    [query, harness, actor, repo, onlyErrors, onlySubAgents, signal, lowScore],
   );
   const qs = filterParams.toString();
   const hasFilters = qs !== "";
@@ -1379,6 +1564,7 @@ function SessionsView({
             harness: f.harness,
             actor: f.actor,
             repo: f.repo,
+            signal: f.signal,
             hasError: f.onlyErrors,
             limit: SESSIONS_PER_PAGE + 1,
             offset,
@@ -1432,6 +1618,71 @@ function SessionsView({
   const reconnect = useCallback(() => void load(0, true), [load]);
   useReconnect(offline, setOffline, reconnect);
 
+  const latestQs = useRef(qs);
+  const known = useRef(sessions);
+  const keepSelected = useRef<string | null>(null);
+  const selectedKey = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    latestQs.current = qs;
+    known.current = sessions;
+  });
+
+  // why: a full reload would move the selection and close the sub-agents somebody has open
+  const mergeNewest = useCallback(async () => {
+    if (pending.current && !pending.current.signal.aborted && known.current.length === 0) return;
+    const f = filtersFromSearch(qs);
+    try {
+      const page = await fetchSessions({
+        kind: kindShown(f),
+        query: f.query,
+        harness: f.harness,
+        actor: f.actor,
+        repo: f.repo,
+        signal: f.signal,
+        hasError: f.onlyErrors,
+        limit: SESSIONS_PER_PAGE,
+      });
+      if (latestQs.current !== qs) return;
+      const before = new Set(known.current.map((s) => s.session_uid));
+      const arrived = page.filter((s) => !before.has(s.session_uid)).map((s) => s.session_uid);
+      const newest = new Set(page.map((s) => s.session_uid));
+      keepSelected.current = selectedKey.current;
+      setSessions((prev) => [...page, ...prev.filter((s) => !newest.has(s.session_uid))]);
+      if (arrived.length > 0) {
+        setFresh(new Set(arrived));
+        window.setTimeout(() => setFresh(EMPTY_SET), 2600);
+      }
+    } catch {
+      // why: the live tail only adds to a list that already loaded, so a missed refresh is not an error to show
+    }
+  }, [qs]);
+
+  useEffect(() => {
+    let timer = 0;
+    const off = live.subscribe(() => {
+      if (timer !== 0) return;
+      timer = window.setTimeout(() => {
+        timer = 0;
+        void mergeNewest();
+      }, 800);
+    });
+    return () => {
+      off();
+      window.clearTimeout(timer);
+    };
+  }, [live, mergeNewest]);
+
+  const signalsKnown = signalRules !== null;
+  useEffect(() => {
+    setHitSessions(null);
+    if (!signal || !signalsKnown) return;
+    const request = new AbortController();
+    fetchSignalHits({ signal, limit: 500 }, request.signal)
+      .then((hits) => setHitSessions(new Set(hits.map((hit) => hit.session_uid))))
+      .catch(() => undefined);
+    return () => request.abort();
+  }, [signal, signalsKnown]);
+
   useEffect(() => {
     if (skipFirstLoad.current) {
       skipFirstLoad.current = false;
@@ -1471,16 +1722,41 @@ function SessionsView({
     onOpen(uid);
   };
 
+  // why: a server that filters by signal itself may send no badges, and then every row it sent already matches
+  const shownSessions = useMemo(() => {
+    const canTell = hitSessions !== null || sessions.some((s) => s.signals !== undefined);
+    const bySignal = signal && canTell ? filterBySignal(sessions, signal, hitSessions ?? undefined) : sessions;
+    return lowScore ? filterByLowScore(bySignal) : bySignal;
+  }, [sessions, signal, hitSessions, lowScore]);
+
   const rows = useMemo(
     () =>
-      sessions.flatMap((session): ReadonlyArray<SessionRow> => {
+      shownSessions.flatMap((session): ReadonlyArray<SessionRow> => {
         const uid = session.session_uid;
         const top = { key: uid, session, depth: 0 };
         const below = unfolded.get(uid);
         return below ? [top, ...inFamilyOrder(uid, below)] : [top];
       }),
-    [sessions, unfolded],
+    [shownSessions, unfolded],
   );
+
+  useLayoutEffect(() => {
+    const key = keepSelected.current;
+    keepSelected.current = null;
+    const at = key === null ? -1 : rows.findIndex((row) => row.key === key);
+    if (at >= 0 && at !== selectedIdx) setSelectedIdx(at);
+    selectedKey.current = rows[at >= 0 ? at : selectedIdx]?.key ?? null;
+  }, [rows, selectedIdx]);
+
+  const wide = signalsKnown || sessions.some(hasObservability);
+  const signalList = useMemo(() => {
+    const facets = signalFacets(signalRules, sessions);
+    return signal && !facets.some((facet) => facet.name === signal)
+      ? [...facets, { name: signal, severity: "", count: -1, window: "shown" as const }]
+      : facets;
+  }, [signalRules, sessions, signal]);
+  const lowScoreCount = useMemo(() => filterByLowScore(sessions).length, [sessions]);
+  const hasScores = lowScore || sessions.some((s) => isNumber(s.avg_score));
 
   const fold = (uid: string, idx: number, open: boolean) => {
     setSelectedIdx(idx);
@@ -1565,8 +1841,11 @@ function SessionsView({
     repo,
     onlyErrors,
     onlySubAgents: false,
+    signal,
+    lowScore,
   }).toString();
   const shownTotal = hasMore && onlyKind && counts ? ` of ${facets.total.toLocaleString()}` : "";
+  const narrowedHere = shownSessions.length !== sessions.length;
 
   return (
     <div className="sessions-layout">
@@ -1614,8 +1893,57 @@ function SessionsView({
           ))}
         </div>
 
+        {signalList.length > 0 ? (
+          <div>
+            <div className="facet-group-title">Signals</div>
+            {signalList.map((facet) => (
+              <button
+                key={facet.name}
+                type="button"
+                className="facet-btn"
+                aria-pressed={signal === facet.name}
+                title={
+                  facet.window === "24h"
+                    ? `${facet.name}: ${facet.count} hits in the last 24 hours`
+                    : `${facet.name}: on ${Math.max(facet.count, 0)} of the sessions shown`
+                }
+                onClick={() => setSignal((cur) => (cur === facet.name ? "" : facet.name))}
+              >
+                <span className="facet-label mono">{facet.name}</span>
+                <span
+                  className={
+                    facet.count > 0
+                      ? `facet-count facet-count-${severityTone(facet.severity)}`
+                      : "facet-count"
+                  }
+                >
+                  {facet.count >= 0 ? facet.count.toLocaleString() : ""}
+                </span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        {hasScores ? (
+          <div>
+            <div className="facet-group-title">Eval Score</div>
+            <button
+              type="button"
+              className="facet-btn"
+              aria-pressed={lowScore}
+              title="Traces whose average score is below 0.70, among the sessions loaded"
+              onClick={() => setLowScore((v) => !v)}
+            >
+              <span className="facet-label">Score &lt; {LOW_SCORE_BELOW.toFixed(2)}</span>
+              <span className={lowScoreCount > 0 ? "facet-count facet-count-danger" : "facet-count"}>
+                {lowScoreCount.toLocaleString()}
+              </span>
+            </button>
+          </div>
+        ) : null}
+
         <div>
-          <div className="facet-group-title">Signals</div>
+          <div className="facet-group-title">Status</div>
           <button
             type="button"
             className="facet-btn"
@@ -1683,6 +2011,16 @@ function SessionsView({
             >
               Errors only
             </button>
+            {signal ? (
+              <button
+                type="button"
+                className="btn btn-active"
+                title="Stop filtering by this signal"
+                onClick={() => setSignal("")}
+              >
+                signal:{signal} ×
+              </button>
+            ) : null}
             {hasFilters ? (
               <button
                 type="button"
@@ -1694,6 +2032,8 @@ function SessionsView({
                   setHarness("");
                   setOnlyErrors(false);
                   setOnlySubAgents(false);
+                  setSignal("");
+                  setLowScore(false);
                 }}
               >
                 Clear
@@ -1725,9 +2065,16 @@ function SessionsView({
         <div className="table-wrap" ref={tableRef}>
           {loading ? (
             <div className="empty-state">Loading archived sessions...</div>
-          ) : sessions.length === 0 && error ? null : sessions.length === 0 ? (
+          ) : sessions.length === 0 && error ? null : shownSessions.length === 0 ? (
             <div className="empty-state">
-              {hasFilters ? (
+              {sessions.length > 0 ? (
+                <>
+                  None of the {sessions.length.toLocaleString()} sessions loaded match
+                  {signal ? ` signal:${signal}` : ""}
+                  {lowScore ? ` score < ${LOW_SCORE_BELOW.toFixed(2)}` : ""}.
+                  {hasMore ? " Load more below to look further back." : ""}
+                </>
+              ) : hasFilters ? (
                 "No matching sessions."
               ) : (
                 <>
@@ -1737,12 +2084,19 @@ function SessionsView({
               )}
             </div>
           ) : (
-            <table className="dense-table">
+            <table className={wide ? "dense-table dense-table-wide" : "dense-table"}>
               <colgroup>
                 <col className="col-session" />
                 <col className="col-dev" />
                 <col className="col-harness" />
                 <col className="col-repo" />
+                {wide ? (
+                  <>
+                    <col className="col-signals" />
+                    <col className="col-score" />
+                    <col className="col-latency" />
+                  </>
+                ) : null}
                 <col className="col-ev" />
                 <col className="col-cache" />
                 <col className="col-err" />
@@ -1750,12 +2104,19 @@ function SessionsView({
               </colgroup>
               <thead>
                 <tr>
-                  <th>Session</th>
+                  <th>{wide ? "Trace / Title" : "Session"}</th>
                   <th>Dev</th>
-                  <th>Harness</th>
+                  <th>{wide ? "Source" : "Harness"}</th>
                   <th>Repo</th>
+                  {wide ? (
+                    <>
+                      <th>Signals</th>
+                      <th>Score</th>
+                      <th className="num-cell">Latency</th>
+                    </>
+                  ) : null}
                   <th className="num-cell">Ev</th>
-                  <th>Cache</th>
+                  <th>{wide ? "Cache / Cost" : "Cache"}</th>
                   <th className="num-cell">Err</th>
                   <th className="num-cell">Age</th>
                 </tr>
@@ -1769,8 +2130,11 @@ function SessionsView({
                     idx={idx}
                     selected={idx === selectedIdx}
                     unfolded={unfolded.has(session.session_uid)}
+                    wide={wide}
+                    fresh={fresh.has(session.session_uid)}
                     actions={rowActions}
                     onActor={setActor}
+                    onSignal={setSignal}
                   />
                 ))}
               </tbody>
@@ -1784,8 +2148,10 @@ function SessionsView({
             {sessions.some((s) => s.sub_agents > 0) ? "   ←/→ sub-agents" : ""}
           </span>
           <span>
-            {sessions.length.toLocaleString()}
-            {shownTotal} session{sessions.length === 1 ? "" : "s"} shown
+            {narrowedHere
+              ? `${shownSessions.length.toLocaleString()} of ${sessions.length.toLocaleString()} loaded`
+              : `${sessions.length.toLocaleString()}${shownTotal}`}{" "}
+            session{sessions.length === 1 ? "" : "s"} {narrowedHere ? "match" : "shown"}
             {hasMore ? (
               <>
                 {"  "}
@@ -1807,16 +2173,33 @@ interface FamilyLink {
   readonly name: string;
 }
 
+interface Promotion {
+  readonly eventUid: string | null;
+  readonly title: string;
+  readonly what: string;
+}
+
+function averageScore(scores: ReadonlyArray<ScoreRecord>): number | null {
+  const values = scores.map((score) => score.value_num).filter(isNumber);
+  return values.length > 0 ? values.reduce((sum, v) => sum + v, 0) / values.length : null;
+}
+
 function SessionDetailView({
   uid,
   onOpen,
   onBack,
   onProblem,
+  live,
+  showToast,
+  onDatasetsChanged,
 }: {
   readonly uid: string;
   readonly onOpen: (uid: string) => void;
   readonly onBack: () => void;
   readonly onProblem: (message: string | null) => void;
+  readonly live: LiveFeed;
+  readonly showToast: ShowToast;
+  readonly onDatasetsChanged: () => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [family, setFamily] = useState<SessionFamily | null>(null);
@@ -1836,6 +2219,13 @@ function SessionDetailView({
   const [inspectedUid, setInspectedUid] = useState<string | null>(null);
   const [hoveredSpan, setHoveredSpan] = useState<ComputedSpan | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
+  const [folded, setFolded] = useState<ReadonlySet<string>>(EMPTY_SET);
+  const [scores, setScores] = useState<ReadonlyArray<ScoreRecord>>([]);
+  const [scoresOff, setScoresOff] = useState(false);
+  const [scoreTick, setScoreTick] = useState(0);
+  const [showScores, setShowScores] = useState(false);
+  const [promotion, setPromotion] = useState<Promotion | null>(null);
+  const [stale, setStale] = useState(false);
 
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(640);
@@ -1856,6 +2246,7 @@ function SessionDetailView({
         setError(null);
         setOffline(false);
         setDetail(d);
+        setStale(false);
         const rows = d.events.filter((ev) => !isEmptyRecord(ev)).length;
         if (rows > 400) {
           setZoom(8);
@@ -1888,6 +2279,32 @@ function SessionDetailView({
   }, [uid, attempt, onProblem]);
 
   useEffect(() => {
+    const request = new AbortController();
+    fetchSessionScores(uid, request.signal)
+      .then((list) => {
+        setScores(list);
+        setScoresOff(false);
+      })
+      .catch((err) => {
+        // why: the trace itself loaded, so a missing scores API only switches the scoring controls off
+        if (!request.signal.aborted && isUnsupported(err)) setScoresOff(true);
+      });
+    return () => request.abort();
+  }, [uid, attempt, scoreTick]);
+
+  useEffect(
+    () =>
+      live.subscribe((event) => {
+        if (event.type === "score_created" && event.data.session_uid === uid) {
+          setScoreTick((n) => n + 1);
+        } else if (event.type === "trace_ingested" && event.data.session_uid === uid) {
+          setStale(true);
+        }
+      }),
+    [live, uid],
+  );
+
+  useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const syncSize = () => setViewportH(el.clientHeight || 640);
@@ -1896,7 +2313,7 @@ function SessionDetailView({
     return () => window.removeEventListener("resize", syncSize);
   }, [fullScreen, detail]);
 
-  const { spans: allSpans, totalMs } = useMemo(
+  const { spans: allSpans, totalMs, nested } = useMemo(
     () => buildWaterfallSpans(detail?.events ?? []),
     [detail],
   );
@@ -1934,7 +2351,7 @@ function SessionDetailView({
     return { total: shownSpans.length, tools, errors, redacted, empty: emptySpans.length };
   }, [allSpans, shownSpans, emptySpans]);
 
-  const filteredSpans = useMemo(() => {
+  const unfoldedSpans = useMemo(() => {
     const needle = spanSearch.trim().toLowerCase();
     const rest = spanFilter === "redacted" ? allSpans : shownSpans;
     const from = spanFilter === "empty" ? emptySpans : rest;
@@ -1949,6 +2366,29 @@ function SessionDetailView({
       return true;
     });
   }, [allSpans, shownSpans, emptySpans, spanFilter, spanSearch]);
+
+  // why: a filter or a search has to find spans inside a folded parent too, so folding only applies to the whole tree
+  const canFold = nested && spanFilter === "all" && spanSearch.trim() === "";
+  const { rows: filteredSpans, hidden: hiddenUnder } = useMemo(
+    () => foldSpans(unfoldedSpans, canFold ? folded : EMPTY_SET),
+    [unfoldedSpans, canFold, folded],
+  );
+
+  const parents = useMemo(
+    () => allSpans.filter((s) => s.hasChildren).map((s) => s.event.event_uid),
+    [allSpans],
+  );
+  const hasTtft = useMemo(() => allSpans.some((s) => s.ttftUnit !== null), [allSpans]);
+
+  const scoreOfSpan = useMemo(() => {
+    const byEvent = new Map<string, ScoreRecord[]>();
+    for (const score of scores) {
+      if (!score.event_uid) continue;
+      byEvent.set(score.event_uid, [...(byEvent.get(score.event_uid) ?? []), score]);
+    }
+    return byEvent;
+  }, [scores]);
+  const traceScores = useMemo(() => scores.filter((score) => !score.event_uid), [scores]);
 
   const inspectedIdx = useMemo(
     () =>
@@ -2004,17 +2444,29 @@ function SessionDetailView({
   );
 
   const jumpNextError = useCallback(() => {
-    if (filteredSpans.length === 0) return;
-    const start = activeIdx + 1;
-    for (let offset = 0; offset < filteredSpans.length; offset += 1) {
-      const idx = (start + offset) % filteredSpans.length;
-      const cand = filteredSpans[idx]!;
+    // why: the next error may sit inside a folded parent, so the search runs over the open tree and unfolds it
+    const list = unfoldedSpans;
+    if (list.length === 0) return;
+    const at = filteredSpans[activeIdx];
+    const start = (at ? list.indexOf(at) : -1) + 1;
+    for (let offset = 0; offset < list.length; offset += 1) {
+      const idx = (start + offset) % list.length;
+      const cand = list[idx]!;
       if (cand.kindTone === "err") {
+        setFolded(EMPTY_SET);
         openSpan(cand, idx, true);
         return;
       }
     }
-  }, [filteredSpans, activeIdx, openSpan]);
+  }, [unfoldedSpans, filteredSpans, activeIdx, openSpan]);
+
+  const toggleFold = useCallback((eventUid: string) => {
+    setFolded((cur) => {
+      const next = new Set(cur);
+      if (!next.delete(eventUid)) next.add(eventUid);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
@@ -2085,6 +2537,25 @@ function SessionDetailView({
   }
 
   const { session, events, files_touched } = detail;
+  const sessionSignals = sortedBadges(session.signals);
+  const avgScore = isNumber(session.avg_score) ? session.avg_score : averageScore(scores);
+  const showCostCell = isNumber(session.cost_usd) || avgScore !== null || !scoresOff;
+  const sessionName = session.title || session.external_session_id;
+  const inspectedScores = inspectedSpan ? (scoreOfSpan.get(inspectedSpan.event.event_uid) ?? []) : [];
+  const inspectedParent =
+    inspectedSpan && canFold && inspectedSpan.depth > 0
+      ? [...filteredSpans.slice(0, inspectedIdx)].reverse().find((s) => s.depth < inspectedSpan.depth)
+      : undefined;
+
+  const onScoreCreated = (score: ScoreRecord) => {
+    setScores((known) => [score, ...known.filter((s) => s.score_uid !== score.score_uid)]);
+    showToast(
+      `Recorded ${score.name} ${formatScore(score.value_num)} on ${score.event_uid ? "span" : "trace"} ${shortUid(score.event_uid ?? score.session_uid)}`,
+    );
+  };
+  const onScoreDeleted = (scoreUid: string) => {
+    setScores((known) => known.filter((s) => s.score_uid !== scoreUid));
+  };
 
   const copyMarkdown = async () => {
     const lines = [
@@ -2141,7 +2612,7 @@ function SessionDetailView({
   return (
     <div className={fullScreen ? "wf-workspace wf-workspace-full" : "wf-workspace"}>
       <div className="wf-header">
-        <div className="wf-title-group">
+        <div className={sessionSignals.length > 0 ? "wf-title-group wf-title-crowded" : "wf-title-group"}>
           {!fullScreen ? (
             <button type="button" className="btn" onClick={onBack}>
               Sessions
@@ -2151,13 +2622,45 @@ function SessionDetailView({
             {session.title || session.external_session_id}
           </span>
           <span className="badge badge-accent">@{session.actor_handle}</span>
-          <span className="badge">{session.harness}</span>
-          {session.primary_model ? <span className="badge">{session.primary_model}</span> : null}
+          <span className="badge hdr-extra">{session.harness}</span>
+          {session.primary_model ? (
+            <span className="badge hdr-extra">{session.primary_model}</span>
+          ) : null}
           {counts.errors > 0 ? (
             <span className="badge badge-danger">{counts.errors} err</span>
           ) : null}
+          {sessionSignals.map((badge) => (
+            <Pill
+              key={badge.name}
+              tone={severityTone(badge.severity)}
+              title={`Signal ${badge.name} fired ${badge.count} time${badge.count === 1 ? "" : "s"} on this trace`}
+            >
+              {badge.name}
+              {badge.count > 1 ? ` ×${badge.count}` : ""}
+            </Pill>
+          ))}
         </div>
         <div className="bar-group">
+          {stale ? (
+            <button
+              type="button"
+              className="btn btn-active"
+              title="This trace received new spans while you were reading it"
+              onClick={() => setAttempt((n) => n + 1)}
+            >
+              New spans · Reload
+            </button>
+          ) : null}
+          {scoresOff ? null : (
+            <button
+              type="button"
+              className="btn btn-primary"
+              title="Promote this whole redacted trace into a dataset as an eval case"
+              onClick={() => setPromotion({ eventUid: null, title: sessionName, what: "trace" })}
+            >
+              + Add to Dataset
+            </button>
+          )}
           <button
             type="button"
             className={fullScreen ? "btn btn-active" : "btn"}
@@ -2182,7 +2685,6 @@ function SessionDetailView({
             JSONL
           </ExportLink>
           <ExportLink
-            className="btn btn-primary"
             href={`/v1/export?format=eval-cases&session=${encodeURIComponent(session.session_uid)}`}
             onProblem={onProblem}
           >
@@ -2197,7 +2699,7 @@ function SessionDetailView({
         </div>
       </div>
 
-      <div className="summary-strip">
+      <div className={showCostCell ? "summary-strip summary-strip-7" : "summary-strip"}>
         <div className="sum-cell">
           <span>Duration</span>
           <strong>{formatDurationMs(totalMs)}</strong>
@@ -2232,7 +2734,34 @@ function SessionDetailView({
             {files_touched.length} {showFiles ? "(hide)" : "(show)"}
           </button>
         </div>
+        {showCostCell ? (
+          <div className="sum-cell">
+            <span>Cost / Score</span>
+            <button
+              type="button"
+              className="dev-link"
+              aria-expanded={showScores}
+              title="Show or hide the scores on this whole trace"
+              onClick={() => setShowScores((v) => !v)}
+            >
+              {formatUsd(session.cost_usd)} / {formatScore(avgScore)}
+            </button>
+          </div>
+        ) : null}
       </div>
+
+      {showScores ? (
+        <div className="scores-drawer">
+          <ScorePanel
+            sessionUid={session.session_uid}
+            eventUid={null}
+            scores={traceScores}
+            unsupported={scoresOff}
+            onCreated={onScoreCreated}
+            onDeleted={onScoreDeleted}
+          />
+        </div>
+      ) : null}
 
       {showFiles && files_touched.length > 0 ? (
         <div className="files-drawer">
@@ -2314,6 +2843,30 @@ function SessionDetailView({
         </div>
 
         <div className="bar-group">
+          {hasTtft ? (
+            <span className="pill" title="The orange tick inside a bar marks the time to first token">
+              <svg className="ttft-key" viewBox="0 0 14 10" width="14" height="10" aria-hidden="true">
+                <rect className="wf-bar-llm" x="0" y="2" width="14" height="6" rx="1" />
+                <line className="wf-bar-ttft" x1="5" x2="5" y1="0" y2="10" />
+              </svg>
+              TTFT
+            </span>
+          ) : null}
+          {nested ? (
+            <button
+              type="button"
+              className="btn"
+              disabled={!canFold}
+              title={
+                canFold
+                  ? "Fold or unfold every span that has spans inside it"
+                  : "Folding works on the whole tree: clear the filter and the search first"
+              }
+              onClick={() => setFolded(folded.size > 0 ? EMPTY_SET : new Set(parents))}
+            >
+              {folded.size > 0 ? "Expand all" : "Collapse all"}
+            </button>
+          ) : null}
           <div className="seg-group" role="group" aria-label="Horizontal timeline zoom">
             {ZOOM_LEVELS.map((lvl) => (
               <button
@@ -2370,7 +2923,8 @@ function SessionDetailView({
           aria-label="All turns overview strip"
         >
           {minimapSlots.map((slot) => {
-            const barH = slot.tone === "err" ? 22 : slot.tone === "asst" ? 18 : 13;
+            const barH =
+              slot.tone === "err" ? 22 : slot.tone === "asst" || slot.tone === "llm" ? 18 : 13;
             const barY = 24 - barH;
             const cls = [
               "mm-bar",
@@ -2418,6 +2972,7 @@ function SessionDetailView({
             `wf-zoom-${zoom}`,
             denseRows ? "wf-dense" : "",
             compactLabels ? "wf-compact-labels" : "",
+            nested ? "wf-nested" : "",
           ]
             .filter(Boolean)
             .join(" ")}
@@ -2459,6 +3014,9 @@ function SessionDetailView({
                   const pos = startIdx + slicePos;
                   const isSelected = span.event.event_uid === inspectedUid;
                   const link = familyLinks.get(span.event.event_uid);
+                  const isFolded = canFold && folded.has(span.event.event_uid);
+                  const inside = hiddenUnder.get(span.event.event_uid) ?? 0;
+                  const rowScore = averageScore(scoreOfSpan.get(span.event.event_uid) ?? []);
                   const rowCls = [
                     "wf-row",
                     span.kindTone === "err" ? "wf-row-err" : "",
@@ -2487,10 +3045,47 @@ function SessionDetailView({
                         <span className="wf-seq">
                           #{String(span.event.seq_num).padStart(2, "0")}
                         </span>
-                        <span className={`wf-kind kind-${span.kindTone}`}>{span.kindLabel}</span>
+                        {nested ? (
+                          <span
+                            className={`wf-indent wf-depth-${Math.min(span.depth, MAX_SPAN_DEPTH)}`}
+                          >
+                            {span.hasChildren ? (
+                              <button
+                                type="button"
+                                className="wf-fold"
+                                disabled={!canFold}
+                                aria-expanded={!isFolded}
+                                aria-label={isFolded ? "Unfold the spans inside" : "Fold the spans inside"}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  toggleFold(span.event.event_uid);
+                                }}
+                                onKeyDown={(ev) => ev.stopPropagation()}
+                              >
+                                <Chevron open={!isFolded} />
+                              </button>
+                            ) : null}
+                          </span>
+                        ) : null}
+                        <span className="wf-kind">
+                          <span className={`kind-chip kind-${span.kindTone}`}>{span.kindLabel}</span>
+                        </span>
                         <span className="wf-summary" title={span.summary}>
                           {span.summary}
                         </span>
+                        {inside > 0 ? (
+                          <span className="pill wf-inside" title={`${inside} spans folded inside`}>
+                            +{inside}
+                          </span>
+                        ) : null}
+                        {rowScore !== null ? (
+                          <span
+                            className={`pill pill-${scoreTone(rowScore)} wf-score`}
+                            title="Average of the scores on this span"
+                          >
+                            {formatScore(rowScore)}
+                          </span>
+                        ) : null}
                         {link ? (
                           <button
                             type="button"
@@ -2522,6 +3117,17 @@ function SessionDetailView({
                             height="10"
                             rx="2"
                           />
+                          {span.ttftUnit !== null ? (
+                            <line
+                              className="wf-bar-ttft"
+                              x1={span.ttftUnit}
+                              x2={span.ttftUnit}
+                              y1="1"
+                              y2="15"
+                            >
+                              <title>{`Time to first token: ${formatDurationMs(span.event.ttft_ms ?? 0)}`}</title>
+                            </line>
+                          ) : null}
                           {span.event.redaction_count > 0 ? (
                             <rect
                               className="wf-bar-red"
@@ -2618,6 +3224,24 @@ function SessionDetailView({
                 </span>
                 <span className="kv-k">Duration</span>
                 <span className="kv-v">{formatDurationMs(inspectedSpan.durationMs)}</span>
+                {inspectedParent ? (
+                  <>
+                    <span className="kv-k">Parent span</span>
+                    <span className="kv-v">
+                      <button
+                        type="button"
+                        className="dev-link"
+                        title={inspectedParent.summary}
+                        onClick={() =>
+                          openSpan(inspectedParent, filteredSpans.indexOf(inspectedParent), true)
+                        }
+                      >
+                        #{String(inspectedParent.event.seq_num).padStart(2, "0")}{" "}
+                        {inspectedParent.kindLabel}
+                      </button>
+                    </span>
+                  </>
+                ) : null}
                 <span className="kv-k">Origin dev</span>
                 <span className="kv-v">
                   @{session.actor_handle} ({session.harness} / {session.visibility})
@@ -2651,6 +3275,38 @@ function SessionDetailView({
                 </span>
               </div>
 
+              <div className="pill-row">
+                {isNumber(inspectedSpan.event.ttft_ms) ? (
+                  <Pill tone="warn" title="Time to first token">
+                    TTFT: {formatDurationMs(inspectedSpan.event.ttft_ms)}
+                  </Pill>
+                ) : null}
+                {isNumber(inspectedSpan.event.cost_usd) ? (
+                  <Pill title="Estimated cost of this span">
+                    Cost: {formatUsd(inspectedSpan.event.cost_usd)}
+                  </Pill>
+                ) : null}
+                {session.redactor_version ? (
+                  <Pill
+                    tone="ok"
+                    title={`Secrets were masked on the developer's machine by redactor ${session.redactor_version} before this span was uploaded. ${inspectedSpan.event.redaction_count} masked in this span.`}
+                  >
+                    redaction proof ✓ · redactor {session.redactor_version}
+                  </Pill>
+                ) : (
+                  <Pill title="This session was stored without a redactor version">no redaction proof</Pill>
+                )}
+              </div>
+
+              <ScorePanel
+                sessionUid={session.session_uid}
+                eventUid={inspectedSpan.event.event_uid}
+                scores={inspectedScores}
+                unsupported={scoresOff}
+                onCreated={onScoreCreated}
+                onDeleted={onScoreDeleted}
+              />
+
               {inspectedSpan.event.error_summary ? (
                 <div>
                   <div className="sec-lbl">Error Summary</div>
@@ -2683,8 +3339,23 @@ function SessionDetailView({
               <button type="button" className="btn" onClick={() => void copySpanJson()}>
                 {copiedSpan ? "Copied span JSON" : "Copy span JSON"}
               </button>
+              {scoresOff ? null : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  title="Promote this redacted span into a dataset as an eval case"
+                  onClick={() =>
+                    setPromotion({
+                      eventUid: inspectedSpan.event.event_uid,
+                      title: `${sessionName} · #${inspectedSpan.event.seq_num} ${inspectedSpan.kindLabel}`,
+                      what: "span",
+                    })
+                  }
+                >
+                  + Add to Dataset
+                </button>
+              )}
               <ExportLink
-                className="btn btn-primary"
                 href={`/v1/export?format=eval-cases&session=${encodeURIComponent(session.session_uid)}`}
                 onProblem={onProblem}
               >
@@ -2703,6 +3374,18 @@ function SessionDetailView({
           scroll horizontally to pan timeline ({zoom === 1 ? "Fit" : `${zoom}x`})
         </span>
       </div>
+
+      {promotion ? (
+        <AddToDatasetModal
+          sessionUid={session.session_uid}
+          eventUid={promotion.eventUid}
+          defaultTitle={promotion.title}
+          what={promotion.what}
+          onClose={() => setPromotion(null)}
+          onAdded={onDatasetsChanged}
+          showToast={showToast}
+        />
+      ) : null}
     </div>
   );
 }
