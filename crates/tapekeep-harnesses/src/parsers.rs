@@ -253,6 +253,10 @@ pub fn parse_claude_code_line(
         files_touched,
         redaction_count: 0,
         raw_verbatim_json: raw_line.to_string(),
+        duration_ms: None,
+        ttft_ms: None,
+        cost_usd: None,
+        span_kind: None,
     });
     Some(frag)
 }
@@ -850,6 +854,10 @@ pub fn parse_codex_line(
         files_touched,
         redaction_count: 0,
         raw_verbatim_json: raw_line.to_string(),
+        duration_ms: None,
+        ttft_ms: None,
+        cost_usd: None,
+        span_kind: None,
     });
     Some(frag)
 }
@@ -1054,6 +1062,10 @@ pub fn parse_pi_line(
             files_touched: vec![],
             redaction_count: 0,
             raw_verbatim_json: raw_line.to_string(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         });
         return Some(frag);
     }
@@ -1179,6 +1191,10 @@ pub fn parse_pi_line(
             } else {
                 json!({"id": entry_id, "content": part.raw}).to_string()
             },
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         });
     }
     Some(frag)

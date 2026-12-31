@@ -2267,6 +2267,10 @@ pub async fn seed_demo_archive(
                 }],
                 redaction_count: 1,
                 raw_verbatim_json: r#"{"role":"user","duration_ms":220,"text":"Reproduce WAL contention against [REDACTED:url_credentials:4c18a90e] and ensure Cursor reads stay under 15 ms."}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "2"),
@@ -2292,6 +2296,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"read","path":"crates/tapekeep-harnesses/src/cursor.rs","duration_ms":14,"bytes":4210}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "3"),
@@ -2317,6 +2325,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"grep","pattern":"PRAGMA busy_timeout","duration_ms":9,"matches":3}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "4"),
@@ -2333,6 +2345,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"type":"thinking","duration_ms":3300,"tokens":412}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "5"),
@@ -2361,6 +2377,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"bash","cmd":"cargo test -p tapekeep-harnesses cursor_wal_contention","exit_code":101,"duration_ms":2810,"stderr":"SQLITE_BUSY: database is locked under concurrent writer"}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "6"),
@@ -2389,6 +2409,10 @@ pub async fn seed_demo_archive(
                 }],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"read","path":"crates/tapekeep-spool/src/lib.rs","duration_ms":11}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "7"),
@@ -2417,6 +2441,10 @@ pub async fn seed_demo_archive(
                 }],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"edit","path":"crates/tapekeep-harnesses/src/cursor.rs","duration_ms":4500,"added":34,"removed":18}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "8"),
@@ -2442,6 +2470,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 1,
                 raw_verbatim_json: r#"{"tool":"bash","cmd":"ANTHROPIC_API_KEY=[REDACTED:anthropic_key:4f9a10c2] cargo test cursor_wal","exit_code":0,"duration_ms":1920}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "9"),
@@ -2470,6 +2502,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"bash","cmd":"cargo test cursor_vacuum_recovery","exit_code":101,"duration_ms":1430}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "10"),
@@ -2486,6 +2522,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"type":"thinking","duration_ms":4100,"tokens":318}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "11"),
@@ -2511,6 +2551,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"edit","path":"crates/tapekeep-harnesses/src/cursor.rs","duration_ms":3200,"added":21,"removed":4}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "12"),
@@ -2539,6 +2583,10 @@ pub async fn seed_demo_archive(
                 }],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"edit","path":"crates/tapekeep-harnesses/tests/recovery_test.rs","duration_ms":2800,"added":58}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "13"),
@@ -2564,6 +2612,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"bash","cmd":"cargo test -p tapekeep-harnesses","exit_code":0,"duration_ms":3120,"passed":18}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "14"),
@@ -2587,6 +2639,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"role":"assistant","duration_ms":4200,"status":"ok"}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
         ],
     };
@@ -2647,6 +2703,10 @@ pub async fn seed_demo_archive(
             redaction_count: 1,
             raw_verbatim_json: r#"{"role":"user","text":"[REDACTED:anthropic_key:9f12a40b]"}"#
                 .into(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         }],
     };
 
@@ -2698,6 +2758,10 @@ pub async fn seed_demo_archive(
             files_touched: vec![],
             redaction_count: 0,
             raw_verbatim_json: r#"{"role":"assistant"}"#.into(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         }],
     };
 

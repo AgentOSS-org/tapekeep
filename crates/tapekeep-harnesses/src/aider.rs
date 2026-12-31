@@ -542,6 +542,10 @@ impl HistoryReader<'_> {
             files_touched: files_touched.into_iter().collect(),
             redaction_count: 0,
             raw_verbatim_json,
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         });
     }
 }

@@ -36,6 +36,10 @@ fn batch(events: usize, bytes: usize) -> BatchEnvelope {
             usage: None,
             files_touched: Vec::new(),
             redaction_count: 0,
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         }
     };
     BatchEnvelope {

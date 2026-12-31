@@ -490,7 +490,7 @@ pub struct SessionUpsert {
     pub started_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
     pub event_uid: String,
     pub session_uid: String,
@@ -506,9 +506,18 @@ pub struct EventRecord {
     pub files_touched: Vec<FileTouchRecord>,
     pub redaction_count: u64,
     pub raw_verbatim_json: String,
+    // why: an archive recognises a repeated upload by the hash of its entries, so a field nobody filled must not be sent
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_kind: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchEnvelope {
     pub schema_version: u32,
     pub client_id: String,

@@ -335,6 +335,10 @@ impl JsonLines {
                     _ if n > 0 => "{}".into(),
                     _ => raw.to_string(),
                 },
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             });
         }
     }

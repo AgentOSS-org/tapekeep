@@ -3552,6 +3552,10 @@ mod tests {
                     files_touched: vec![],
                     redaction_count: 0,
                     raw_verbatim_json: r#"{"type":"assistant","chunk":1}"#.into(),
+                    duration_ms: None,
+                    ttft_ms: None,
+                    cost_usd: None,
+                    span_kind: None,
                 },
                 EventRecord {
                     event_uid: "evt_2".into(),
@@ -3575,6 +3579,10 @@ mod tests {
                     files_touched: vec![],
                     redaction_count: 0,
                     raw_verbatim_json: r#"{"type":"assistant","chunk":2}"#.into(),
+                    duration_ms: None,
+                    ttft_ms: None,
+                    cost_usd: None,
+                    span_kind: None,
                 },
             ],
         };
@@ -3830,6 +3838,10 @@ mod tests {
                 usage: None,
                 files_touched: Vec::new(),
                 redaction_count: 0,
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             }],
         };
         store
@@ -4477,6 +4489,10 @@ mod tests {
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: raw_payload.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             }],
         };
         store

@@ -159,6 +159,10 @@ fn failed_call(session: &str, n: i64, tool: &str) -> EventRecord {
         files_touched: Vec::new(),
         redaction_count: 0,
         raw_verbatim_json: format!("{{\"n\":{n}}}"),
+        duration_ms: None,
+        ttft_ms: None,
+        cost_usd: None,
+        span_kind: None,
     }
 }
 

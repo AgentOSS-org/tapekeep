@@ -552,6 +552,10 @@ impl MessageReader<'_> {
             files_touched: body.files,
             redaction_count: 0,
             raw_verbatim_json: raw.to_string(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         });
     }
 }
