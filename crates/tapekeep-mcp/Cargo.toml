@@ -16,12 +16,12 @@ hex = "0.4.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tapekeep-export = { version = "=1.0.8", path = "../tapekeep-export" }
+tapekeep-schema = { version = "=1.0.8", path = "../tapekeep-schema" }
 tapekeep-store = { version = "=1.0.8", path = "../tapekeep-store" }
 
 [dev-dependencies]
 chrono = "0.4.46"
 tapekeep-auth = { version = "=1.0.8", path = "../tapekeep-auth" }
-tapekeep-schema = { version = "=1.0.8", path = "../tapekeep-schema" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 
 [lints]

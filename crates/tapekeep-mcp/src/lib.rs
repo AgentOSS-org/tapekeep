@@ -3,9 +3,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tapekeep_export::{ExportFormat, export_sessions, export_short_eval_cases};
+use tapekeep_schema::observability::{DEFAULT_SQL_ROWS, MAX_SQL_ROWS};
 use tapekeep_store::{
     ArchiveStore, CallerContext, MAX_EVENTS_PER_PAGE, PageStart, SessionFilter, SessionSummary,
-    StoreError, load_family, load_session, with_families,
+    SignalHitFilter, StoreError, load_family, load_session, with_families,
 };
 
 const FAMILY_IN_TRACE: u32 = 50;
@@ -296,6 +297,15 @@ pub fn send_feedback_tool_definition() -> Value {
     })
 }
 
+const QUERY_SQL_DESCRIPTION: &str = "Run one read-only SQL query over the archived sessions that you may read. Stops after 5 seconds and 1000 rows. Times are UTC text like 2026-12-22T09:30:00Z, so compare them with text. The views: \
+v_traces(trace_uid, harness, actor_handle, repo_slug, git_branch, primary_model, title, started_at, event_count, error_count, input_tokens, output_tokens, cache_read_tokens, cache_hit_ratio, cost_usd, duration_ms, redaction_count); \
+v_spans(span_uid, trace_uid, parent_span_uid, seq_num, event_kind, span_kind, role, model, tool_name, tool_status, occurred_at, duration_ms, ttft_ms, cost_usd, input_tokens, output_tokens, cache_read_tokens, redaction_count); \
+v_scores(score_uid, trace_uid, span_uid, name, value_num, label, source, comment, actor_handle, created_at); \
+v_signals(signal_id, name, description, mode, severity, enabled, created_at); \
+v_signal_hits(hit_uid, signal_id, signal_name, trace_uid, span_uid, severity, reason, created_at); \
+v_datasets(dataset_id, name, description, created_at); \
+v_eval_runs(run_uid, dataset_id, dataset_name, name, git_sha, model, total_cases, passed_cases, pass_rate, p95_ms, total_cost_usd, created_at). Read-only; framed as untrusted data.";
+
 pub fn tool_definitions() -> Value {
     let readonly = json!({
         "readOnlyHint": true,
@@ -369,6 +379,46 @@ pub fn tool_definitions() -> Value {
                     "max_tokens": { "type": "integer", "minimum": 256, "maximum": 16000 }
                 }
             }
+        },
+        {
+            "name": "query_sql",
+            "description": QUERY_SQL_DESCRIPTION,
+            "annotations": readonly,
+            "inputSchema": {
+                "type": "object",
+                "required": ["sql"],
+                "properties": {
+                    "sql": { "type": "string", "description": "One SELECT, or WITH ... SELECT" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SQL_ROWS },
+                    "max_tokens": { "type": "integer", "minimum": 256, "maximum": 16000 }
+                }
+            }
+        },
+        {
+            "name": "list_signals",
+            "description": "List the signal rules (such as retry-loop, cache-thrash, secret-in-prompt, scope-drift and latency-spike) with how often each matched in the last 24 hours and 7 days, and the newest sessions they matched with the reason. `signal` keeps one rule by name or id. Read-only; framed as untrusted data.",
+            "annotations": readonly,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "signal": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many matches" },
+                    "max_tokens": { "type": "integer", "minimum": 256, "maximum": 16000 }
+                }
+            }
+        },
+        {
+            "name": "list_eval_runs",
+            "description": "List the newest eval runs with pass rate, p95 latency, cost, git commit and model. `dataset` keeps the runs of one dataset by name or id. Read-only; framed as untrusted data.",
+            "annotations": readonly,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dataset": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "max_tokens": { "type": "integer", "minimum": 256, "maximum": 16000 }
+                }
+            }
         }
     ])
 }
@@ -377,6 +427,7 @@ fn map_store_err(err: StoreError) -> (i32, String) {
     match err {
         StoreError::NotFound(m) => (-32004, m),
         StoreError::Forbidden(m) => (-32003, m),
+        StoreError::InvalidInput(m) => (-32602, m),
         other => (-32000, other.to_string()),
     }
 }
@@ -571,11 +622,75 @@ async fn dispatch_tool(
                 .map_err(map_store_err)?;
             Ok(framed_mcp_result(&framed, &nonce, truncated))
         }
+        "query_sql" => {
+            let sql = args
+                .get("sql")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "missing required parameter 'sql'".into()))?;
+            let limit = limit_of(&args, MAX_SQL_ROWS, DEFAULT_SQL_ROWS);
+            let found = store
+                .query_sql(caller, sql, limit)
+                .await
+                .map_err(map_store_err)?;
+            Ok(framed(&json!(found), max_tokens))
+        }
+        "list_signals" => {
+            let signal = args.get("signal").and_then(Value::as_str);
+            let mut rules = store
+                .list_signal_rules(caller)
+                .await
+                .map_err(map_store_err)?;
+            if let Some(signal) = signal {
+                rules.retain(|r| r.rule.name == signal || r.rule.signal_id == signal);
+                if rules.is_empty() {
+                    return Err((-32602, format!("there is no signal rule '{signal}'")));
+                }
+            }
+            for rule in &mut rules {
+                // why: a model needs no address that anybody who knows it can post to
+                rule.rule.webhook_url = None;
+            }
+            let filter = SignalHitFilter {
+                signal: signal.map(str::to_string),
+                session_uid: None,
+                limit: limit_of(&args, 100, 20),
+            };
+            let hits = store
+                .list_signal_hits(caller, filter)
+                .await
+                .map_err(map_store_err)?;
+            Ok(framed(
+                &json!({ "signals": rules, "hits": hits }),
+                max_tokens,
+            ))
+        }
+        "list_eval_runs" => {
+            let dataset = args.get("dataset").and_then(Value::as_str);
+            let runs = store
+                .list_eval_runs(caller, dataset, limit_of(&args, 100, 20))
+                .await
+                .map_err(map_store_err)?;
+            Ok(framed(&json!(runs), max_tokens))
+        }
         other => Err((
             -32601,
-            format!("unknown MCP tool '{other}' (read-only 5-tool surface)"),
+            format!("unknown MCP tool '{other}'. `tools/list` names the read-only tools"),
         )),
     }
+}
+
+fn limit_of(args: &Value, most: u32, usual: u32) -> u32 {
+    args.get("limit")
+        .and_then(Value::as_u64)
+        .map_or(usual, |n| {
+            u32::try_from(n).unwrap_or(u32::MAX).clamp(1, most)
+        })
+}
+
+// why: one value per line would spend most of the budget on spaces
+fn framed(answer: &Value, max_tokens: usize) -> Value {
+    let (framed, nonce, truncated) = frame_untrusted_trace(&answer.to_string(), max_tokens);
+    framed_mcp_result(&framed, &nonce, truncated)
 }
 
 fn text_quarters(buf: &[u8]) -> usize {
