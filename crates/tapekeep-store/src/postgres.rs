@@ -16,7 +16,9 @@ use crate::copies::{
     EventCopy, ToolState, count_markers, hides_cut_secret, merge, only_raw_differs,
 };
 use crate::db::{Db, PgDb, Work};
-use crate::observability::{Backend, Observer, TABLES_DDL, add_measures};
+use crate::observability::{
+    Backend, Observer, RAISE_SECRET_SEVERITY_SQL, TABLES_DDL, add_measures,
+};
 use crate::signals::{after_upload, seed_built_ins};
 use crate::sql_guard::CheckedQuery;
 use crate::sql_run::run_on_postgres;
@@ -32,7 +34,7 @@ use crate::{
     tool_counts_sql, tool_status, unknown_start, usage_increase, usage_values,
 };
 
-pub const CURRENT_PG_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_PG_SCHEMA_VERSION: i64 = 12;
 
 const MIGRATION_LOCK: i64 = 0x7461_7065_6b65_6570;
 
@@ -155,6 +157,11 @@ pub const POSTGRES_MIGRATIONS: &[(i32, &str, &str)] = &[
         11,
         "which costs are estimates, and when each collector was last heard",
         POSTGRES_V11_MIGRATION_DDL,
+    ),
+    (
+        12,
+        "signal rules that agents propose, and a hidden secret counts as high",
+        RAISE_SECRET_SEVERITY_SQL,
     ),
 ];
 
@@ -480,6 +487,9 @@ async fn apply_postgres_migrations(
             ] {
                 tx.batch_execute(sql).await.map_err(pg_err)?;
             }
+        }
+        if version == 12 {
+            tx.batch_execute(TABLES_DDL).await.map_err(pg_err)?;
         }
         let now = Utc::now().to_rfc3339();
         tx.execute(

@@ -17,7 +17,9 @@ use crate::copies::{
     EventCopy, ToolState, count_markers, hides_cut_secret, merge, only_raw_differs,
 };
 use crate::db::{Db, SqliteDb, Work, done_at_once};
-use crate::observability::{Backend, Observer, TABLES_DDL, add_measures};
+use crate::observability::{
+    Backend, Observer, RAISE_SECRET_SEVERITY_SQL, TABLES_DDL, add_measures,
+};
 use crate::signals::{after_upload, seed_built_ins};
 use crate::sql_guard::CheckedQuery;
 use crate::sql_run::run_on_sqlite;
@@ -245,7 +247,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_occurred ON audit_log(occurred_at DESC, audit_seq DESC);
 ";
 
-pub const CURRENT_SQLITE_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SQLITE_SCHEMA_VERSION: i64 = 9;
 
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, StoreError> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -352,6 +354,9 @@ fn ensure_sqlite_migrations(conn: &Connection) -> Result<(), StoreError> {
     }
     if user_version < 8 {
         tx.execute(crate::DROP_OLD_SPAN_INDEX_SQL, [])?;
+    }
+    if user_version < 9 {
+        tx.execute_batch(RAISE_SECRET_SEVERITY_SQL)?;
     }
     if user_version < CURRENT_SQLITE_SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", CURRENT_SQLITE_SCHEMA_VERSION)?;

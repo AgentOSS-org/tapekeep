@@ -4,6 +4,8 @@ use serde_json::Value;
 pub const MAX_SQL_ROWS: u32 = 1000;
 pub const DEFAULT_SQL_ROWS: u32 = 200;
 pub const MAX_DRY_RUN_SESSIONS: u32 = 200;
+pub const MAX_PENDING_PROPOSALS: u32 = 50;
+pub const MAX_PROPOSAL_SAMPLES: usize = 10;
 pub const DEFAULT_BACKFILL_SESSIONS: u32 = 2000;
 pub const MAX_BACKFILL_SESSIONS: u32 = 5000;
 
@@ -205,6 +207,8 @@ pub struct SignalTestMatch {
     pub session_uid: String,
     pub title: String,
     pub reason: String,
+    #[serde(default)]
+    pub event_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +217,164 @@ pub struct SignalTestResult {
     pub sessions_scanned: i64,
     pub matched_count: i64,
     pub matches: Vec<SignalTestMatch>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SignalPreviewRequest {
+    #[serde(default)]
+    pub mode: SignalMode,
+    #[serde(default)]
+    pub rule_json: Value,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+impl SignalPreviewRequest {
+    pub fn session_limit(&self) -> i64 {
+        let most = i64::from(MAX_DRY_RUN_SESSIONS);
+        self.limit.unwrap_or(most).clamp(1, most)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalPreview {
+    pub sessions_scanned: i64,
+    pub matched_count: i64,
+    pub matches: Vec<SignalTestMatch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalSource {
+    Mcp,
+    Cli,
+    #[default]
+    Api,
+}
+
+impl ProposalSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::Cli => "cli",
+            Self::Api => "api",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "mcp" => Some(Self::Mcp),
+            "cli" => Some(Self::Cli),
+            "api" => Some(Self::Api),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalStatus {
+    Pending,
+    Approved,
+    Dismissed,
+}
+
+impl ProposalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "dismissed" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+
+    // why: `Some(None)` stands for `all`, and nothing at all for a word that is no status
+    pub fn parse_filter(s: Option<&str>) -> Option<Option<Self>> {
+        match s {
+            None => Some(Some(Self::Pending)),
+            Some("all") => Some(None),
+            Some(s) => Self::parse_str(s).map(Some),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewSignalProposal {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub mode: SignalMode,
+    #[serde(default)]
+    pub rule_json: Value,
+    #[serde(default)]
+    pub severity: Option<String>,
+    pub rationale: String,
+    #[serde(default)]
+    pub sample_session_uids: Vec<String>,
+    #[serde(default)]
+    pub proposed_by_source: ProposalSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignalProposal {
+    pub proposal_id: String,
+    pub name: String,
+    pub description: String,
+    pub mode: SignalMode,
+    pub rule_json: Value,
+    pub severity: String,
+    pub rationale: String,
+    pub sample_session_uids: Vec<String>,
+    pub preview_matched_count: i64,
+    pub preview_scanned_count: i64,
+    pub proposed_by_actor: String,
+    pub proposed_by_source: ProposalSource,
+    pub status: ProposalStatus,
+    pub reviewed_by_actor: Option<String>,
+    pub review_note: Option<String>,
+    pub created_signal_id: Option<String>,
+    pub created_at: String,
+    pub reviewed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApproveSignalProposal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_json: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DismissSignalProposal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovedSignalProposal {
+    pub proposal: SignalProposal,
+    pub signal: SignalRuleWithStats,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +672,42 @@ mod tests {
         assert_eq!(limit(Some(-9)), 1);
         assert_eq!(limit(Some(77)), 77);
         assert_eq!(limit(Some(i64::MAX)), 1000);
+    }
+
+    #[test]
+    fn a_preview_scans_at_most_200_sessions() {
+        let limit = |limit| SignalPreviewRequest {
+            limit,
+            ..SignalPreviewRequest::default()
+        };
+        assert_eq!(limit(None).session_limit(), 200);
+        assert_eq!(limit(Some(-1)).session_limit(), 1);
+        assert_eq!(limit(Some(7)).session_limit(), 7);
+        assert_eq!(limit(Some(i64::MAX)).session_limit(), 200);
+    }
+
+    #[test]
+    fn a_proposal_status_and_source_read_back_as_written() {
+        use ProposalStatus::{Approved, Dismissed, Pending};
+        for status in [Pending, Approved, Dismissed] {
+            let text = status.as_str();
+            assert_eq!(ProposalStatus::parse_str(text), Some(status));
+            assert_eq!(serde_json::to_value(status).unwrap(), text);
+            assert_eq!(ProposalStatus::parse_filter(Some(text)), Some(Some(status)));
+        }
+        assert_eq!(ProposalStatus::parse_filter(None), Some(Some(Pending)));
+        assert_eq!(ProposalStatus::parse_filter(Some("all")), Some(None));
+        assert_eq!(ProposalStatus::parse_filter(Some("open")), None);
+        for source in [
+            ProposalSource::Mcp,
+            ProposalSource::Cli,
+            ProposalSource::Api,
+        ] {
+            let text = source.as_str();
+            assert_eq!(ProposalSource::parse_str(text), Some(source));
+            assert_eq!(serde_json::to_value(source).unwrap(), text);
+        }
+        assert_eq!(ProposalSource::parse_str("web"), None);
     }
 
     #[test]

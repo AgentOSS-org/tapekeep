@@ -13,6 +13,11 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - **Signals & cost backfill.** Added `POST /v1/signals/backfill`, `tapekeep signals backfill`, and a "Backfill existing traces" button in the Signals view to idempotently evaluate enabled signal rules and fill missing estimated costs across existing visible sessions.
 - **Console column tooltips & clearer time label.** Added accessible keyboard- and click-safe help tooltips across Traces, Signals, Evals, and SQL tables, and renamed the trace list `Latency` column to `Duration`.
 - **Trace signal findings & guided console forms.** Flagged traces now display a Findings strip above the waterfall with row/overview flags, a `Flagged` filter, jump-to-span controls, and inline span evidence callouts (including distinct `[REDACTED:<type>:<hex>]` secret breakdowns). Replaced the raw JSON signal modal with a guided 3-step Signal Rule Builder (with built-in syntax guide, live regex/threshold testers, dry-run preview, and an agent-proposals review inbox) and redesigned the Score (with Undo), Dataset, and Admin Mint Token forms.
+- **Custom deterministic signals, rule previews, and agent proposals.** Added two zero-LLM custom signal kinds (`event_match` for span/tool/text patterns and `trace_metric` for numeric/string trace thresholds), `POST /v1/signals/preview` for dry-running unsaved rules, and a `signal_proposals` review workflow across REST (`/v1/signals/proposals`, owner/admin `approve` and `dismiss`) and MCP (`preview_signal`, `propose_signal`, `list_signal_proposals`).
+
+### Changed
+
+- **Improved `secret-in-prompt` & finding accuracy.** Built-in `secret-in-prompt` now counts distinct `[REDACTED:<type>:<hex>]` markers once (avoiding double-counting between text and raw JSON), attaches matching `event_uids` and `secret_kinds`, and raises its untouched default severity from `info` to `high`. `scope-drift` and `latency-spike` findings also include matching `event_uids`, and signal backfill estimates missing costs before evaluating rules.
 
 ### Fixed
 

@@ -8,8 +8,10 @@ use serde_json::{Value, json};
 use tapekeep_auth::{HashParams, OperatorRole, TokenScope, hash_password_sync, mint_scoped_token};
 use tapekeep_schema::collectors::{CollectorStatus, RecordingState};
 use tapekeep_schema::observability::{
-    BackfillRequest, EvalCaseResult, EvalCaseStatus, NewDataset, NewDatasetItem, NewEvalRun,
-    NewScore, NewSignalRule, ScoreSource, SignalHit, SignalMode, SignalRulePatch,
+    ApproveSignalProposal, BackfillRequest, DismissSignalProposal, EvalCaseResult, EvalCaseStatus,
+    NewDataset, NewDatasetItem, NewEvalRun, NewScore, NewSignalProposal, NewSignalRule,
+    ProposalSource, ProposalStatus, ScoreSource, SignalHit, SignalMode, SignalPreview,
+    SignalPreviewRequest, SignalRulePatch,
 };
 use tapekeep_schema::prices::PRICES_AS_OF;
 use tapekeep_schema::{
@@ -669,7 +671,7 @@ async fn hidden_secrets_sensitive_paths_and_slow_steps_are_found() {
         assert_eq!(hits[0].reason, "3 secrets hidden in 1 entry");
         assert_eq!(
             (hits[0].severity.as_str(), &hits[0].event_uid),
-            ("info", &None)
+            ("high", &Some(t.uid("secret-e001")))
         );
         let hits = t.hits(&t.ann, "scope-drift").await;
         assert_eq!(hits.len(), 1, "{}", t.db);
@@ -678,10 +680,18 @@ async fn hidden_secrets_sensitive_paths_and_slow_steps_are_found() {
             "Touched db/migrations/7.sql, src/security/keys.rs"
         );
         assert_eq!(hits[0].detail_json["count"], 2);
+        assert_eq!(
+            hits[0].detail_json["event_uids"],
+            json!([t.uid("drift-e001")])
+        );
         let hits = t.hits(&t.ann, "latency-spike").await;
         assert_eq!(hits.len(), 1, "{}", t.db);
         assert_eq!(hits[0].reason, "Bash took 75.5 s (2 slow steps in all)");
         assert_eq!(hits[0].event_uid, Some(t.uid("slow-e002")));
+        assert_eq!(
+            hits[0].detail_json["event_uids"],
+            json!([t.uid("slow-e001"), t.uid("slow-e002")])
+        );
         assert_eq!(hits[0].severity, "medium");
     }
 }
@@ -2378,7 +2388,7 @@ async fn each_person_shows_whether_they_record() {
 
 const TO_VERSION_1_0_8: &str = "
 DROP TABLE eval_results; DROP TABLE eval_runs; DROP TABLE dataset_items; DROP TABLE datasets;
-DROP TABLE signal_hits; DROP TABLE signal_rules; DROP TABLE scores;
+DROP TABLE signal_hits; DROP TABLE signal_rules; DROP TABLE scores; DROP TABLE signal_proposals;
 DROP INDEX idx_events_session_spans;
 ALTER TABLE events DROP COLUMN duration_ms; ALTER TABLE events DROP COLUMN ttft_ms;
 ALTER TABLE events DROP COLUMN cost_usd; ALTER TABLE events DROP COLUMN span_kind;
@@ -2526,6 +2536,7 @@ const TO_VERSION_1_1_0: &str = "
 DROP INDEX idx_events_session_spans;
 UPDATE events SET cost_usd = NULL;
 ALTER TABLE events DROP COLUMN cost_estimated; DROP TABLE collector_heartbeats;
+DROP TABLE signal_proposals;
 CREATE INDEX idx_events_session_spans
     ON events(session_uid, redaction_count, duration_ms, ttft_ms, cost_usd);
 DELETE FROM signal_hits;
@@ -2620,6 +2631,1125 @@ async fn a_postgres_archive_of_version_1_1_0_learns_of_estimates_and_collectors(
     let index = "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_events_session_spans'";
     let index: String = db.query_one(index, &[]).await.unwrap().get(0);
     assert!(index.contains("cost_estimated"), "{index}");
+}
+
+#[tokio::test]
+async fn one_secret_in_many_places_is_counted_once() {
+    for t in teams().await {
+        let key = "[REDACTED:openai_key:0a1b2c3d]";
+        let mut events: Vec<EventRecord> = (1..=4).map(|n| t.event("keys", n)).collect();
+        for (n, text, count) in [
+            (1, format!("use {key} here"), 2),
+            (
+                2,
+                format!("{key} and [REDACTED:aws_access_key:99887766]"),
+                4,
+            ),
+            (3, "nothing left to see".into(), 1),
+            (4, format!("somebody quotes {key}"), 0),
+        ] {
+            events[n - 1].text_body = text;
+            events[n - 1].redaction_count = count;
+        }
+        let ses = t.session("keys", API, Visibility::Team);
+        t.upload(&t.ann, vec![ses], events).await;
+        let hits = t.hits(&t.ann, "secret-in-prompt").await;
+        assert_eq!(hits.len(), 1, "{}", t.db);
+        assert_eq!(
+            hits[0].reason, "3 secrets hidden in 3 entries, masked 7 times",
+            "{}",
+            t.db
+        );
+        assert_eq!(hits[0].event_uid, Some(t.uid("keys-e001")), "{}", t.db);
+        let uids = [1, 2, 3].map(|n| t.uid(&format!("keys-e00{n}")));
+        assert_eq!(
+            hits[0].detail_json,
+            json!({
+                "distinct_secrets": 3, "redaction_count": 7, "events": 3, "event_uids": uids,
+                "secret_kinds": { "openai_key": 1, "aws_access_key": 1 },
+            }),
+            "{}",
+            t.db
+        );
+    }
+}
+
+impl Team {
+    async fn preview(&self, by: &CallerContext, rule_json: Value) -> SignalPreview {
+        let asked = SignalPreviewRequest {
+            rule_json: rule_json.clone(),
+            ..SignalPreviewRequest::default()
+        };
+        let found = self.store.preview_signal(by, asked).await;
+        found.unwrap_or_else(|e| panic!("{}: {rule_json}: {e}", self.db))
+    }
+
+    // why: the audit log of a team names only people who have an account in it
+    async fn register(&mut self) {
+        for who in [&mut self.ann, &mut self.bob, &mut self.auditor] {
+            let made = self
+                .store
+                .create_operator(&who.actor_handle, "phc", who.role, &who.team_ids[0])
+                .await;
+            who.actor_id = made.unwrap().operator_id;
+        }
+    }
+
+    async fn audited(&self, action: &str) -> usize {
+        let log = self.store.list_audit(&self.owner, 1000).await.unwrap();
+        let of_team = |e: &&tapekeep_store::AuditEntry| {
+            e.action == action
+                && e.actor_handle
+                    .ends_with(&self.prefix[self.prefix.len() - 12..])
+        };
+        log.iter().filter(of_team).count()
+    }
+}
+
+#[tokio::test]
+async fn an_event_rule_finds_kinds_tools_statuses_and_text() {
+    for t in teams().await {
+        let mut call = t.call("ev", 1, "bash", ToolStatus::Unknown);
+        call.event_kind = EventKind::ToolCall;
+        call.role = Some("assistant".into());
+        call.text_body = "first line\nrm   -rf build/\nlast line".into();
+        // why: the archive stores a failed result as kind `error`
+        let mut failed = t.call("ev", 2, "bash", ToolStatus::Error);
+        failed.event_kind = EventKind::Error;
+        failed.text_body = "no".into();
+        let fine = t.call("ev", 3, "Read", ToolStatus::Ok);
+        let mut note = t.event("ev", 4);
+        note.event_kind = EventKind::Meta;
+        note.text_body = "RM -RF is only mentioned".into();
+        let ses = t.session("ev", API, Visibility::Team);
+        t.upload(&t.ann, vec![ses], vec![call, failed, fine, note])
+            .await;
+        let rules = [
+            (
+                json!({"text_pattern": "rm\\s+-rf"}),
+                vec![1],
+                "Matched 1 tool_call span (bash): rm -rf build/",
+            ),
+            (
+                json!({"text_pattern": "(?i)rm\\s+-rf"}),
+                vec![1, 4],
+                "Matched 2 spans: rm -rf build/",
+            ),
+            (
+                json!({"text_pattern": "exit code \\d+"}),
+                vec![2],
+                "Matched 1 error span (bash): exit code 101",
+            ),
+            (
+                json!({"tool_name": "^(bash|shell)$"}),
+                vec![1, 2],
+                "Matched 2 spans (bash): first line rm -rf build/ last line",
+            ),
+            (
+                json!({"tool_status": "error"}),
+                vec![2],
+                "Matched 1 error span (bash): no",
+            ),
+            (
+                json!({"tool_status": "ok"}),
+                vec![3],
+                "Matched 1 tool_result span (Read): text 3",
+            ),
+            (
+                json!({"event_kinds": ["tool_result"], "tool_status": "error"}),
+                vec![2],
+                "Matched 1 error span (bash): no",
+            ),
+            (
+                json!({"event_kinds": ["tool_result"]}),
+                vec![2, 3],
+                "Matched 2 spans: no",
+            ),
+            (
+                json!({"event_kinds": ["tool_call"]}),
+                vec![1],
+                "Matched 1 tool_call span (bash): first line rm -rf build/ last line",
+            ),
+            (
+                json!({"event_kinds": ["error"]}),
+                vec![2],
+                "Matched 1 error span (bash): no",
+            ),
+            (
+                json!({"event_kinds": ["summary"]}),
+                vec![4],
+                "Matched 1 meta span: RM -RF is only mentioned",
+            ),
+            (
+                json!({"event_kinds": [], "tool_name": "Read", "min_matches": 1}),
+                vec![3],
+                "Matched 1 tool_result span (Read): text 3",
+            ),
+            (json!({"tool_name": "bash", "min_matches": 3}), vec![], ""),
+            (json!({"event_kinds": ["thinking"]}), vec![], ""),
+        ];
+        for (mut rule, found, reason) in rules {
+            rule["kind"] = json!("event_match");
+            let told = t.preview(&t.ann, rule.clone()).await;
+            assert_eq!(told.sessions_scanned, 1, "{}: {rule}", t.db);
+            let uid = found.first().map(|n| t.uid(&format!("ev-e00{n}")));
+            let reasons: Vec<_> = told
+                .matches
+                .iter()
+                .map(|m| (m.reason.as_str(), &m.event_uid))
+                .collect();
+            let expected = if found.is_empty() {
+                vec![]
+            } else {
+                vec![(reason, &uid)]
+            };
+            assert_eq!(reasons, expected, "{}: {rule}", t.db);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_event_rule_finds_the_same_in_any_order_of_arrival() {
+    for t in teams().await {
+        for (name, rule) in [
+            (
+                "force-push",
+                json!({"kind": "event_match", "tool_name": "^bash$", "text_pattern": "push.*--force", "min_matches": 2}),
+            ),
+            (
+                "says-force",
+                json!({"kind": "event_match", "text_pattern": "--force"}),
+            ),
+        ] {
+            t.store
+                .create_signal_rule(&t.owner, custom(name, rule))
+                .await
+                .unwrap();
+        }
+        let make = |name: &str| -> Vec<EventRecord> {
+            // why: a result does not know its tool, and gets the name from the call that belongs to it
+            let mut events = vec![
+                t.call(name, 1, "bash", ToolStatus::Unknown),
+                t.call(name, 2, "unknown", ToolStatus::Ok),
+                t.call(name, 3, "bash", ToolStatus::Unknown),
+            ];
+            for n in [0, 2] {
+                events[n].event_kind = EventKind::ToolCall;
+                events[n].role = Some("assistant".into());
+            }
+            for (n, call) in [(0, "a"), (1, "a"), (2, "b")] {
+                events[n].text_body = format!("git push {n} --force");
+                events[n].tool_call.as_mut().unwrap().call_id = Some(call.into());
+            }
+            events
+        };
+        let mut outcomes = BTreeSet::new();
+        for (name, order) in [("fwd", [0, 1, 2]), ("rev", [2, 1, 0]), ("mix", [1, 2, 0])] {
+            let events = make(name);
+            t.upload(&t.ann, vec![t.session(name, API, Visibility::Team)], vec![])
+                .await;
+            for n in order {
+                t.upload(&t.ann, vec![], vec![events[n].clone()]).await;
+            }
+            t.upload(&t.ann, vec![], events).await;
+            let mut told = Vec::new();
+            for signal in ["force-push", "says-force"] {
+                let hits = t.hits(&t.ann, signal).await;
+                let hits: Vec<_> = hits
+                    .iter()
+                    .filter(|h| h.session_uid == t.uid(name))
+                    .collect();
+                assert_eq!(hits.len(), 1, "{}: {name} {signal}", t.db);
+                told.push(
+                    format!(
+                        "{} {:?} {}",
+                        hits[0].reason, hits[0].event_uid, hits[0].detail_json
+                    )
+                    .replace(&t.uid(name), ""),
+                );
+            }
+            outcomes.insert(told);
+        }
+        assert_eq!(outcomes.len(), 1, "{}: {outcomes:#?}", t.db);
+        let first = &outcomes.first().unwrap()[0];
+        assert!(first.contains("\"matched_count\":3"), "{}: {first}", t.db);
+    }
+}
+
+#[tokio::test]
+async fn a_hit_of_an_event_rule_follows_the_text_of_its_entry() {
+    for t in teams().await {
+        let rule = json!({"kind": "event_match", "text_pattern": "key \\S+$"});
+        t.store
+            .create_signal_rule(&t.owner, custom("ends-in-key", rule))
+            .await
+            .unwrap();
+        let mut cut = t.event("grows", 1);
+        cut.text_body = "my key sk-ant-ab".into();
+        let ses = t.session("grows", API, Visibility::Team);
+        t.upload(&t.ann, vec![ses], vec![cut.clone()]).await;
+        assert!(
+            t.hits(&t.ann, "ends-in-key").await[0]
+                .reason
+                .contains("sk-ant-ab")
+        );
+        cut.text_body = "my key [REDACTED:anthropic_key:0123abcd] works".into();
+        cut.raw_verbatim_json = r#"{"longer":true}"#.into();
+        t.upload(&t.ann, vec![], vec![cut]).await;
+        let left = t.hits(&t.ann, "ends-in-key").await;
+        assert!(left.is_empty(), "{}: {left:?}", t.db);
+    }
+}
+
+#[tokio::test]
+async fn an_event_rule_keeps_its_evidence_short() {
+    for t in teams().await {
+        let rule = json!({"kind": "event_match", "text_pattern": "needle"});
+        t.store
+            .create_signal_rule(&t.owner, custom("needle", rule))
+            .await
+            .unwrap();
+        let events = (1..=25)
+            .map(|n| EventRecord {
+                text_body: format!("{}needle{}", "é ".repeat(300), "漢".repeat(500)),
+                ..t.event("long", n)
+            })
+            .collect();
+        t.upload(
+            &t.ann,
+            vec![t.session("long", API, Visibility::Team)],
+            events,
+        )
+        .await;
+        let hits = t.hits(&t.ann, "needle").await;
+        let detail = &hits[0].detail_json;
+        assert_eq!(detail["matched_count"], 25, "{}", t.db);
+        assert_eq!(
+            detail["event_uids"].as_array().unwrap().len(),
+            20,
+            "{}",
+            t.db
+        );
+        assert_eq!(detail["sample_tool"], Value::Null, "{}", t.db);
+        let excerpt = detail["sample_excerpt"].as_str().unwrap();
+        assert!(
+            excerpt.chars().count() <= 160 && excerpt.contains("needle"),
+            "{excerpt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_trace_rule_compares_one_number_or_text_of_a_session() {
+    for t in teams().await {
+        let mut first = t.tokens("m", 1, 120_000, 400);
+        first.cost_usd = Some(3.0);
+        first.duration_ms = Some(75_000_000);
+        let mut second = t.call("m", 2, "Bash", ToolStatus::Error);
+        second.cost_usd = Some(0.42);
+        let quiet = t.event("quiet", 1);
+        let mut nameless = t.session("quiet", WEB, Visibility::Team);
+        nameless.primary_model = None;
+        let sessions = vec![t.session("m", API, Visibility::Team), nameless];
+        t.upload(
+            &t.ann,
+            sessions,
+            vec![
+                first,
+                second,
+                EventRecord {
+                    model: None,
+                    ..quiet
+                },
+            ],
+        )
+        .await;
+        for (metric, op, value, reason) in [
+            (
+                "cost_usd",
+                "gt",
+                json!(2.5),
+                "cost_usd was $3.42 (rule: > $2.50)",
+            ),
+            (
+                "cost_usd",
+                "gte",
+                json!(3.42),
+                "cost_usd was $3.42 (rule: >= $3.42)",
+            ),
+            (
+                "cost_usd",
+                "eq",
+                json!(3.42),
+                "cost_usd was $3.42 (rule: = $3.42)",
+            ),
+            ("cost_usd", "gt", json!(3.42), ""),
+            (
+                "cost_usd",
+                "gt",
+                json!(3.419),
+                "cost_usd was $3.4200 (rule: > $3.419)",
+            ),
+            (
+                "cost_usd",
+                "lt",
+                json!(100),
+                "cost_usd was $3.42 (rule: < $100.00)",
+            ),
+            (
+                "input_tokens",
+                "gt",
+                json!(80_000),
+                "input_tokens was 120000 (rule: > 80000)",
+            ),
+            (
+                "output_tokens",
+                "eq",
+                json!(10),
+                "output_tokens was 10 (rule: = 10)",
+            ),
+            (
+                "cache_read_tokens",
+                "gte",
+                json!(400),
+                "cache_read_tokens was 400 (rule: >= 400)",
+            ),
+            (
+                "tool_call_count",
+                "eq",
+                json!(1),
+                "tool_call_count was 1 (rule: = 1)",
+            ),
+            (
+                "error_count",
+                "gte",
+                json!(1),
+                "error_count was 1 (rule: >= 1)",
+            ),
+            (
+                "duration_ms",
+                "gt",
+                json!(60_000_000),
+                "duration_ms was 75000000 (rule: > 60000000)",
+            ),
+            (
+                "primary_model",
+                "neq",
+                json!("model-2"),
+                "primary_model was model-1 (rule: != model-2)",
+            ),
+            ("primary_model", "neq", json!("model-1"), ""),
+            (
+                "primary_model",
+                "contains",
+                json!("del-"),
+                "primary_model was model-1 (rule: contains del-)",
+            ),
+            (
+                "primary_model",
+                "matches",
+                json!("^model-\\d$"),
+                "primary_model was model-1 (rule: matches ^model-\\d$)",
+            ),
+            (
+                "harness",
+                "eq",
+                json!("claude-code"),
+                "harness was claude-code (rule: = claude-code)",
+            ),
+        ] {
+            let rule = json!({"kind": "trace_metric", "metric": metric, "op": op, "value": value, "repo_pattern": "acme/api$"});
+            let told = t.preview(&t.ann, rule.clone()).await;
+            let reasons: Vec<&str> = told.matches.iter().map(|m| m.reason.as_str()).collect();
+            let expected: Vec<&str> = Some(reason).filter(|r| !r.is_empty()).into_iter().collect();
+            assert_eq!(reasons, expected, "{}: {rule}", t.db);
+        }
+        let quiet = |metric: &str, op: &str, value: Value| json!({"kind": "trace_metric", "metric": metric, "op": op, "value": value, "repo_pattern": "web"});
+        for rule in [
+            quiet("cost_usd", "lt", json!(1)),
+            quiet("primary_model", "neq", json!("x")),
+        ] {
+            let told = t.preview(&t.ann, rule.clone()).await;
+            assert_eq!(
+                told.matched_count, 0,
+                "{}: unknown is no value: {rule}",
+                t.db
+            );
+        }
+        for (harness, count) in [("claude-code", 2), ("codex", 0)] {
+            let rule = json!({"kind": "trace_metric", "metric": "error_count", "op": "gte", "value": 0, "harness": harness});
+            assert_eq!(
+                t.preview(&t.ann, rule).await.matched_count,
+                count,
+                "{}",
+                t.db
+            );
+        }
+
+        let rule =
+            json!({"kind": "trace_metric", "metric": "tool_call_count", "op": "lt", "value": 2});
+        t.store
+            .create_signal_rule(&t.owner, custom("few-calls", rule))
+            .await
+            .unwrap();
+        t.upload(&t.ann, vec![], vec![t.call("m", 3, "Bash", ToolStatus::Ok)])
+            .await;
+        assert!(t.hits(&t.ann, "few-calls").await.is_empty(), "{}", t.db);
+        t.upload(
+            &t.ann,
+            vec![t.session("new", API, Visibility::Team)],
+            vec![t.call("new", 1, "Bash", ToolStatus::Ok)],
+        )
+        .await;
+        let hits = t.hits(&t.ann, "few-calls").await;
+        assert_eq!((hits.len(), &hits[0].event_uid), (1, &None), "{}", t.db);
+        assert_eq!(
+            hits[0].detail_json,
+            json!({"metric": "tool_call_count", "op": "lt", "threshold": 2, "actual": 1}),
+            "{}",
+            t.db
+        );
+        t.upload(
+            &t.ann,
+            vec![],
+            vec![t.call("new", 2, "Bash", ToolStatus::Ok)],
+        )
+        .await;
+        assert!(
+            t.hits(&t.ann, "few-calls").await.is_empty(),
+            "{}: it grew",
+            t.db
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_backfill_estimates_a_cost_before_it_asks_the_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let store = Arc::new(SqliteStore::open(&path).unwrap());
+    let t = Team::new("sqlite file", store).await;
+    let ses = t.session("p", API, Visibility::Team);
+    t.upload(&t.ann, vec![ses], vec![t.priced("p", 1, 1000)])
+        .await;
+    let costs = json!({"kind": "trace_metric", "metric": "cost_usd", "op": "gt", "value": 0});
+    assert_eq!(t.preview(&t.ann, costs.clone()).await.matched_count, 1);
+    // why: this is how a session looks that was stored before there were estimates
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE events SET cost_usd = NULL", [])
+        .unwrap();
+    assert_eq!(t.preview(&t.ann, costs.clone()).await.matched_count, 0);
+    let made = t.store.create_signal_rule(&t.owner, custom("costs", costs));
+    made.await.unwrap();
+    let done = t.backfill(&t.ann, BackfillRequest::default()).await;
+    assert_eq!(done, [1, 6, 1, 1]);
+    let hits = t.hits(&t.ann, "costs").await;
+    assert!(hits[0].reason.ends_with("(rule: > $0.00)"), "{hits:?}");
+}
+
+#[tokio::test]
+async fn a_rule_that_cannot_work_is_refused_with_the_reason() {
+    let t = &teams().await[0];
+    let long = "a".repeat(257);
+    for (rule, why) in [
+        (json!({"kind": "event_match"}), "at least one of"),
+        (
+            json!({"kind": "event_match", "event_kinds": [], "min_matches": 2}),
+            "at least one of",
+        ),
+        (
+            json!({"kind": "event_match", "event_kinds": ["tool_use"]}),
+            "unknown kind 'tool_use'",
+        ),
+        (
+            json!({"kind": "event_match", "tool_name": "("}),
+            "tool_name is not a valid",
+        ),
+        (
+            json!({"kind": "event_match", "tool_name": long}),
+            "tool_name must be",
+        ),
+        (
+            json!({"kind": "event_match", "tool_name": ""}),
+            "tool_name must be",
+        ),
+        (
+            json!({"kind": "event_match", "text_pattern": "a".repeat(1001)}),
+            "text_pattern must be",
+        ),
+        (
+            json!({"kind": "event_match", "text_pattern": "a{1000}{1000}{1000}"}),
+            "text_pattern is not a valid",
+        ),
+        (
+            json!({"kind": "event_match", "tool_status": "bad"}),
+            "unknown variant",
+        ),
+        (
+            json!({"kind": "event_match", "text_pattern": "x", "min_matches": 0}),
+            "min_matches",
+        ),
+        (
+            json!({"kind": "event_match", "text_pattern": "x", "min_matches": 1001}),
+            "min_matches",
+        ),
+        (
+            json!({"kind": "event_match", "text_pattern": "x", "typo": 1}),
+            "typo",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "cost_usd", "op": "gt"}),
+            "value",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "cost", "op": "gt", "value": 1}),
+            "unknown variant",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "cost_usd", "op": "gt", "value": "1"}),
+            "must be a number for cost_usd",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "cost_usd", "op": "gt", "value": true}),
+            "must be a number, or text",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "cost_usd", "op": "gt", "value": -1}),
+            "0 or more",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "cost_usd", "op": "contains", "value": 1}),
+            "op for cost_usd",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "harness", "op": "eq", "value": 1}),
+            "must be text for harness",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "harness", "op": "gt", "value": "x"}),
+            "op for harness",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "harness", "op": "eq", "value": ""}),
+            "1 to 256",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "harness", "op": "eq", "value": long}),
+            "1 to 256",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "harness", "op": "matches", "value": "["}),
+            "value is not a valid",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "cost_usd", "op": "gt", "value": 1, "repo_pattern": "["}),
+            "repo_pattern",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "cost_usd", "op": "gt", "value": 1, "harness": " "}),
+            "harness must have",
+        ),
+        (
+            json!({"kind": "trace_metric", "metric": "cost_usd", "op": "gt", "value": 1, "typo": 1}),
+            "typo",
+        ),
+    ] {
+        let made = t
+            .store
+            .create_signal_rule(&t.owner, custom("bad", rule.clone()))
+            .await;
+        let Err(StoreError::InvalidInput(said)) = made else {
+            panic!("{rule}: {made:?}");
+        };
+        assert!(said.contains(why), "{rule}: {said}");
+    }
+    let rule = json!({"kind": "event_match", "event_kinds": ["tool_call"], "text_pattern": "x"});
+    let made = t
+        .store
+        .create_signal_rule(&t.owner, custom("good", rule))
+        .await
+        .unwrap();
+    assert_eq!(
+        made.rule.rule_json,
+        json!({"kind": "event_match", "event_kinds": ["tool_call"], "text_pattern": "x", "min_matches": 1})
+    );
+    let rule = json!({"kind": "trace_metric", "metric": "harness", "op": "matches", "value": "^c", "repo_pattern": "acme"});
+    let made = t
+        .store
+        .create_signal_rule(&t.owner, custom("good-too", rule.clone()))
+        .await
+        .unwrap();
+    assert_eq!(made.rule.rule_json, rule);
+}
+
+fn sends_only(caller: &CallerContext) -> CallerContext {
+    CallerContext {
+        token_scope: Some(TokenScope::Ingest),
+        ..caller.clone()
+    }
+}
+
+#[tokio::test]
+async fn a_preview_reads_what_the_caller_may_read_and_stores_nothing() {
+    for mut t in teams().await {
+        t.register().await;
+        t.fill().await;
+        let rule = json!({"kind": "event_match", "text_pattern": "text 2"});
+        for (who, by, visible) in t.viewers() {
+            let before = t.audited("session.audit_read_private").await;
+            let told = t.preview(&by, rule.clone()).await;
+            let mut found: Vec<String> =
+                told.matches.iter().map(|m| m.session_uid.clone()).collect();
+            found.sort();
+            let expected: Vec<String> = visible.iter().map(|s| t.uid(s)).collect();
+            assert_eq!(found, expected, "{}: {who}", t.db);
+            assert_eq!(told.sessions_scanned, i64::try_from(visible.len()).unwrap());
+            let noted = t.audited("session.audit_read_private").await - before;
+            assert_eq!(noted, usize::from(visible.len() == 4), "{}: {who}", t.db);
+        }
+        let told = t.preview(&sends_only(&t.owner), rule.clone()).await;
+        assert_eq!(
+            told,
+            SignalPreview::default(),
+            "{}: an upload token read",
+            t.db
+        );
+        let one = SignalPreviewRequest {
+            rule_json: rule.clone(),
+            limit: Some(0),
+            ..SignalPreviewRequest::default()
+        };
+        let told = t.store.preview_signal(&t.ann, one).await.unwrap();
+        assert_eq!(told.sessions_scanned, 1, "{}", t.db);
+        let llm = SignalPreviewRequest {
+            mode: SignalMode::Llm,
+            rule_json: json!({"prompt": "x"}),
+            limit: None,
+        };
+        let refused = t.store.preview_signal(&t.ann, llm).await;
+        assert!(
+            matches!(refused, Err(StoreError::InvalidInput(_))),
+            "{}",
+            t.db
+        );
+        assert_eq!(
+            t.store.list_signal_rules(&t.owner).await.unwrap().len(),
+            5,
+            "{}",
+            t.db
+        );
+    }
+}
+
+fn proposal(name: &str) -> NewSignalProposal {
+    NewSignalProposal {
+        name: name.into(),
+        description: "made for a test".into(),
+        mode: SignalMode::Deterministic,
+        rule_json: json!({"kind": "retry_loop", "min_consecutive": 2}),
+        severity: Some("high".into()),
+        rationale: "Seen three times today.".into(),
+        sample_session_uids: Vec::new(),
+        proposed_by_source: ProposalSource::Mcp,
+    }
+}
+
+#[tokio::test]
+async fn a_proposal_becomes_a_rule_only_when_a_manager_approves_it() {
+    for mut t in teams().await {
+        t.register().await;
+        t.fill().await;
+        let samples = ["ann-private", "bob-private", "bob-team", "none", "bob-team"];
+        let new = NewSignalProposal {
+            sample_session_uids: samples.iter().map(|s| t.uid(s)).collect(),
+            ..proposal("two-in-a-row")
+        };
+        let made = t.store.propose_signal(&t.ann, new).await.unwrap();
+        assert!(made.proposal_id.starts_with("sigp_"));
+        assert_eq!(
+            (made.preview_matched_count, made.preview_scanned_count),
+            (3, 3),
+            "{}",
+            t.db
+        );
+        assert_eq!(
+            made.sample_session_uids,
+            [t.uid("ann-private"), t.uid("bob-team")],
+            "{}",
+            t.db
+        );
+        assert_eq!(
+            (made.status, made.proposed_by_source),
+            (ProposalStatus::Pending, ProposalSource::Mcp)
+        );
+        assert_eq!(made.proposed_by_actor, t.ann.actor_handle);
+        assert_eq!(made.created_signal_id, None);
+        assert_eq!(
+            t.store.list_signal_rules(&t.ann).await.unwrap().len(),
+            5,
+            "{}",
+            t.db
+        );
+
+        let pending = Some(ProposalStatus::Pending);
+        for (by, samples) in [
+            (&t.bob, vec!["bob-team"]),
+            (&t.owner, vec!["ann-private", "bob-team"]),
+            (&limited(&t.ann, &[API]), vec!["ann-private"]),
+        ] {
+            let seen = t
+                .store
+                .list_signal_proposals(by, pending, 50)
+                .await
+                .unwrap();
+            let expected: Vec<String> = samples.iter().map(|s| t.uid(s)).collect();
+            assert_eq!(seen[0].sample_session_uids, expected, "{}", t.db);
+        }
+        let other = Team::new(t.db, Arc::clone(&t.store)).await;
+        assert!(
+            t.store
+                .list_signal_proposals(&other.owner, None, 50)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let id = made.proposal_id.as_str();
+        let edits = ApproveSignalProposal::default;
+        let foreign = t
+            .store
+            .approve_signal_proposal(&other.owner, id, edits())
+            .await;
+        assert!(matches!(foreign, Err(StoreError::NotFound(_))), "{}", t.db);
+        for by in [&t.ann, &t.auditor, &limited(&t.owner, &[API])] {
+            let approved = t.store.approve_signal_proposal(by, id, edits()).await;
+            assert!(
+                matches!(approved, Err(StoreError::Forbidden(_))),
+                "{}",
+                t.db
+            );
+            let gone = t
+                .store
+                .dismiss_signal_proposal(by, id, DismissSignalProposal::default())
+                .await;
+            assert!(matches!(gone, Err(StoreError::Forbidden(_))), "{}", t.db);
+        }
+
+        let taken = ApproveSignalProposal {
+            name: Some("retry-loop".into()),
+            ..edits()
+        };
+        let refused = t.store.approve_signal_proposal(&t.owner, id, taken).await;
+        assert!(matches!(refused, Err(StoreError::Conflict(_))), "{}", t.db);
+        let bad = ApproveSignalProposal {
+            rule_json: Some(json!({"kind": "sleep"})),
+            ..edits()
+        };
+        let refused = t.store.approve_signal_proposal(&t.owner, id, bad).await;
+        assert!(
+            matches!(refused, Err(StoreError::InvalidInput(_))),
+            "{}",
+            t.db
+        );
+        let changed = ApproveSignalProposal {
+            name: Some("three-in-a-row".into()),
+            rule_json: Some(json!({"kind": "retry_loop", "min_consecutive": 3})),
+            severity: Some("info".into()),
+            review_note: Some("Two is too few".into()),
+            ..edits()
+        };
+        let done = t
+            .store
+            .approve_signal_proposal(&t.owner, id, changed)
+            .await
+            .unwrap();
+        assert_eq!(done.proposal.status, ProposalStatus::Approved, "{}", t.db);
+        assert_eq!(
+            done.proposal.created_signal_id.as_ref(),
+            Some(&done.signal.rule.signal_id)
+        );
+        assert_eq!(
+            done.proposal.reviewed_by_actor.as_ref(),
+            Some(&t.owner.actor_handle)
+        );
+        assert_eq!(done.proposal.review_note.as_deref(), Some("Two is too few"));
+        assert!(done.proposal.reviewed_at.is_some());
+        assert_eq!(
+            done.proposal.name, "two-in-a-row",
+            "{}: what was asked for stays",
+            t.db
+        );
+        let rule = done.signal.rule;
+        assert_eq!(
+            (rule.name.as_str(), rule.severity.as_str(), rule.enabled),
+            ("three-in-a-row", "info", true)
+        );
+        assert_eq!(rule.rule_json["min_consecutive"], 3);
+        let again = t.store.approve_signal_proposal(&t.owner, id, edits()).await;
+        assert!(matches!(again, Err(StoreError::Conflict(_))), "{}", t.db);
+        let again = t
+            .store
+            .dismiss_signal_proposal(&t.owner, id, DismissSignalProposal::default())
+            .await;
+        assert!(matches!(again, Err(StoreError::Conflict(_))), "{}", t.db);
+        assert_eq!(
+            t.store.list_signal_rules(&t.ann).await.unwrap().len(),
+            6,
+            "{}",
+            t.db
+        );
+
+        let made = t
+            .store
+            .propose_signal(&t.bob, proposal("two-in-a-row"))
+            .await
+            .unwrap();
+        let why = DismissSignalProposal {
+            review_note: Some("We have three-in-a-row".into()),
+        };
+        let gone = t
+            .store
+            .dismiss_signal_proposal(&t.owner, &made.proposal_id, why)
+            .await
+            .unwrap();
+        assert_eq!(
+            (gone.status, gone.created_signal_id),
+            (ProposalStatus::Dismissed, None),
+            "{}",
+            t.db
+        );
+        for (status, count) in [
+            (pending, 0),
+            (Some(ProposalStatus::Approved), 1),
+            (Some(ProposalStatus::Dismissed), 1),
+            (None, 2),
+        ] {
+            let seen = t
+                .store
+                .list_signal_proposals(&t.ann, status, 50)
+                .await
+                .unwrap();
+            assert_eq!(seen.len(), count, "{}: {status:?}", t.db);
+        }
+        let newest = t
+            .store
+            .list_signal_proposals(&t.ann, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(newest[0].proposal_id, made.proposal_id, "{}", t.db);
+        for (action, count) in [
+            ("signal_proposal.create", 2),
+            ("signal_proposal.approve", 1),
+            ("signal_proposal.dismiss", 1),
+            ("signal.create", 1),
+        ] {
+            assert_eq!(t.audited(action).await, count, "{}: {action}", t.db);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_proposal_is_checked_before_it_waits_for_somebody() {
+    for t in teams().await {
+        let bad = |change: &dyn Fn(&mut NewSignalProposal)| {
+            let mut new = proposal("fine");
+            change(&mut new);
+            new
+        };
+        for new in [
+            bad(&|p| p.name = "Not A Name".into()),
+            bad(&|p| p.rationale = "  ".into()),
+            bad(&|p| p.rationale = "x".repeat(1001)),
+            bad(&|p| p.severity = Some("urgent".into())),
+            bad(&|p| p.rule_json = json!({"kind": "event_match"})),
+            bad(&|p| p.sample_session_uids = (0..11).map(|n| n.to_string()).collect()),
+        ] {
+            let made = t.store.propose_signal(&t.ann, new.clone()).await;
+            assert!(
+                matches!(made, Err(StoreError::InvalidInput(_))),
+                "{}: {new:?} {made:?}",
+                t.db
+            );
+        }
+        let secret = format!("the key is {}{}", "github_pat_", "a1B2".repeat(9));
+        let made = t
+            .store
+            .propose_signal(&t.ann, bad(&|p| p.rationale.clone_from(&secret)))
+            .await;
+        assert!(
+            matches!(made, Err(StoreError::RedactionCanaryRejected(_))),
+            "{}: {made:?}",
+            t.db
+        );
+        let made = t.store.propose_signal(&t.ann, proposal("retry-loop")).await;
+        assert!(
+            matches!(made, Err(StoreError::Conflict(_))),
+            "{}: a rule has the name",
+            t.db
+        );
+
+        let by_upload = t
+            .store
+            .propose_signal(&sends_only(&t.ann), proposal("p0"))
+            .await
+            .unwrap();
+        assert_eq!(by_upload.preview_scanned_count, 0, "{}", t.db);
+        let llm = bad(&|p| {
+            p.mode = SignalMode::Llm;
+            p.rule_json = json!({"prompt": "Was it polite?"});
+            p.name = "polite".into();
+        });
+        let llm = t.store.propose_signal(&t.ann, llm).await.unwrap();
+        let on = ApproveSignalProposal {
+            enabled: Some(true),
+            ..ApproveSignalProposal::default()
+        };
+        let done = t
+            .store
+            .approve_signal_proposal(&t.owner, &llm.proposal_id, on)
+            .await
+            .unwrap();
+        assert!(!done.signal.rule.enabled, "{}: nothing runs it yet", t.db);
+
+        for n in 1..49 {
+            t.store
+                .propose_signal(&t.ann, proposal(&format!("p{n}")))
+                .await
+                .unwrap();
+        }
+        let twice = t.store.propose_signal(&t.bob, proposal("p7")).await;
+        assert!(
+            matches!(&twice, Err(StoreError::Conflict(why)) if why.contains("sigp_")),
+            "{}: {twice:?}",
+            t.db
+        );
+        // why: at 49 of 50, only one of two that arrive together may still get in
+        let (x, y) = tokio::join!(
+            t.store.propose_signal(&t.ann, proposal("last-x")),
+            t.store.propose_signal(&t.bob, proposal("last-y")),
+        );
+        assert_eq!(
+            [x.is_ok(), y.is_ok()].iter().filter(|ok| **ok).count(),
+            1,
+            "{}: {x:?} {y:?}",
+            t.db
+        );
+        let full = t.store.propose_signal(&t.ann, proposal("one-more")).await;
+        assert!(
+            matches!(&full, Err(StoreError::Conflict(why)) if why.contains("dismiss")),
+            "{}: {full:?}",
+            t.db
+        );
+        let id = by_upload.proposal_id.as_str();
+        let none = DismissSignalProposal::default;
+        let (x, y) = tokio::join!(
+            t.store
+                .approve_signal_proposal(&t.owner, id, ApproveSignalProposal::default()),
+            t.store.dismiss_signal_proposal(&t.owner, id, none()),
+        );
+        assert_ne!(x.is_ok(), y.is_ok(), "{}: {x:?} {y:?}", t.db);
+        let rules = t.store.list_signal_rules(&t.owner).await.unwrap();
+        assert_eq!(
+            rules.iter().any(|r| r.rule.name == "p0"),
+            x.is_ok(),
+            "{}",
+            t.db
+        );
+        t.store
+            .propose_signal(&t.ann, proposal("one-more"))
+            .await
+            .unwrap();
+    }
+}
+
+const TO_VERSION_1_1_1: &str = "
+DROP TABLE signal_proposals;
+UPDATE signal_rules SET severity = 'info' WHERE name = 'secret-in-prompt';
+";
+
+async fn check_upgraded_from_1_1_1(t: &Team, others: &[(&Team, &str)]) {
+    for (team, severity) in std::iter::once(&(t, "high")).chain(others) {
+        let rules = t.store.list_signal_rules(&team.owner).await.unwrap();
+        let rule = rules.iter().find(|r| r.rule.name == "secret-in-prompt");
+        assert_eq!(rule.unwrap().rule.severity, *severity, "{}", t.db);
+    }
+    let made = t
+        .store
+        .propose_signal(&t.ann, proposal("after-upgrade"))
+        .await;
+    made.unwrap();
+}
+
+async fn touches_the_rule(team: &Team) {
+    let same = SignalRulePatch {
+        description: Some("ours".into()),
+        ..SignalRulePatch::default()
+    };
+    let changed = team
+        .store
+        .update_signal_rule(&team.owner, "secret-in-prompt", same);
+    changed.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_archive_of_version_1_1_1_rates_hidden_secrets_high_unless_somebody_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let open = || Arc::new(SqliteStore::open(&path).unwrap());
+    let mut t = Team::new("sqlite file", open()).await;
+    let edited = Team::new("sqlite file", Arc::clone(&t.store)).await;
+    touches_the_rule(&edited).await;
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("{TO_VERSION_1_1_1} PRAGMA user_version = 8;"))
+        .unwrap();
+    t.store = open();
+    check_upgraded_from_1_1_1(&t, &[(&edited, "info")]).await;
+    let info = SignalRulePatch {
+        severity: Some("info".into()),
+        ..SignalRulePatch::default()
+    };
+    t.store
+        .update_signal_rule(&t.owner, "secret-in-prompt", info)
+        .await
+        .unwrap();
+    t.store = open();
+    let rules = t.store.list_signal_rules(&t.owner).await.unwrap();
+    assert_eq!(rules[2].rule.severity, "info", "a start undid a change");
+}
+
+#[tokio::test]
+async fn a_postgres_archive_of_version_1_1_1_rates_hidden_secrets_high_unless_somebody_chose() {
+    let Ok(shared) = std::env::var("TAPEKEEP_TEST_POSTGRES_URL") else {
+        eprintln!("NOT CHECKED on PostgreSQL: TAPEKEEP_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let run = async |url: &str, sql: &[&str]| {
+        let (db, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        for sql in sql {
+            db.batch_execute(sql).await.unwrap();
+        }
+    };
+    let make = [
+        "DROP DATABASE IF EXISTS upgrade_v12_test",
+        "CREATE DATABASE upgrade_v12_test",
+    ];
+    run(&shared, &make).await;
+    let url = shared.replace("/postgres", "/upgrade_v12_test");
+    assert_ne!(url, shared, "the address must end in /postgres");
+    let open = async || Arc::new(PostgresStore::connect(&url).await.unwrap());
+    let mut t = Team::new("postgres", open().await).await;
+    let edited = Team::new("postgres", Arc::clone(&t.store)).await;
+    touches_the_rule(&edited).await;
+    let version = "DELETE FROM tapekeep_schema_migrations WHERE version >= 12";
+    run(&url, &[TO_VERSION_1_1_1, version]).await;
+    let (first, second) = tokio::join!(open(), open());
+    t.store = second;
+    drop(first);
+    check_upgraded_from_1_1_1(&t, &[(&edited, "info")]).await;
 }
 
 #[tokio::test]

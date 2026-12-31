@@ -106,11 +106,12 @@ pub(crate) async fn part(
     };
     for ses in &sessions {
         let (uid, team) = (ses.text(0), ses.text(1));
-        for rule in &plan.rules {
-            done.hits_added += count(add_hits(db, &team, &uid, rule).await?);
-        }
+        // why: a rule about the cost of a session needs the estimate first
         if plan.has_costs && estimate_costs(db, &uid, &ses.text(2)).await? {
             done.costs_estimated += 1;
+        }
+        for rule in &plan.rules {
+            done.hits_added += count(add_hits(db, &team, &uid, rule).await?);
         }
     }
     Ok(done)

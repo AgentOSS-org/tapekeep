@@ -5,10 +5,11 @@ use chrono::Utc;
 use tapekeep_redact::server_canary_scan;
 use tapekeep_schema::collectors::CollectorsStatus;
 use tapekeep_schema::observability::{
-    BackfillRequest, BackfillResult, DatasetItem, DatasetSummary, EvalCompareResponse,
-    EvalRunDetail, EvalRunSummary, MAX_SQL_ROWS, NewDataset, NewDatasetItem, NewEvalRun, NewScore,
-    NewSignalRule, ScoreRecord, SignalHit, SignalRulePatch, SignalRuleWithStats, SignalTestResult,
-    SqlQueryResponse,
+    ApproveSignalProposal, ApprovedSignalProposal, BackfillRequest, BackfillResult, DatasetItem,
+    DatasetSummary, DismissSignalProposal, EvalCompareResponse, EvalRunDetail, EvalRunSummary,
+    MAX_SQL_ROWS, NewDataset, NewDatasetItem, NewEvalRun, NewScore, NewSignalProposal,
+    NewSignalRule, ProposalStatus, ScoreRecord, SignalHit, SignalPreview, SignalPreviewRequest,
+    SignalProposal, SignalRulePatch, SignalRuleWithStats, SignalTestResult, SqlQueryResponse,
 };
 use tokio::sync::Semaphore;
 
@@ -17,10 +18,11 @@ use crate::live::{LiveEvents, LiveFeed, SessionOwner};
 use crate::sql_guard::{self, CheckedQuery};
 use crate::{
     CallerContext, NewHeartbeat, SessionSummary, StoreError, Visibility, backfill, collectors,
-    datasets, scores, signals,
+    datasets, proposals, scores, signals,
 };
 
 const MAX_SQL_AT_ONCE: usize = 3;
+const MAX_PREVIEWS_AT_ONCE: usize = 3;
 
 // why: SQLite has no BIGINT or BOOLEAN of its own, but both names are fine there, so both databases share these tables
 pub(crate) const TABLES_DDL: &str = "
@@ -140,6 +142,38 @@ CREATE TABLE IF NOT EXISTS collector_heartbeats (
     last_upload_at     TEXT,
     PRIMARY KEY (team_id, actor_handle, client_id)
 );
+
+CREATE TABLE IF NOT EXISTS signal_proposals (
+    proposal_id            TEXT PRIMARY KEY,
+    team_id                TEXT NOT NULL REFERENCES teams(team_id),
+    name                   TEXT NOT NULL,
+    description            TEXT NOT NULL,
+    mode                   TEXT NOT NULL CHECK (mode IN ('deterministic','llm')),
+    rule_json              TEXT NOT NULL,
+    severity               TEXT NOT NULL CHECK (severity IN ('high','medium','info')),
+    rationale              TEXT NOT NULL,
+    sample_sessions_json   TEXT NOT NULL,
+    preview_matched_count  BIGINT NOT NULL,
+    preview_scanned_count  BIGINT NOT NULL,
+    proposed_by_actor      TEXT NOT NULL,
+    proposed_by_source     TEXT NOT NULL CHECK (proposed_by_source IN ('mcp','cli','api')),
+    status                 TEXT NOT NULL CHECK (status IN ('pending','approved','dismissed')),
+    reviewed_by_actor      TEXT,
+    review_note            TEXT,
+    created_signal_id      TEXT,
+    created_at             TEXT NOT NULL,
+    reviewed_at            TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_signal_proposals_pending
+    ON signal_proposals(team_id, name) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_signal_proposals_newest
+    ON signal_proposals(team_id, status, created_at);
+";
+
+// why: hits of this rule are leaked keys. A row whose two times differ was changed by somebody, and stays as it is
+pub(crate) const RAISE_SECRET_SEVERITY_SQL: &str = "
+UPDATE signal_rules SET severity = 'high'
+WHERE name = 'secret-in-prompt' AND is_builtin AND severity = 'info' AND updated_at = created_at;
 ";
 
 #[derive(Debug, Clone, Default)]
@@ -200,11 +234,40 @@ pub trait ObservabilityStore: Send + Sync {
         caller: &CallerContext,
         id_or_name: &str,
     ) -> Result<SignalTestResult, StoreError>;
+    async fn preview_signal(
+        &self,
+        caller: &CallerContext,
+        asked: SignalPreviewRequest,
+    ) -> Result<SignalPreview, StoreError>;
     async fn backfill_signals(
         &self,
         caller: &CallerContext,
         asked: BackfillRequest,
     ) -> Result<BackfillResult, StoreError>;
+
+    async fn propose_signal(
+        &self,
+        caller: &CallerContext,
+        proposal: NewSignalProposal,
+    ) -> Result<SignalProposal, StoreError>;
+    async fn list_signal_proposals(
+        &self,
+        caller: &CallerContext,
+        status: Option<ProposalStatus>,
+        limit: u32,
+    ) -> Result<Vec<SignalProposal>, StoreError>;
+    async fn approve_signal_proposal(
+        &self,
+        caller: &CallerContext,
+        proposal_id: &str,
+        edits: ApproveSignalProposal,
+    ) -> Result<ApprovedSignalProposal, StoreError>;
+    async fn dismiss_signal_proposal(
+        &self,
+        caller: &CallerContext,
+        proposal_id: &str,
+        why: DismissSignalProposal,
+    ) -> Result<SignalProposal, StoreError>;
 
     async fn note_heartbeat(
         &self,
@@ -281,6 +344,7 @@ pub(crate) struct Observer {
     pub(crate) feed: LiveFeed,
     pub(crate) sql_slots: Arc<Semaphore>,
     pub(crate) backfill_slot: Arc<Semaphore>,
+    pub(crate) preview_slots: Arc<Semaphore>,
 }
 
 impl Default for Observer {
@@ -289,6 +353,7 @@ impl Default for Observer {
             feed: LiveFeed::default(),
             sql_slots: Arc::new(Semaphore::new(MAX_SQL_AT_ONCE)),
             backfill_slot: Arc::new(Semaphore::new(1)),
+            preview_slots: Arc::new(Semaphore::new(MAX_PREVIEWS_AT_ONCE)),
         }
     }
 }
@@ -443,6 +508,82 @@ impl<B: Backend> ObservabilityStore for B {
     ) -> Result<SignalTestResult, StoreError> {
         let id = id_or_name.to_string();
         look!(self, caller, |db, who| signals::dry_run(db, who, &id))
+    }
+
+    async fn preview_signal(
+        &self,
+        caller: &CallerContext,
+        asked: SignalPreviewRequest,
+    ) -> Result<SignalPreview, StoreError> {
+        let rule = asked.rule_json.clone();
+        // why: a preview can read all text of 200 sessions, and uploads and other readers must go on meanwhile
+        let slot = self.observer().preview_slots.acquire().await;
+        let (preview, reads_private) =
+            look!(self, caller, |db, who| signals::preview(db, who, &asked))?;
+        drop(slot);
+        if reads_private {
+            let detail = serde_json::json!({
+                "read": "preview",
+                "rule_json": short(&rule.to_string(), 1000),
+                "matched": preview.matched_count,
+            });
+            change!(self, caller, |db, who| audit(
+                db,
+                who,
+                "session.audit_read_private",
+                ("signal", "preview"),
+                &detail,
+            ))?;
+        }
+        Ok(preview)
+    }
+
+    async fn propose_signal(
+        &self,
+        caller: &CallerContext,
+        proposal: NewSignalProposal,
+    ) -> Result<SignalProposal, StoreError> {
+        let slot = self.observer().preview_slots.acquire().await;
+        let ready = look!(self, caller, |db, who| proposals::prepare(
+            db, who, proposal
+        ))?;
+        drop(slot);
+        change!(self, caller, |db, who| proposals::create(db, who, ready))
+    }
+
+    async fn list_signal_proposals(
+        &self,
+        caller: &CallerContext,
+        status: Option<ProposalStatus>,
+        limit: u32,
+    ) -> Result<Vec<SignalProposal>, StoreError> {
+        look!(self, caller, |db, who| proposals::list(
+            db, who, status, limit
+        ))
+    }
+
+    async fn approve_signal_proposal(
+        &self,
+        caller: &CallerContext,
+        proposal_id: &str,
+        edits: ApproveSignalProposal,
+    ) -> Result<ApprovedSignalProposal, StoreError> {
+        let id = proposal_id.to_string();
+        change!(self, caller, |db, who| proposals::approve(
+            db, who, &id, edits
+        ))
+    }
+
+    async fn dismiss_signal_proposal(
+        &self,
+        caller: &CallerContext,
+        proposal_id: &str,
+        why: DismissSignalProposal,
+    ) -> Result<SignalProposal, StoreError> {
+        let id = proposal_id.to_string();
+        change!(self, caller, |db, who| proposals::dismiss(
+            db, who, &id, why
+        ))
     }
 
     async fn backfill_signals(
@@ -810,7 +951,7 @@ pub(crate) async fn add_measures(
     Ok(())
 }
 
-fn wall_millis(started: &str, ended: &str) -> Option<i64> {
+pub(crate) fn wall_millis(started: &str, ended: &str) -> Option<i64> {
     let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
     let millis = (at(ended)? - at(started)?).num_milliseconds();
     Some(millis.max(0))
