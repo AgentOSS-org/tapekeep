@@ -338,6 +338,7 @@ impl JsonLines {
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             });
         }

@@ -462,6 +462,7 @@ async fn e2e_spool_redaction_idempotent_ingest_mcp_export_and_conform_traces() {
             duration_ms: None,
             ttft_ms: None,
             cost_usd: None,
+            cost_estimated: None,
             span_kind: None,
         }],
     };

@@ -101,6 +101,8 @@ fn view_sql(view: &str, who: &Who, fence: Fence) -> String {
                         END AS cache_hit_ratio,
                         (SELECT {cost} FROM {m}events e WHERE e.session_uid = s.session_uid)
                           AS cost_usd,
+                        (SELECT {estimated} FROM {m}events e WHERE e.session_uid = s.session_uid)
+                          AS cost_estimated,
                         {lasted} AS duration_ms,
                         (SELECT CAST(COALESCE(SUM(e.redaction_count), 0) AS BIGINT)
                          FROM {m}events e WHERE e.session_uid = s.session_uid) AS redaction_count
@@ -108,6 +110,11 @@ fn view_sql(view: &str, who: &Who, fence: Fence) -> String {
                 started = time("s.started_at"),
                 cached = decimal("s.cache_read_tokens"),
                 cost = decimal("SUM(e.cost_usd)"),
+                estimated = if on_postgres {
+                    "COALESCE(BOOL_OR(e.cost_estimated AND e.cost_usd IS NOT NULL), FALSE)"
+                } else {
+                    "COALESCE(MAX(e.cost_estimated AND e.cost_usd IS NOT NULL), 0)"
+                },
             )
         }
         "v_spans" => {
@@ -142,7 +149,7 @@ fn view_sql(view: &str, who: &Who, fence: Fence) -> String {
                         e.role, e.model, tc.tool_name, tc.status AS tool_status,
                         {occurred} AS occurred_at,
                         COALESCE(e.duration_ms, tc.duration_ms) AS duration_ms, e.ttft_ms,
-                        {cost} AS cost_usd, u.input_tokens, u.output_tokens,
+                        {cost} AS cost_usd, e.cost_estimated, u.input_tokens, u.output_tokens,
                         u.cache_read_tokens, e.redaction_count
                  {from}",
                 occurred = time("e.occurred_at"),

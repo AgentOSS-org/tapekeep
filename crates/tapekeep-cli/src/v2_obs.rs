@@ -5,14 +5,19 @@ mod runner;
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
 use reqwest::{Client, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tapekeep_schema::observability::{
+    BackfillRequest, BackfillResult, DEFAULT_BACKFILL_SESSIONS, MAX_BACKFILL_SESSIONS,
+};
 use tapekeep_schema::{E_AUTH_REQUIRED, E_INVALID_INPUT, PROTOCOL_HEADER, PROTOCOL_VERSION};
 use url::Url;
 
+use crate::first_run::grouped;
 use crate::tables::{clean, pad, width};
 use crate::{
     CliError, ClientConfig, check_http_response, load_redactor_with_mode, map_anyhow_error,
@@ -20,6 +25,8 @@ use crate::{
 };
 
 type Result<T> = std::result::Result<T, CliError>;
+
+const BACKFILL_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
@@ -31,7 +38,7 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = 200)]
         limit: u32,
     },
-    /// Inspect signal rules, recent hits and dry-run matches
+    /// Inspect signal rules and hits, or evaluate past sessions
     Signals {
         #[command(subcommand)]
         action: Option<Signals>,
@@ -72,6 +79,19 @@ pub(crate) enum Signals {
     },
     /// Test a rule without recording hits
     Test { id_or_name: String },
+    /// Evaluate past sessions with your rules and estimate their missing costs
+    Backfill {
+        /// Evaluate only this rule, which must be turned on
+        #[arg(long, value_name = "ID_OR_NAME")]
+        rule: Option<String>,
+        /// Evaluate at most this many of the newest sessions
+        #[arg(long, default_value_t = DEFAULT_BACKFILL_SESSIONS,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_BACKFILL_SESSIONS)))]
+        limit: u32,
+        /// Leave sessions without a reported cost as they are
+        #[arg(long)]
+        no_costs: bool,
+    },
 }
 
 #[derive(Args, Serialize)]
@@ -147,6 +167,28 @@ pub(crate) struct Run {
     /// Wall time allowed for each case
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_secs: u64,
+}
+
+fn backfilled(done: &BackfillResult, with_costs: bool) -> String {
+    let count = |n: i64, what: &str| {
+        let s = if n == 1 { "" } else { "s" };
+        format!("{} {what}{s}", grouped(&n.to_string()))
+    };
+    let costs = if with_costs {
+        format!(
+            ", {} estimated (API list prices as of {})",
+            count(done.costs_estimated, "trace cost"),
+            clean(&done.prices_as_of),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Scanned {} across {}: {}{costs}.",
+        count(done.sessions_scanned, "trace"),
+        count(done.rules_evaluated, "rule"),
+        count(done.hits_added, "new signal hit"),
+    )
 }
 
 fn finite(value: &str) -> std::result::Result<f64, &'static str> {
@@ -419,6 +461,28 @@ impl Api {
                         body["sessions_scanned"]
                     );
                     self.show(&body["matches"], &["session_uid", "title", "reason"]);
+                }
+            }
+            Signals::Backfill {
+                rule,
+                limit,
+                no_costs,
+            } => {
+                let backfill = self
+                    .http
+                    .post(self.url(&["signals", "backfill"])?)
+                    .timeout(BACKFILL_LIMIT)
+                    .json(&BackfillRequest {
+                        rule_id: rule,
+                        limit: Some(limit.into()),
+                        include_costs: Some(!no_costs),
+                    });
+                let body = self.read(backfill).await?;
+                if self.json {
+                    println!("{body:#}");
+                } else {
+                    let done = serde_json::from_value(body).map_err(map_anyhow_error)?;
+                    println!("{}", backfilled(&done, !no_costs));
                 }
             }
         }

@@ -9,6 +9,8 @@ save both credentials with `tapekeep login` or provide them in CI.
 | --- | --- |
 | Query SQL, inspect signals, dry-run a rule, list datasets or items, compare runs | Read, MCP read, export, admin |
 | Record a score, create a dataset, promote a trace, submit a run | Ingest, admin |
+| Backfill signals and costs, see who is recording | Read, MCP read, export, admin |
+| Report that a collector is recording | Ingest, admin |
 
 `--token` or `TAPEKEEP_TOKEN` overrides the saved credentials. An eval run
 needs both permissions. Use `--read-token` or `TAPEKEEP_READ_TOKEN` for
@@ -41,6 +43,7 @@ tapekeep signals
 tapekeep signals hits --signal retry-loop --limit 20
 tapekeep signals hits --session ses_abc --json
 tapekeep signals test latency-spike
+tapekeep signals backfill
 tapekeep score ses_abc --name correctness --value 1 --label pass
 tapekeep score ses_abc --span evt_xyz --name relevance --label miss --comment 'Wrong account'
 ```
@@ -50,6 +53,64 @@ tapekeep score ses_abc --span evt_xyz --name relevance --label miss --comment 'W
 accepts a rule ID or name and scans up to 200 visible sessions without
 saving hits. Scores created with the CLI use source `human`. Omit `--span`
 to score the session.
+
+### Evaluate the sessions you already have
+
+New rules look at each session as it arrives. To evaluate older sessions,
+run a backfill. It also estimates the cost of sessions whose tool reported
+none.
+
+```sh
+tapekeep signals backfill
+tapekeep signals backfill --rule retry-loop --limit 500 --no-costs
+```
+
+A backfill covers the newest sessions that you may see: 2,000 by default,
+5,000 at most. It runs every deterministic rule that is turned on, or the
+one you name. Running it again adds nothing twice, and hits that exist stay.
+The archive runs one backfill at a time and answers `409` to a second one.
+The same operation is `POST /v1/signals/backfill`:
+
+```json
+{ "rule_id": "retry-loop", "limit": 500, "include_costs": false }
+```
+
+The answer counts the sessions scanned, the rules evaluated, the hits added
+and the traces that got an estimate, and `prices_as_of` gives the date of
+the price list.
+
+## Estimated costs
+
+When a coding tool logs tokens but no cost, the archive estimates the cost
+from the API list prices built into this version. `cost_estimated` is true
+for such a cost in sessions, spans, `v_traces` and `v_spans`. A trace is
+marked as soon as one of its spans is an estimate. In SQL the column holds
+0 or 1 on SQLite, and a boolean on PostgreSQL.
+
+A reported cost always replaces an estimate. The cost stays null if the
+model has no known price, or if the log hides what a price depends on, such
+as a special service tier. An estimate says what the same tokens cost over
+the API. With a subscription you may pay something else.
+
+## See who is recording
+
+`tapekeep watch` tells the archive once a minute that it records, and once
+more when it stops. It sends the ID of the collector, its version and the
+word `active` or `stopped`. An older archive ignores this. Every upload
+counts as a sign of life too.
+
+`GET /v1/collectors/status` lists the people in your team with one state
+each:
+
+| State | Meaning |
+| --- | --- |
+| `recording` | A collector was heard from in the last 180 seconds |
+| `stopped` | The last collector to report said that it stopped |
+| `offline` | The collectors went silent without saying that they stopped |
+| `never` | No collector has reported, and you can see no session of this person |
+
+A token limited to some repositories sees only the people with sessions in
+them.
 
 ## Build a dataset
 

@@ -298,8 +298,8 @@ pub fn send_feedback_tool_definition() -> Value {
 }
 
 const QUERY_SQL_DESCRIPTION: &str = "Run one read-only SQL query over the archived sessions that you may read. Stops after 5 seconds and 1000 rows. Times are UTC text like 2026-12-22T09:30:00Z, so compare them with text. The views: \
-v_traces(trace_uid, harness, actor_handle, repo_slug, git_branch, primary_model, title, started_at, event_count, error_count, input_tokens, output_tokens, cache_read_tokens, cache_hit_ratio, cost_usd, duration_ms, redaction_count); \
-v_spans(span_uid, trace_uid, parent_span_uid, seq_num, event_kind, span_kind, role, model, tool_name, tool_status, occurred_at, duration_ms, ttft_ms, cost_usd, input_tokens, output_tokens, cache_read_tokens, redaction_count); \
+v_traces(trace_uid, harness, actor_handle, repo_slug, git_branch, primary_model, title, started_at, event_count, error_count, input_tokens, output_tokens, cache_read_tokens, cache_hit_ratio, cost_usd, cost_estimated, duration_ms, redaction_count); \
+v_spans(span_uid, trace_uid, parent_span_uid, seq_num, event_kind, span_kind, role, model, tool_name, tool_status, occurred_at, duration_ms, ttft_ms, cost_usd, cost_estimated, input_tokens, output_tokens, cache_read_tokens, redaction_count); \
 v_scores(score_uid, trace_uid, span_uid, name, value_num, label, source, comment, actor_handle, created_at); \
 v_signals(signal_id, name, description, mode, severity, enabled, created_at); \
 v_signal_hits(hit_uid, signal_id, signal_name, trace_uid, span_uid, severity, reason, created_at); \

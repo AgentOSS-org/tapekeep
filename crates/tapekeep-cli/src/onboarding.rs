@@ -577,7 +577,7 @@ _tapekeep() {
     'failures:List top recurring tool failures'
     'stats:Show archive statistics'
     'sql:Query archive views with read-only SQL'
-    'signals:Inspect signal rules and matches'
+    'signals:Inspect signal rules and hits, or evaluate past sessions'
     'score:Record a session or span score'
     'dataset:Manage evaluation datasets'
     'eval:Run or compare evaluations'

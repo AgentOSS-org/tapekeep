@@ -96,6 +96,7 @@ const BANNED_TYPES: &[&str] = &[
 // why: a table expression with one of these names could reach the real table once its scope has ended
 pub(crate) const REAL_TABLES: &[&str] = &[
     "audit_log",
+    "collector_heartbeats",
     "dataset_items",
     "datasets",
     "eval_results",

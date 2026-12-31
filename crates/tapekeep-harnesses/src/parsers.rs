@@ -256,6 +256,7 @@ pub fn parse_claude_code_line(
         duration_ms: None,
         ttft_ms: None,
         cost_usd: None,
+        cost_estimated: None,
         span_kind: None,
     });
     Some(frag)
@@ -857,6 +858,7 @@ pub fn parse_codex_line(
         duration_ms: None,
         ttft_ms: None,
         cost_usd: None,
+        cost_estimated: None,
         span_kind: None,
     });
     Some(frag)
@@ -1065,6 +1067,7 @@ pub fn parse_pi_line(
             duration_ms: None,
             ttft_ms: None,
             cost_usd: None,
+            cost_estimated: None,
             span_kind: None,
         });
         return Some(frag);
@@ -1194,6 +1197,7 @@ pub fn parse_pi_line(
             duration_ms: None,
             ttft_ms: None,
             cost_usd: None,
+            cost_estimated: None,
             span_kind: None,
         });
     }

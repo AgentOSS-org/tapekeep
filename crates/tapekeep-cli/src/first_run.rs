@@ -7,13 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Local, Utc};
 use tapekeep_harnesses::{DiscoveredSource, harness_display_name};
+use tapekeep_schema::prices::PRICES_AS_OF;
 use tapekeep_schema::{BatchEnvelope, HarnessKind, PROTOCOL_HEADER, PROTOCOL_VERSION};
 use tapekeep_spool::QueueStatus;
 
 use crate::audit::{Expiry, Requests};
 use crate::background::Recorder;
 use crate::collect::{Collected, Progress, missing_from_archive, still_being_written};
-use crate::prices::PRICES_AS_OF;
 use crate::{Client, open};
 
 const A_TURN: Duration = Duration::from_millis(125);
@@ -488,7 +488,7 @@ pub(crate) fn number(n: usize) -> String {
     grouped(&n.to_string())
 }
 
-fn grouped(digits: &str) -> String {
+pub(crate) fn grouped(digits: &str) -> String {
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {

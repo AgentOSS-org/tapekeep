@@ -3,17 +3,22 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use tapekeep_redact::server_canary_scan;
+use tapekeep_schema::collectors::CollectorsStatus;
 use tapekeep_schema::observability::{
-    DatasetItem, DatasetSummary, EvalCompareResponse, EvalRunDetail, EvalRunSummary, MAX_SQL_ROWS,
-    NewDataset, NewDatasetItem, NewEvalRun, NewScore, NewSignalRule, ScoreRecord, SignalHit,
-    SignalRulePatch, SignalRuleWithStats, SignalTestResult, SqlQueryResponse,
+    BackfillRequest, BackfillResult, DatasetItem, DatasetSummary, EvalCompareResponse,
+    EvalRunDetail, EvalRunSummary, MAX_SQL_ROWS, NewDataset, NewDatasetItem, NewEvalRun, NewScore,
+    NewSignalRule, ScoreRecord, SignalHit, SignalRulePatch, SignalRuleWithStats, SignalTestResult,
+    SqlQueryResponse,
 };
 use tokio::sync::Semaphore;
 
 use crate::db::{Db, Row, Work, args, caller_args, one_row};
 use crate::live::{LiveEvents, LiveFeed, SessionOwner};
 use crate::sql_guard::{self, CheckedQuery};
-use crate::{CallerContext, SessionSummary, StoreError, Visibility, datasets, scores, signals};
+use crate::{
+    CallerContext, NewHeartbeat, SessionSummary, StoreError, Visibility, backfill, collectors,
+    datasets, scores, signals,
+};
 
 const MAX_SQL_AT_ONCE: usize = 3;
 
@@ -124,6 +129,17 @@ CREATE TABLE IF NOT EXISTS eval_results (
     error_text   TEXT,
     PRIMARY KEY (run_uid, item_uid)
 );
+
+CREATE TABLE IF NOT EXISTS collector_heartbeats (
+    team_id            TEXT NOT NULL REFERENCES teams(team_id),
+    actor_handle       TEXT NOT NULL,
+    client_id          TEXT NOT NULL,
+    status             TEXT NOT NULL CHECK (status IN ('active','stopped')),
+    collector_version  TEXT,
+    last_seen_at       TEXT NOT NULL,
+    last_upload_at     TEXT,
+    PRIMARY KEY (team_id, actor_handle, client_id)
+);
 ";
 
 #[derive(Debug, Clone, Default)]
@@ -184,6 +200,21 @@ pub trait ObservabilityStore: Send + Sync {
         caller: &CallerContext,
         id_or_name: &str,
     ) -> Result<SignalTestResult, StoreError>;
+    async fn backfill_signals(
+        &self,
+        caller: &CallerContext,
+        asked: BackfillRequest,
+    ) -> Result<BackfillResult, StoreError>;
+
+    async fn note_heartbeat(
+        &self,
+        caller: &CallerContext,
+        beat: NewHeartbeat,
+    ) -> Result<(), StoreError>;
+    async fn collectors_status(
+        &self,
+        caller: &CallerContext,
+    ) -> Result<CollectorsStatus, StoreError>;
 
     async fn list_datasets(
         &self,
@@ -249,6 +280,7 @@ pub trait ObservabilityStore: Send + Sync {
 pub(crate) struct Observer {
     pub(crate) feed: LiveFeed,
     pub(crate) sql_slots: Arc<Semaphore>,
+    pub(crate) backfill_slot: Arc<Semaphore>,
 }
 
 impl Default for Observer {
@@ -256,6 +288,7 @@ impl Default for Observer {
         Self {
             feed: LiveFeed::default(),
             sql_slots: Arc::new(Semaphore::new(MAX_SQL_AT_ONCE)),
+            backfill_slot: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -410,6 +443,49 @@ impl<B: Backend> ObservabilityStore for B {
     ) -> Result<SignalTestResult, StoreError> {
         let id = id_or_name.to_string();
         look!(self, caller, |db, who| signals::dry_run(db, who, &id))
+    }
+
+    async fn backfill_signals(
+        &self,
+        caller: &CallerContext,
+        asked: BackfillRequest,
+    ) -> Result<BackfillResult, StoreError> {
+        let Ok(_slot) = self.observer().backfill_slot.try_acquire() else {
+            return Err(StoreError::Conflict(
+                "a backfill is running already. Wait until it is done".into(),
+            ));
+        };
+        let plan = look!(self, caller, |db, who| backfill::plan(db, who, asked))?;
+        let mut done = plan.nothing_yet();
+        let plan = Arc::new(plan);
+        // why: uploads wait while a change is under way, so a long history is worked through in short ones
+        for part in 0..plan.parts() {
+            let plan = Arc::clone(&plan);
+            let more = change!(self, caller, |db, who| backfill::part(db, who, &plan, part))?;
+            done.sessions_scanned += more.sessions_scanned;
+            done.hits_added += more.hits_added;
+            done.costs_estimated += more.costs_estimated;
+        }
+        let told = done.clone();
+        change!(self, caller, |db, who| backfill::note(
+            db, who, &plan, &told
+        ))?;
+        Ok(done)
+    }
+
+    async fn note_heartbeat(
+        &self,
+        caller: &CallerContext,
+        beat: NewHeartbeat,
+    ) -> Result<(), StoreError> {
+        change!(self, caller, |db, who| collectors::note(db, who, beat))
+    }
+
+    async fn collectors_status(
+        &self,
+        caller: &CallerContext,
+    ) -> Result<CollectorsStatus, StoreError> {
+        look!(self, caller, |db, who| collectors::status(db, who))
     }
 
     async fn list_datasets(
@@ -693,7 +769,9 @@ pub(crate) async fn add_measures(
     let spans = db
         .rows(
             &format!(
-                "SELECT session_uid, MAX(duration_ms), SUM(cost_usd) FROM events
+                "SELECT session_uid, MAX(duration_ms), SUM(cost_usd),
+                        MAX(CASE WHEN cost_estimated AND cost_usd IS NOT NULL THEN 1 ELSE 0 END)
+                 FROM events
                  WHERE session_uid {of_page} GROUP BY session_uid"
             ),
             &args,
@@ -716,6 +794,7 @@ pub(crate) async fn add_measures(
         if let Some(ses) = at.get(&row.text(0)).and_then(|&i| sessions.get_mut(i)) {
             ses.duration_ms = ses.duration_ms.max(row.opt_int(1));
             ses.cost_usd = row.real(2);
+            ses.cost_estimated = row.flag(3);
         }
     }
     for row in averages {
