@@ -2399,12 +2399,26 @@ function SessionDetailView({
   const counts = useMemo(() => {
     let tools = 0;
     let errors = 0;
-    const redacted = allSpans.filter((s) => s.event.redaction_count > 0).length;
+    let redacted = 0;
+    let redactionTotal = 0;
+    for (const s of allSpans) {
+      if (s.event.redaction_count > 0) {
+        redacted += 1;
+        redactionTotal += s.event.redaction_count;
+      }
+    }
     for (const s of shownSpans) {
       if (s.kindTone === "tool" || s.event.tool_name) tools += 1;
       if (s.kindTone === "err") errors += 1;
     }
-    return { total: shownSpans.length, tools, errors, redacted, empty: emptySpans.length };
+    return {
+      total: shownSpans.length,
+      tools,
+      errors,
+      redacted,
+      redactionTotal,
+      empty: emptySpans.length,
+    };
   }, [allSpans, shownSpans, emptySpans]);
 
   const unfoldedSpans = useMemo(() => {
@@ -3393,7 +3407,11 @@ function SessionDetailView({
                 ) : null}
                 <span className="kv-k">Redactions</span>
                 <span className="kv-v">
-                  {inspectedSpan.event.redaction_count} in span ({counts.redacted} in session)
+                  {inspectedSpan.event.redaction_count} in span ({counts.redactionTotal} in session
+                  {counts.redacted > 0
+                    ? ` across ${counts.redacted} ${counts.redacted === 1 ? "span" : "spans"}`
+                    : ""}
+                  )
                 </span>
               </div>
 

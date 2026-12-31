@@ -149,7 +149,12 @@ export function Proposals({ live, revision, ...props }: Props & { live: LiveFeed
     });
     // The live stream can stay quiet while another operator reviews a proposal.
     const poll = window.setInterval(() => void refresh(), 30000);
+    const onVisible = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
+      document.removeEventListener("visibilitychange", onVisible);
       unsubscribe();
       pending?.abort();
       window.clearInterval(poll);
