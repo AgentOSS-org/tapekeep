@@ -808,6 +808,10 @@ impl<'a> Collected<'a> {
             })
             .to_string(),
             session_uid,
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         });
     }
 
@@ -936,6 +940,10 @@ impl RowEvents<'_> {
                 "metadata": self.msg.metadata,
                 "content": raw,
             })),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         });
         &mut self.events[position]
     }

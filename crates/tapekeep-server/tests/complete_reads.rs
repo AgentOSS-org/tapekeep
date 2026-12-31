@@ -239,6 +239,10 @@ fn message(session_uid: &str, n: usize, text: &str) -> EventRecord {
         files_touched: Vec::new(),
         redaction_count: 0,
         raw_verbatim_json: raw.to_string(),
+        duration_ms: None,
+        ttft_ms: None,
+        cost_usd: None,
+        span_kind: None,
     }
 }
 
