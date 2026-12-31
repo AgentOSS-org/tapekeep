@@ -85,7 +85,7 @@ test("collector reads and backfill use the same-origin console protocol and JSON
   assert.deepEqual(await post.json(), {});
 });
 
-const { ErrorAlert, errorText } = await load<typeof import("../src/shared.tsx")>("shared.tsx");
+const { ErrorAlert, UnsupportedNotice, errorText } = await load<typeof import("../src/shared.tsx")>("shared.tsx");
 
 test("alerts show a distinct API hint as secondary text, escaped and only once", () => {
   const render = (hint: string) => {
@@ -104,4 +104,51 @@ test("alerts omit diagnostic dumps and keep useful messages without stack frames
   assert.equal(errorText(err, "Failed"), "Query failed");
   assert.equal(errorText(new Error('{"error":"raw"}'), "Failed"), "Failed");
   assert.equal(errorText(new SyntaxError("unexpected JSON"), "Failed"), "Failed");
+});
+
+test("exports use the console protocol and save the server filename and bytes", async (t) => {
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    assert.equal(path, "/v1/export?format=raw-bundle");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(new Headers(init.headers).get("X-Tapekeep-Protocol"), "1");
+    return new Response(new Uint8Array([0, 128, 255]), {
+      headers: { "Content-Disposition": 'attachment; filename="trace archive.tar.zst"' },
+    });
+  });
+  const { filename, blob } = await api.fetchExport("/v1/export?format=raw-bundle");
+  assert.equal(filename, "trace archive.tar.zst");
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), new Uint8Array([0, 128, 255]));
+});
+
+test("exports fall back to format-specific names when the server gives no usable filename", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => new Response("data", {
+    headers: { "Content-Disposition": 'attachment; filename="../file"' },
+  }));
+  const file = await api.fetchExport("/v1/export?format=eval-cases&session=one");
+  assert.equal(file.filename, "tapekeep-eval-cases.jsonl");
+});
+
+test("failed exports preserve the same API error and hint as JSON calls", async (t) => {
+  const error = { code: "E_INTERNAL", message: "Could not export.", hint: "Narrow the query." };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error }, { status: 500 }));
+  await assert.rejects(api.fetchExport("/v1/export?format=jsonl"), { status: 500, ...error });
+});
+
+test("unsupported notices describe the endpoint without guessing the status code", () => {
+  const html = renderToStaticMarkup(createElement(UnsupportedNotice, { feature: "SQL", endpoint: "/v1/sql" }));
+  assert.match(html, /does not support.*\/v1\/sql/);
+  assert.doesNotMatch(html, /404|405|501/);
+});
+
+test("score load errors replace the empty state for both traces and spans", async () => {
+  const { ScorePanel } = await load<typeof import("../src/SpanPanels.tsx")>("SpanPanels.tsx");
+  for (const eventUid of [null, "event1"]) {
+    const panel = (loadError: string | null) => renderToStaticMarkup(createElement(ScorePanel, {
+      sessionUid: "trace1", eventUid, scores: [], unsupported: false,
+      loadError, onCreated: () => {}, onDeleted: () => {},
+    }));
+    assert.match(panel(null), /No scores on this/);
+    assert.match(panel("Could not load scores."), /Could not load scores/);
+    assert.doesNotMatch(panel("Could not load scores."), /No scores on this/);
+  }
 });

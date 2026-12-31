@@ -2,7 +2,7 @@ import { ColHelp } from "./ColHelp";
 import { Cost } from "./Cost";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type SqlResult, isAbort, isUnsupported, runSqlQuery } from "./api";
-import { type AlertMessage, ErrorAlert, CopyButton, PageHead, Pill, UnsupportedNotice, errorText } from "./shared";
+import { type AlertMessage, ErrorAlert, CopyButton, PageHead, Pill, UnsupportedNotice, downloadBlob, errorText } from "./shared";
 import {
   type SortDir,
   cliSnippet,
@@ -46,17 +46,6 @@ function renderCell(name: string, value: unknown, estimate: unknown) {
   return cost ? <Cost record={cost} /> : formatCell(value);
 }
 
-function downloadText(filename: string, text: string, mime: string): void {
-  const url = URL.createObjectURL(new Blob([text], { type: mime }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 function sandboxNote(backend: string): string {
   return backend.toLowerCase().includes("postgres")
     ? "READ ONLY transaction · 5s timeout"
@@ -66,15 +55,14 @@ function sandboxNote(backend: string): string {
 interface Shown {
   readonly result: SqlResult;
   readonly sql: string;
-  readonly title: string;
   readonly limit: number;
   readonly completedAt: string;
 }
 
 export function SqlView({ backend }: { readonly backend: string }) {
   const presets = useMemo(() => sqlPresets(new Date()), []);
-  const [preset, setPreset] = useState<string | null>(presets[0]?.id ?? null);
   const [sql, setSql] = useState(presets[0]?.sql ?? "");
+  const preset = presets.find((p) => p.sql === sql);
   const [limit, setLimit] = useState(200);
   const [shown, setShown] = useState<Shown | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -85,7 +73,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
   const [metric, setMetric] = useState<string | null>(null);
   const pending = useRef<AbortController | null>(null);
 
-  const run = useCallback(async (text: string, rowLimit: number, title: string) => {
+  const run = useCallback(async (text: string, rowLimit: number) => {
     pending.current?.abort();
     setAttempt((n) => n + 1);
     const problem = readOnlyProblem(text);
@@ -102,7 +90,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
       const result = await runSqlQuery(text, rowLimit, request.signal);
       if (request.signal.aborted) return;
       const completedAt = new Date().toLocaleTimeString([], { hour12: false });
-      setShown({ result, sql: text, title, limit: rowLimit, completedAt });
+      setShown({ result, sql: text, limit: rowLimit, completedAt });
       setSort(null);
       setMetric(null);
       setUnsupported(false);
@@ -117,22 +105,19 @@ export function SqlView({ backend }: { readonly backend: string }) {
 
   useEffect(() => {
     const first = presets[0];
-    if (first) void run(first.sql, 200, first.chartTitle);
+    if (first) void run(first.sql, 200);
     return () => pending.current?.abort();
   }, [presets, run]);
-
-  const titleFor = (text: string) =>
-    presets.find((p) => p.id === preset && p.sql === text)?.chartTitle ?? "Visual breakdown";
 
   const loadPreset = (id: string) => {
     const next = presets.find((p) => p.id === id);
     if (!next) return;
-    setPreset(id);
     setSql(next.sql);
-    void run(next.sql, limit, next.chartTitle);
+    void run(next.sql, limit);
   };
 
   const result = shown?.result ?? null;
+  const shownPreset = presets.find((p) => p.sql === shown?.sql);
   const runState = busy ? "busy" : error ? "failed" : "done";
   const { label, previous } = queryFeedback(attempt, runState, { sql, limit }, shown);
   const estimateColumn = result?.columns.indexOf("cost_estimated") ?? -1;
@@ -179,8 +164,8 @@ export function SqlView({ backend }: { readonly backend: string }) {
               <button
                 key={p.id}
                 type="button"
-                className={p.id === preset ? "btn btn-primary" : "btn"}
-                aria-pressed={p.id === preset}
+                className={p.id === preset?.id ? "btn btn-primary" : "btn"}
+                aria-pressed={p.id === preset?.id}
                 onClick={() => loadPreset(p.id)}
               >
                 {at + 1}. {p.title}
@@ -221,7 +206,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
                     className="btn btn-primary"
                     disabled={busy}
                     title="Run the query (Ctrl or ⌘ + Enter)"
-                    onClick={() => void run(sql, limit, titleFor(sql))}
+                    onClick={() => void run(sql, limit)}
                   >
                     {busy ? "Running..." : "▶ Run Query"}
                   </button>
@@ -236,7 +221,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
                 onKeyDown={(ev) => {
                   if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
                     ev.preventDefault();
-                    void run(sql, limit, titleFor(sql));
+                    void run(sql, limit);
                   }
                 }}
               />
@@ -266,7 +251,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
             <div className="card">
               <div className="card-header card-header-wrap">
                 <strong className="card-title">
-                  <ColHelp label={shown?.title ?? "Visual breakdown"} tip="Bars compare a numeric column across the first rows returned by the query." />
+                  <ColHelp label={shownPreset?.chartTitle ?? "Visual breakdown"} tip="Bars compare a numeric column across the first rows returned by the query." />
                 </strong>
                 {previous ? <Pill tone="warn">Showing previous result</Pill> : null}
                 {shown ? (
@@ -376,15 +361,15 @@ export function SqlView({ backend }: { readonly backend: string }) {
                 disabled={!result || result.columns.length === 0}
                 onClick={() => {
                   if (result) {
-                    downloadText(
-                      `tapekeep-${preset ?? "query"}.csv`,
-                      toCsv({ columns: result.columns, rows }),
-                      "text/csv;charset=utf-8",
+                    const csv = toCsv({ columns: result.columns, rows });
+                    downloadBlob(
+                      `tapekeep-${shownPreset?.id ?? "query"}.csv`,
+                      new Blob([csv], { type: "text/csv;charset=utf-8" }),
                     );
                   }
                 }}
               >
-                Export CSV
+                {previous ? "Export previous CSV" : "Export CSV"}
               </button>
             </div>
             {result && result.columns.length > 0 ? (

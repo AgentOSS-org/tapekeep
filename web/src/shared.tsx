@@ -85,6 +85,17 @@ export function useReconnect(
   }, [offline, setOffline, retry]);
 }
 
+export function downloadBlob(filename: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
     try {
@@ -207,9 +218,7 @@ export function UnsupportedNotice({
     <div className="notice" role="status">
       <strong>{feature} is not available on this server yet.</strong>
       <span>
-        This tapekeepd answered 404 for <code>{endpoint}</code>, so it predates the v2
-        observability API. Upgrade <code>tapekeepd</code> to use this tab; sessions, the
-        waterfall, failures and exports keep working as before.
+        This tapekeepd does not support <code>{endpoint}</code> yet.
       </span>
     </div>
   );

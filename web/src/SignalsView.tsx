@@ -150,7 +150,7 @@ function SignalCard({
           </button>
           <span>
             {rule.severity} ·{" "}
-            {rule.hits_7d.toLocaleString()} hits / 7d
+            {rule.hits_7d.toLocaleString()} hit{rule.hits_7d === 1 ? "" : "s"} / 7d
             {rule.webhook_url ? (
               <span title="Saved with the rule. This tapekeepd does not post hits to it.">
                 {" "}
@@ -272,7 +272,9 @@ function NewSignalDrawer({
   return (
     <Drawer
       title="New signal rule"
-      sub="Runs inside tapekeepd on every trace it ingests"
+      sub={mode === "llm"
+        ? "Saved disabled with your rules (not run yet)"
+        : "Runs inside tapekeepd on every trace it ingests"}
       onClose={onClose}
       footer={
         <>

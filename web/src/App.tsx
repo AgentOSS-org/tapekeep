@@ -18,6 +18,7 @@ import {
   type KindCounts,
   type ListedSession,
   type LiveTailStatus,
+  type MintedTokenResponse,
   type PrincipalInfo,
   type ScoreRecord,
   type SessionCounts,
@@ -29,6 +30,7 @@ import {
   type StoredEvent,
   fetchAdminOverview,
   fetchDatasets,
+  fetchExport,
   fetchFailures,
   fetchFamily,
   fetchMe,
@@ -65,6 +67,7 @@ import {
   type ShowToast,
   Toast,
   copyTextToClipboard,
+  downloadBlob,
   type ActionError,
   type AlertMessage,
   ErrorAlert,
@@ -278,15 +281,14 @@ function ExportLink({
   readonly children: ReactNode;
 }) {
   const onClick = (ev: ReactMouseEvent) => {
-    if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
     ev.preventDefault();
     onProblem(null);
-    void fetchMe()
-      .then(() => window.location.assign(href))
+    void fetchExport(href)
+      .then(({ filename, blob }) => downloadBlob(filename, blob))
       .catch((err) => onProblem(errorText(err, "Export failed.")));
   };
   return (
-    <a className={className} href={href} onClick={onClick}>
+    <a className={className} href={href} download onClick={onClick}>
       {children}
     </a>
   );
@@ -1691,6 +1693,12 @@ function SessionsView({
     if (window.location.pathname === "/sessions" && window.location.search !== search) {
       window.history.replaceState({}, "", `/sessions${search}`);
     }
+    // Discard the old filter's rows and pagination before the new request can fail.
+    setSessions([]);
+    setHasMore(false);
+    setNextOffset(0);
+    setUnfolded(new Map());
+    setSelectedIdx(0);
     void load();
   }, [load, qs]);
 
@@ -2762,8 +2770,8 @@ function SessionDetailView({
 
       {showScores ? (
         <div className="scores-drawer">
-          <ErrorAlert error={scoresError} />
           <ScorePanel
+            loadError={scoresError}
             sessionUid={session.session_uid}
             eventUid={null}
             scores={traceScores}
@@ -3309,8 +3317,8 @@ function SessionDetailView({
                 )}
               </div>
 
-              <ErrorAlert error={scoresError} />
               <ScorePanel
+                loadError={scoresError}
                 key={inspectedSpan.event.event_uid}
                 sessionUid={session.session_uid}
                 eventUid={inspectedSpan.event.event_uid}
@@ -3589,11 +3597,7 @@ function AdminView() {
   const [data, setData] = useState<AdminOverview | null>(null);
   const [actorHandle, setActorHandle] = useState("");
   const [scope, setScope] = useState("ingest");
-  const [minted, setMinted] = useState<{
-    readonly actor: string;
-    readonly scope: string;
-    readonly plaintext: string;
-  } | null>(null);
+  const [minted, setMinted] = useState<(MintedTokenResponse & { readonly actor: string }) | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedAddCmd, setCopiedAddCmd] = useState(false);
   const [customDirs, setCustomDirs] = useState<Record<string, ReadonlyArray<string>>>(
@@ -3671,7 +3675,7 @@ function AdminView() {
     const trimmedActor = actorHandle.trim();
     try {
       const res = await mintAdminToken(trimmedActor, scope);
-      setMinted({ actor: trimmedActor, scope: res.scope, plaintext: res.plaintext });
+      setMinted({ ...res, actor: trimmedActor });
       setActorHandle("");
       await load();
     } catch (err) {
@@ -3684,6 +3688,7 @@ function AdminView() {
     setConfirmingRevoke(null);
     try {
       await revokeAdminToken(tokenId);
+      setMinted((current) => current?.token_id === tokenId ? null : current);
       await load();
     } catch (err) {
       setRevokeError({ id: tokenId, message: errorText(err, "Failed to revoke token.") });

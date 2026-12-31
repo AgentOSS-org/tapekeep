@@ -18,6 +18,7 @@ export function ScorePanel({
   sessionUid,
   eventUid,
   scores,
+  loadError,
   unsupported,
   onCreated,
   onDeleted,
@@ -26,6 +27,7 @@ export function ScorePanel({
   readonly eventUid: string | null;
   readonly scores: ReadonlyArray<ScoreRecord>;
   readonly unsupported: boolean;
+  readonly loadError: AlertMessage | null;
   readonly onCreated: (score: ScoreRecord) => void;
   readonly onDeleted: (scoreUid: string) => void;
 }) {
@@ -100,7 +102,7 @@ export function ScorePanel({
       <div>
         <div className="sec-lbl">Scores</div>
         <div className="notice notice-inline" role="status">
-          Scoring needs the v2 observability API. This tapekeepd answered 404 for{" "}
+          Scoring needs the v2 observability API. This tapekeepd does not support{" "}
           <code>/v1/sessions/&#123;uid&#125;/scores</code>.
         </div>
       </div>
@@ -175,8 +177,9 @@ export function ScorePanel({
 
       <ErrorAlert error={error} className="mt-sm" />
 
+      <ErrorAlert error={loadError} className="mt-sm" />
       {scores.length === 0 ? (
-        <div className="score-none">No scores on this {eventUid ? "span" : "trace"} yet.</div>
+        loadError ? null : <div className="score-none">No scores on this {eventUid ? "span" : "trace"} yet.</div>
       ) : (
         <ul className="score-list">
           {scores.map((score) => (
@@ -318,7 +321,7 @@ export function AddToDatasetModal({
     >
       {unsupported ? (
         <div className="notice notice-inline" role="status">
-          Datasets need the v2 observability API. This tapekeepd answered 404 for{" "}
+          Datasets need the v2 observability API. This tapekeepd does not support{" "}
           <code>/v1/datasets</code>.
         </div>
       ) : (

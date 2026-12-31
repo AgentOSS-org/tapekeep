@@ -217,9 +217,9 @@ async function reachServer(url: string, init: RequestInit): Promise<Response> {
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function request(url: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
-  headers.set("Accept", "application/json");
+  if (!headers.has("Accept")) headers.set("Accept", "application/json");
   headers.set("X-Tapekeep-Protocol", "1");
   const resp = await reachServer(url, {
     ...init,
@@ -236,7 +236,33 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       body.error?.hint ?? "",
     );
   }
+  return resp;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await request(url, init);
   return (await resp.json()) as T;
+}
+
+function exportFilename(href: string, disposition: string | null): string {
+  const match = disposition?.match(/(?:^|;)\s*filename\s*=\s*(?:"([^"]+)"|([^;]+))/i);
+  const filename = (match?.[1] ?? match?.[2])?.trim();
+  if (filename && !/[\\/]/.test(filename) && filename !== "." && filename !== "..") return filename;
+  const format = new URLSearchParams(href.split("?")[1]).get("format");
+  switch (format) {
+    case "parquet": return "tapekeep-traces.parquet";
+    case "raw-bundle": return "tapekeep-raw-bundle.tar.zst";
+    case "eval-cases": return "tapekeep-eval-cases.jsonl";
+    default: return "tapekeep-traces.jsonl";
+  }
+}
+
+export async function fetchExport(href: string): Promise<{ filename: string; blob: Blob }> {
+  const resp = await request(href, { headers: { Accept: "*/*" } });
+  return {
+    filename: exportFilename(href, resp.headers.get("Content-Disposition")),
+    blob: await resp.blob(),
+  };
 }
 
 export interface DeveloperStatus {
