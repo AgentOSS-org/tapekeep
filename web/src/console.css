@@ -1952,6 +1952,33 @@ table {
   line-height: 1.5;
 }
 
+.error-alert {
+  font: var(--weight-medium) var(--text-sm)/1.45 var(--font-sans);
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: left;
+}
+
+.error-hint {
+  margin-top: var(--space-1);
+  color: var(--ink-muted);
+  font-weight: var(--weight-regular);
+}
+
+td .error-alert {
+  max-width: 32em;
+}
+
+.overlay-foot .error-alert,
+.score-item .error-alert {
+  flex-basis: 100%;
+}
+
+.overlay-foot .error-alert {
+  max-height: 25vh;
+  overflow: auto;
+}
+
 .empty-state {
   padding: var(--space-8) var(--space-4);
   text-align: center;
@@ -2806,6 +2833,7 @@ table {
 
 .overlay-foot {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding: 10px 14px;
@@ -3677,6 +3705,36 @@ table {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sql-run {
+  display: inline-block;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  font: var(--weight-medium) var(--text-xs) var(--font-mono);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.sql-run[data-state="done"] {
+  color: var(--success);
+  --run-tint: var(--success-subtle);
+}
+
+.sql-run[data-state="failed"] {
+  color: var(--danger);
+  --run-tint: var(--danger-subtle);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sql-run:not([data-state="busy"]) {
+    animation: run-feedback 1.2s ease-out;
+  }
+}
+
+@keyframes run-feedback {
+  0%, 25% { background-color: var(--run-tint); }
+  100% { background-color: transparent; }
 }
 
 .sql-timing {

@@ -202,6 +202,25 @@ export function readOnlyProblem(sql: string): string | null {
   return null;
 }
 
+interface QuerySettings {
+  readonly sql: string;
+  readonly limit: number;
+}
+
+export function queryFeedback(
+  attempt: number,
+  state: "busy" | "failed" | "done",
+  editor: QuerySettings,
+  shown: QuerySettings | null,
+) {
+  // A rerun can finish before the next paint, with the same duration and wall-clock second.
+  const suffix = state === "busy" ? "…" : state === "failed" ? "failed" : "✓";
+  return {
+    label: `Run #${attempt} ${suffix}`,
+    previous: shown !== null && (state !== "done" || shown.sql !== editor.sql || shown.limit !== editor.limit),
+  };
+}
+
 export interface SqlPreset {
   readonly id: string;
   readonly title: string;

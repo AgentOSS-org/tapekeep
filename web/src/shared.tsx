@@ -11,8 +11,45 @@ export interface LiveFeed {
   readonly subscribe: (listener: (event: LiveEvent) => void) => () => void;
 }
 
-export function errorText(err: unknown, fallback: string): string {
-  return err instanceof Error ? err.message : fallback;
+export type AlertMessage = string | { readonly message: string; readonly hint: string };
+
+export interface ActionError {
+  readonly id: string;
+  readonly message: AlertMessage;
+}
+
+function readable(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  if (/^(?:\[|\{|Traceback |<!doctype |<html)/i.test(text)) return "";
+  return text.split(/\n\s*(?:at |stack backtrace:|Traceback )/i)[0]!.trim();
+}
+
+export function errorText(err: unknown, fallback: string): AlertMessage {
+  if (!(err instanceof Error) || err instanceof SyntaxError) return fallback;
+  const message = readable(err.message) || fallback;
+  const hint = "hint" in err ? readable(err.hint) : "";
+  return hint && hint !== message ? { message, hint } : message;
+}
+
+export function ErrorAlert({
+  error,
+  className = "",
+}: {
+  readonly error: AlertMessage | null;
+  readonly className?: string;
+}) {
+  if (!error) return null;
+  return (
+    <div className={`alert alert-danger error-alert ${className}`} role="alert">
+      {typeof error === "string" ? error : (
+        <>
+          <div>{error.message}</div>
+          <div className="error-hint">{error.hint}</div>
+        </>
+      )}
+    </div>
+  );
 }
 
 export function useReconnect(

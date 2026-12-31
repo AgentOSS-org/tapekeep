@@ -2,7 +2,7 @@ import { ColHelp } from "./ColHelp";
 import { Cost } from "./Cost";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type SqlResult, isAbort, isUnsupported, runSqlQuery } from "./api";
-import { CopyButton, PageHead, Pill, UnsupportedNotice, errorText } from "./shared";
+import { type AlertMessage, ErrorAlert, CopyButton, PageHead, Pill, UnsupportedNotice, errorText } from "./shared";
 import {
   type SortDir,
   cliSnippet,
@@ -10,6 +10,7 @@ import {
   formatCell,
   mcpSnippet,
   numericColumns,
+  queryFeedback,
   readOnlyProblem,
   sortRows,
   sqlCost,
@@ -66,6 +67,8 @@ interface Shown {
   readonly result: SqlResult;
   readonly sql: string;
   readonly title: string;
+  readonly limit: number;
+  readonly completedAt: string;
 }
 
 export function SqlView({ backend }: { readonly backend: string }) {
@@ -74,20 +77,23 @@ export function SqlView({ backend }: { readonly backend: string }) {
   const [sql, setSql] = useState(presets[0]?.sql ?? "");
   const [limit, setLimit] = useState(200);
   const [shown, setShown] = useState<Shown | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [sort, setSort] = useState<{ readonly column: number; readonly dir: SortDir } | null>(null);
   const [metric, setMetric] = useState<string | null>(null);
   const pending = useRef<AbortController | null>(null);
 
   const run = useCallback(async (text: string, rowLimit: number, title: string) => {
+    pending.current?.abort();
+    setAttempt((n) => n + 1);
     const problem = readOnlyProblem(text);
     if (problem) {
+      setBusy(false);
       setError(problem);
       return;
     }
-    pending.current?.abort();
     const request = new AbortController();
     pending.current = request;
     setBusy(true);
@@ -95,7 +101,8 @@ export function SqlView({ backend }: { readonly backend: string }) {
     try {
       const result = await runSqlQuery(text, rowLimit, request.signal);
       if (request.signal.aborted) return;
-      setShown({ result, sql: text, title });
+      const completedAt = new Date().toLocaleTimeString([], { hour12: false });
+      setShown({ result, sql: text, title, limit: rowLimit, completedAt });
       setSort(null);
       setMetric(null);
       setUnsupported(false);
@@ -126,6 +133,8 @@ export function SqlView({ backend }: { readonly backend: string }) {
   };
 
   const result = shown?.result ?? null;
+  const runState = busy ? "busy" : error ? "failed" : "done";
+  const { label, previous } = queryFeedback(attempt, runState, { sql, limit }, shown);
   const estimateColumn = result?.columns.indexOf("cost_estimated") ?? -1;
   const chart = useMemo(
     () => (shown ? extractChart(shown.result, { valueColumn: metric, sql: shown.sql }) : null),
@@ -181,7 +190,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
 
           <div className="grid-2">
             <div className="card">
-              <div className="card-header">
+              <div className="card-header card-header-wrap">
                 <strong className="card-title">
                   <ColHelp label="Read-Only SQL Query" tip="Choose a preset to run it, or edit a single SELECT query and press Ctrl or ⌘ + Enter." />
                 </strong>
@@ -200,6 +209,13 @@ export function SqlView({ backend }: { readonly backend: string }) {
                       ))}
                     </select>
                   </label>
+                  <span role="status" aria-live="polite" aria-atomic="true">
+                    {attempt > 0 ? (
+                      <span key={attempt} className="sql-run" data-state={runState}>
+                        {label}
+                      </span>
+                    ) : null}
+                  </span>
                   <button
                     type="button"
                     className="btn btn-primary"
@@ -216,10 +232,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
                 spellCheck={false}
                 aria-label="SQL query"
                 value={sql}
-                onChange={(e) => {
-                  setSql(e.target.value);
-                  setError(null);
-                }}
+                onChange={(e) => setSql(e.target.value)}
                 onKeyDown={(ev) => {
                   if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
                     ev.preventDefault();
@@ -227,6 +240,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
                   }
                 }}
               />
+              <ErrorAlert key={attempt} error={error} className="mt-sm" />
               <div className="sql-views">
                 <ColHelp label="Views" tip="Queries can read these views. Each view includes only records you have permission to see." /> {VIEWS}
               </div>
@@ -250,17 +264,18 @@ export function SqlView({ backend }: { readonly backend: string }) {
             </div>
 
             <div className="card">
-              <div className="card-header">
+              <div className="card-header card-header-wrap">
                 <strong className="card-title">
                   <ColHelp label={shown?.title ?? "Visual breakdown"} tip="Bars compare a numeric column across the first rows returned by the query." />
                 </strong>
-                <span className="sql-timing">
-                  {result
-                    ? `${result.elapsed_ms.toLocaleString("en-US", { maximumFractionDigits: 1 })} ms · ${result.backend}`
-                    : busy
-                      ? "running"
-                      : ""}
-                </span>
+                {previous ? <Pill tone="warn">Showing previous result</Pill> : null}
+                {shown ? (
+                  <span className="sql-timing">
+                    Ran {shown.completedAt} ·{" "}
+                    {shown.result.elapsed_ms.toLocaleString("en-US", { maximumFractionDigits: 2 })} ms ·{" "}
+                    {shown.result.backend}
+                  </span>
+                ) : null}
               </div>
               {chart ? (
                 <>
@@ -337,14 +352,8 @@ export function SqlView({ backend }: { readonly backend: string }) {
             </div>
           </div>
 
-          {error ? (
-            <div className="alert alert-danger" role="alert">
-              {error}
-            </div>
-          ) : null}
-
           <div className="card">
-            <div className="card-header">
+            <div className="card-header card-header-wrap">
               <div className="bar-group">
                 <strong className="card-title">
                   <ColHelp label="Result Rows" tip="Click a column to sort the returned rows. CSV exports use the current sort order." />
@@ -354,6 +363,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
                     {result.row_count.toLocaleString()} row{result.row_count === 1 ? "" : "s"}
                   </Pill>
                 ) : null}
+                {previous ? <Pill tone="warn">Showing previous result</Pill> : null}
                 {result?.truncated ? (
                   <Pill tone="warn" title="The limit cut this result short. Raise the limit or narrow the query.">
                     truncated at limit

@@ -13,7 +13,6 @@ import {
 } from "react";
 import {
   type AdminOverview,
-  ApiClientError,
   type ArchiveStats,
   type FailureAggregate,
   type KindCounts,
@@ -66,6 +65,9 @@ import {
   type ShowToast,
   Toast,
   copyTextToClipboard,
+  type ActionError,
+  type AlertMessage,
+  ErrorAlert,
   errorText,
   overlayOpen,
   useReconnect,
@@ -272,7 +274,7 @@ function ExportLink({
 }: {
   readonly className?: string;
   readonly href: string;
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
   readonly children: ReactNode;
 }) {
   const onClick = (ev: ReactMouseEvent) => {
@@ -611,7 +613,7 @@ export function App() {
   const [stats, setStats] = useState<ArchiveStats | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [expired, setExpired] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<AlertMessage | null>(null);
   const [signalRules, setSignalRules] = useState<ReadonlyArray<SignalRule> | null>(null);
   const [datasetCount, setDatasetCount] = useState<number | null>(null);
   const { toast, showToast } = useToast();
@@ -959,11 +961,7 @@ export function App() {
       </header>
 
       <main className="app-main">
-        {notice ? (
-          <div className="alert alert-danger" role="alert">
-            {notice}
-          </div>
-        ) : null}
+        <ErrorAlert error={notice} />
         {route.kind === "sessions" ? (
           <SessionsView
             onOpen={handleOpenSession}
@@ -1048,7 +1046,7 @@ function LoginView({
   const [handle, setHandle] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState<string | null>(
+  const [error, setError] = useState<AlertMessage | null>(
     expired ? "Your sign-in has expired. Sign in again to carry on where you were." : null,
   );
   const [busy, setBusy] = useState(false);
@@ -1061,11 +1059,7 @@ function LoginView({
       await loginWithPassword(handle.trim(), password);
       await onLoggedIn();
     } catch (err) {
-      if (err instanceof ApiClientError) {
-        setError(err.hint ? `${err.message} ${err.hint}` : err.message);
-      } else {
-        setError("Sign in failed. Verify tapekeepd is running.");
-      }
+      setError(errorText(err, "Sign in failed. Verify tapekeepd is running."));
     } finally {
       setBusy(false);
     }
@@ -1198,11 +1192,7 @@ function LoginView({
                 </p>
               </div>
 
-              {error ? (
-                <div className="alert alert-danger" role="alert">
-                  {error}
-                </div>
-              ) : null}
+              <ErrorAlert error={error} />
 
               <form
                 method="POST"
@@ -1512,7 +1502,7 @@ function SessionsView({
   readonly onRefreshed: () => void;
   readonly restored: SessionListSnapshot | null;
   readonly onLeave: (snapshot: SessionListSnapshot) => void;
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
   readonly live: LiveFeed;
   readonly signalRules: ReadonlyArray<SignalRule> | null;
   readonly collectors: ReturnType<typeof useCollectors>;
@@ -1539,7 +1529,7 @@ function SessionsView({
   const [selectedIdx, setSelectedIdx] = useState(snapshot?.selectedIdx ?? 0);
   const [loading, setLoading] = useState(snapshot === null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
@@ -2076,7 +2066,7 @@ function SessionsView({
           </div>
         </div>
 
-        {error ? <div className="alert alert-danger">{error}</div> : null}
+        <ErrorAlert error={error} />
 
         <div className="table-wrap" ref={tableRef}>
           {loading ? (
@@ -2212,14 +2202,14 @@ function SessionDetailView({
   readonly uid: string;
   readonly onOpen: (uid: string) => void;
   readonly onBack: () => void;
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
   readonly live: LiveFeed;
   readonly showToast: ShowToast;
   readonly onDatasetsChanged: () => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [family, setFamily] = useState<SessionFamily | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [copiedMd, setCopiedMd] = useState(false);
@@ -2237,6 +2227,7 @@ function SessionDetailView({
   const [activeIdx, setActiveIdx] = useState(0);
   const [folded, setFolded] = useState<ReadonlySet<string>>(EMPTY_SET);
   const [scores, setScores] = useState<ReadonlyArray<ScoreRecord>>([]);
+  const [scoresError, setScoresError] = useState<AlertMessage | null>(null);
   const [scoresOff, setScoresOff] = useState(false);
   const [scoreTick, setScoreTick] = useState(0);
   const [showScores, setShowScores] = useState(false);
@@ -2300,10 +2291,13 @@ function SessionDetailView({
       .then((list) => {
         setScores(list);
         setScoresOff(false);
+        setScoresError(null);
       })
       .catch((err) => {
         // why: the trace itself loaded, so a missing scores API only switches the scoring controls off
-        if (!request.signal.aborted && isUnsupported(err)) setScoresOff(true);
+        if (request.signal.aborted) return;
+        if (isUnsupported(err)) setScoresOff(true);
+        else setScoresError(errorText(err, "Could not load scores."));
       });
     return () => request.abort();
   }, [uid, attempt, scoreTick]);
@@ -2539,7 +2533,7 @@ function SessionDetailView({
         <button type="button" className="btn" onClick={onBack}>
           Sessions
         </button>
-        <div className="alert alert-danger mt-md">{error}</div>
+        <ErrorAlert error={error} className="mt-md" />
       </div>
     );
   }
@@ -2768,6 +2762,7 @@ function SessionDetailView({
 
       {showScores ? (
         <div className="scores-drawer">
+          <ErrorAlert error={scoresError} />
           <ScorePanel
             sessionUid={session.session_uid}
             eventUid={null}
@@ -3314,7 +3309,9 @@ function SessionDetailView({
                 )}
               </div>
 
+              <ErrorAlert error={scoresError} />
               <ScorePanel
+                key={inspectedSpan.event.event_uid}
                 sessionUid={session.session_uid}
                 eventUid={inspectedSpan.event.event_uid}
                 scores={inspectedScores}
@@ -3409,11 +3406,11 @@ function SessionDetailView({
 function FailuresView({
   onProblem,
 }: {
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
 }) {
   const [items, setItems] = useState<ReadonlyArray<FailureAggregate>>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
 
   const load = useCallback(() => {
@@ -3441,7 +3438,7 @@ function FailuresView({
           Export eval cases (JSONL)
         </ExportLink>
       </div>
-      {error ? <div className="alert alert-danger">{error}</div> : null}
+      <ErrorAlert error={error} />
       <div className="table-wrap">
         {loading ? (
           <div className="empty-state">Loading failure clusters...</div>
@@ -3605,11 +3602,11 @@ function AdminView() {
   const [selectedHarness, setSelectedHarness] = useState("claude-code");
   const [newDirInput, setNewDirInput] = useState("");
   const dirInputRef = useRef<HTMLInputElement | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const [confirmingRevoke, setConfirmingRevoke] = useState<string | null>(null);
-  const [mintError, setMintError] = useState<string | null>(null);
-  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [mintError, setMintError] = useState<AlertMessage | null>(null);
+  const [revokeError, setRevokeError] = useState<ActionError | null>(null);
   const mintedRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -3689,7 +3686,7 @@ function AdminView() {
       await revokeAdminToken(tokenId);
       await load();
     } catch (err) {
-      setRevokeError(errorText(err, "Failed to revoke token."));
+      setRevokeError({ id: tokenId, message: errorText(err, "Failed to revoke token.") });
     }
   };
 
@@ -3752,7 +3749,7 @@ function AdminView() {
 
   return (
     <div>
-      {error ? <div className="alert alert-danger">{error}</div> : null}
+      <ErrorAlert error={error} />
       {minted ? (
         <div className="onboard-box" ref={mintedRef}>
           <div className="onboard-head">
@@ -3890,11 +3887,6 @@ function AdminView() {
         <div className="panel-head">
           <strong>Mint scoped bearer token</strong>
         </div>
-        {mintError ? (
-          <div className="alert alert-danger" role="alert">
-            {mintError}
-          </div>
-        ) : null}
         <div className="p-md">
           <form className="bar-group" onSubmit={(e) => void handleMint(e)}>
             <input
@@ -3920,6 +3912,7 @@ function AdminView() {
               Mint token
             </button>
           </form>
+          <ErrorAlert error={mintError} className="mt-sm" />
         </div>
       </div>
 
@@ -3927,11 +3920,6 @@ function AdminView() {
         <div className="panel-head">
           <strong>Scoped tokens</strong>
         </div>
-        {revokeError ? (
-          <div className="alert alert-danger" role="alert">
-            {revokeError}
-          </div>
-        ) : null}
         <div className="table-wrap">
           <table className="std-table">
             <thead>
@@ -3989,6 +3977,9 @@ function AdminView() {
                         Revoke
                       </button>
                     )}
+                    {revokeError?.id === tok.token_id ? (
+                      <ErrorAlert error={revokeError.message} className="mt-sm" />
+                    ) : null}
                   </td>
                 </tr>
               ))}

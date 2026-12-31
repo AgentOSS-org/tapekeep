@@ -9,6 +9,7 @@ import {
   mcpSnippet,
   numericColumns,
   orderByColumn,
+  queryFeedback,
   readOnlyProblem,
   sortRows,
   sqlCost,
@@ -189,4 +190,18 @@ test("SQL cost provenance follows the matching row and stays out of chart axes",
   assert.equal(sqlCost("cost_usd", "0.03", true)?.cost_estimated, true);
   assert.equal(sqlCost("cost_usd", "0.03", undefined), null);
   assert.equal(sqlCost("traces", 42, true), null);
+});
+
+test("even identical SQL reruns and failures have distinct visible feedback", () => {
+  const editor = { sql: "SELECT 1", limit: 50 };
+  for (const state of ["done", "failed"] as const) {
+    const first = queryFeedback(1, state, editor, editor);
+    const second = queryFeedback(2, state, editor, editor);
+    assert.notEqual(first.label, second.label);
+    assert.equal(second.previous, state === "failed");
+  }
+  assert.equal(queryFeedback(3, "busy", editor, editor).previous, true);
+  assert.equal(queryFeedback(3, "failed", editor, null).previous, false);
+  assert.equal(queryFeedback(3, "done", editor, { ...editor, limit: 200 }).previous, true);
+  assert.equal(queryFeedback(3, "done", editor, { ...editor, sql: "SELECT 2" }).previous, true);
 });

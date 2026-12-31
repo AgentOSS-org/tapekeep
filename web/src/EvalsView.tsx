@@ -51,6 +51,9 @@ import {
   Pill,
   type ShowToast,
   UnsupportedNotice,
+  type ActionError,
+  type AlertMessage,
+  ErrorAlert,
   errorText,
   useReconnect,
 } from "./shared";
@@ -79,7 +82,7 @@ function NewDatasetDrawer({
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const clash = taken.includes(name.trim());
 
   const submit = async (ev: FormEvent) => {
@@ -103,6 +106,7 @@ function NewDatasetDrawer({
       onClose={onClose}
       footer={
         <>
+          <ErrorAlert error={error} />
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
@@ -118,11 +122,6 @@ function NewDatasetDrawer({
       }
     >
       <form id="new-dataset" className="form-stack" onSubmit={(ev) => void submit(ev)}>
-        {error ? (
-          <div className="alert alert-danger" role="alert">
-            {error}
-          </div>
-        ) : null}
         <Field
           label="Name"
           hint={clash ? "A dataset with this name already exists." : "Used on the command line: tapekeep eval run <name>"}
@@ -166,7 +165,9 @@ function CasesPanel({
   readonly showToast: ShowToast;
 }) {
   const [items, setItems] = useState<ReadonlyArray<DatasetItem> | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
+  const [removeError, setRemoveError] = useState<ActionError | null>(null);
+  const [moreError, setMoreError] = useState<AlertMessage | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -191,6 +192,7 @@ function CasesPanel({
   const loadMore = async () => {
     const last = items?.at(-1)?.item_uid;
     if (!last || loadingMore) return;
+    setMoreError(null);
     setLoadingMore(true);
     try {
       const page = await fetchDatasetItems(dataset.dataset_id, last);
@@ -201,7 +203,7 @@ function CasesPanel({
       });
       setHasMore(page.length === DATASET_ITEMS_PER_REQUEST);
     } catch (err) {
-      showToast(errorText(err, "Failed to load more cases."));
+      setMoreError(errorText(err, "Failed to load more cases."));
     } finally {
       setLoadingMore(false);
     }
@@ -209,23 +211,18 @@ function CasesPanel({
 
   const remove = async (item: DatasetItem) => {
     setConfirming(null);
+    setRemoveError(null);
     try {
       await deleteDatasetItem(dataset.dataset_id, item.item_uid);
       setItems((known) => (known ?? []).filter((i) => i.item_uid !== item.item_uid));
       showToast(`Removed case ${item.item_uid} from ${dataset.name}`);
       onChanged();
     } catch (err) {
-      setError(errorText(err, "The case was not removed."));
+      setRemoveError({ id: item.item_uid, message: errorText(err, "The case was not removed.") });
     }
   };
 
-  if (error) {
-    return (
-      <div className="alert alert-danger" role="alert">
-        {error}
-      </div>
-    );
-  }
+  if (error) return <ErrorAlert error={error} />;
   if (items === null) return <div className="empty-state">Loading cases...</div>;
   if (items.length === 0) {
     return (
@@ -288,11 +285,15 @@ function CasesPanel({
                     Remove
                   </button>
                 )}
+                {removeError?.id === item.item_uid ? (
+                  <ErrorAlert error={removeError.message} className="mt-sm" />
+                ) : null}
               </td>
             </tr>
           ))}
         </tbody>
       </table>
+      <ErrorAlert error={moreError} />
       {hasMore ? (
         <div className="table-more">
           <span>
@@ -466,15 +467,15 @@ export function EvalsView({
 }) {
   const [datasets, setDatasets] = useState<ReadonlyArray<DatasetSummary> | null>(null);
   const [unsupported, setUnsupported] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [runs, setRuns] = useState<ReadonlyArray<EvalRunSummary> | null>(null);
-  const [runsError, setRunsError] = useState<string | null>(null);
+  const [runsError, setRunsError] = useState<AlertMessage | null>(null);
   const [baseline, setBaseline] = useState<string | null>(null);
   const [candidate, setCandidate] = useState<string | null>(null);
   const [cmp, setCmp] = useState<EvalCompare | null>(null);
-  const [cmpError, setCmpError] = useState<string | null>(null);
+  const [cmpError, setCmpError] = useState<AlertMessage | null>(null);
   const [single, setSingle] = useState<EvalRunDetail | null>(null);
   const [caseUid, setCaseUid] = useState<string | null>(null);
   const [showCases, setShowCases] = useState(false);
@@ -590,11 +591,7 @@ export function EvalsView({
         <UnsupportedNotice feature="Datasets & Evals" endpoint="/v1/datasets" />
       ) : (
         <>
-          {error ? (
-            <div className="alert alert-danger" role="alert">
-              {error}
-            </div>
-          ) : null}
+          <ErrorAlert error={error} />
 
           <div className="section-bar">
             <span className="sec-lbl">
@@ -713,16 +710,8 @@ export function EvalsView({
                   ) : null}
                 </div>
 
-                {runsError ? (
-                  <div className="alert alert-danger" role="alert">
-                    {runsError}
-                  </div>
-                ) : null}
-                {cmpError ? (
-                  <div className="alert alert-danger" role="alert">
-                    {cmpError}
-                  </div>
-                ) : null}
+                <ErrorAlert error={runsError} />
+                <ErrorAlert error={cmpError} />
 
                 {runs === null ? (
                   <div className="empty-state">Loading eval runs...</div>

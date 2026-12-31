@@ -84,3 +84,24 @@ test("collector reads and backfill use the same-origin console protocol and JSON
   assert.equal(post.headers.get("Content-Type"), "application/json");
   assert.deepEqual(await post.json(), {});
 });
+
+const { ErrorAlert, errorText } = await load<typeof import("../src/shared.tsx")>("shared.tsx");
+
+test("alerts show a distinct API hint as secondary text, escaped and only once", () => {
+  const render = (hint: string) => {
+    const err = new api.ApiClientError(400, "E_INVALID_INPUT", "Invalid query", hint);
+    return renderToStaticMarkup(createElement(ErrorAlert, { error: errorText(err, "Failed") }));
+  };
+  const html = render("  Try <v_traces> or v_spans.  ");
+  assert.match(html, /role="alert"/);
+  assert.match(html, /Invalid query.*error-hint">Try &lt;v_traces&gt; or v_spans\./);
+  assert.equal(render(" Invalid query "), render(""));
+  assert.doesNotMatch(render(""), /error-hint/);
+});
+
+test("alerts omit diagnostic dumps and keep useful messages without stack frames", () => {
+  const err = new api.ApiClientError(500, "E_INTERNAL", "Query failed\n    at query (app.js:1)", '{"debug":true}');
+  assert.equal(errorText(err, "Failed"), "Query failed");
+  assert.equal(errorText(new Error('{"error":"raw"}'), "Failed"), "Failed");
+  assert.equal(errorText(new SyntaxError("unexpected JSON"), "Failed"), "Failed");
+});

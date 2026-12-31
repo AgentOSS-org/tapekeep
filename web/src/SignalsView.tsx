@@ -24,6 +24,9 @@ import {
   Pill,
   type ShowToast,
   UnsupportedNotice,
+  type ActionError,
+  type AlertMessage,
+  ErrorAlert,
   errorText,
   useReconnect,
 } from "./shared";
@@ -81,6 +84,7 @@ function SignalCard({
   rule,
   canManage,
   busy,
+  error,
   onToggle,
   onTest,
   onViewTraces,
@@ -89,6 +93,7 @@ function SignalCard({
   readonly rule: SignalRule;
   readonly canManage: boolean;
   readonly busy: boolean;
+  readonly error: AlertMessage | null;
   readonly onToggle: (rule: SignalRule) => void;
   readonly onTest: (rule: SignalRule) => void;
   readonly onViewTraces: (name: string) => void;
@@ -190,6 +195,7 @@ function SignalCard({
           )}
         </span>
       </div>
+      <ErrorAlert error={error} />
     </article>
   );
 }
@@ -218,7 +224,7 @@ function NewSignalDrawer({
   const [webhook, setWebhook] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
 
   const taken = useMemo(() => rules.map((r) => r.name), [rules]);
   const nameProblem = name ? signalNameProblem(name, taken) : null;
@@ -270,6 +276,7 @@ function NewSignalDrawer({
       onClose={onClose}
       footer={
         <>
+          <ErrorAlert error={error} />
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
@@ -280,11 +287,6 @@ function NewSignalDrawer({
       }
     >
       <form id="new-signal" className="form-stack" onSubmit={(ev) => void submit(ev)}>
-        {error ? (
-          <div className="alert alert-danger" role="alert">
-            {error}
-          </div>
-        ) : null}
         <div>
           <div className="form-label">Mode</div>
           <div className="seg-group" role="group" aria-label="Rule mode">
@@ -403,7 +405,7 @@ function NewSignalDrawer({
 interface TestRun {
   readonly rule: SignalRule;
   readonly result: SignalTestResult | null;
-  readonly error: string | null;
+  readonly error: AlertMessage | null;
 }
 
 function TestRuleModal({
@@ -424,9 +426,7 @@ function TestRuleModal({
     >
       <pre className="signal-rule">{ruleExpression(rule)}</pre>
       {error ? (
-        <div className="alert alert-danger" role="alert">
-          {error}
-        </div>
+        <ErrorAlert error={error} />
       ) : !result ? (
         <div className="empty-state">Evaluating the rule...</div>
       ) : (
@@ -480,8 +480,10 @@ export function SignalsView({
 }) {
   const [rules, setRules] = useState<ReadonlyArray<SignalRule> | null>(null);
   const [unsupported, setUnsupported] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
+  const [ruleError, setRuleError] = useState<ActionError | null>(null);
+  const [backfillError, setBackfillError] = useState<AlertMessage | null>(null);
   const [backfilling, setBackfilling] = useState(false);
   const [backfillNotice, setBackfillNotice] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -542,7 +544,7 @@ export function SignalsView({
   const backfill = async () => {
     setBackfilling(true);
     setBackfillNotice(null);
-    setError(null);
+    setBackfillError(null);
     try {
       const result = await backfillSignals();
       const count = (n: number, noun: string) => `${n.toLocaleString()} ${noun}${n === 1 ? "" : "s"}`;
@@ -552,7 +554,7 @@ export function SignalsView({
       );
       await load();
     } catch (err) {
-      setError(isUnsupported(err)
+      setBackfillError(isUnsupported(err)
         ? "Upgrade tapekeepd to backfill existing traces."
         : errorText(err, "Could not backfill existing traces."));
     } finally {
@@ -562,27 +564,27 @@ export function SignalsView({
 
   const toggle = async (rule: SignalRule) => {
     setBusyId(rule.signal_id);
-    setError(null);
+    setRuleError(null);
     try {
       const saved = await updateSignal(rule.signal_id, { enabled: !rule.enabled });
       // why: a PATCH answer may leave the counters out, and the card must keep the ones it has
       replace({ ...rule, ...saved, hits_24h: rule.hits_24h, hits_7d: rule.hits_7d, daily_7d: rule.daily_7d });
       showToast(`${rule.name} ${saved.enabled ? "enabled" : "disabled"}`);
     } catch (err) {
-      setError(errorText(err, "The rule was not changed."));
+      setRuleError({ id: rule.signal_id, message: errorText(err, "The rule was not changed.") });
     } finally {
       setBusyId(null);
     }
   };
 
   const remove = async (rule: SignalRule) => {
-    setError(null);
+    setRuleError(null);
     try {
       await deleteSignal(rule.signal_id);
       showToast(`Deleted rule ${rule.name}`);
       await load();
     } catch (err) {
-      setError(errorText(err, "The rule was not deleted."));
+      setRuleError({ id: rule.signal_id, message: errorText(err, "The rule was not deleted.") });
     }
   };
 
@@ -654,11 +656,8 @@ export function SignalsView({
         <UnsupportedNotice feature="Signals" endpoint="/v1/signals" />
       ) : (
         <>
-          {error ? (
-            <div className="alert alert-danger" role="alert">
-              {error}
-            </div>
-          ) : null}
+          <ErrorAlert error={error} />
+          <ErrorAlert error={backfillError} />
           {backfillNotice ? (
             <div className="backfill-notice" role="status">
               <span>{backfillNotice}</span>
@@ -700,6 +699,7 @@ export function SignalsView({
                     rule={rule}
                     canManage={canManage}
                     busy={busyId === rule.signal_id}
+                    error={ruleError?.id === rule.signal_id ? ruleError.message : null}
                     onToggle={(r) => void toggle(r)}
                     onTest={test}
                     onViewTraces={onViewTraces}
