@@ -1,9 +1,11 @@
+import { ColHelp } from "./ColHelp";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type SignalMode,
   type SignalRule,
   type SignalSeverity,
   type SignalTestResult,
+  backfillSignals,
   createSignal,
   deleteSignal,
   fetchSignals,
@@ -104,8 +106,14 @@ function SignalCard({
           {rule.name}
         </strong>
         <div className="pill-row">
-          {judge ? <Pill tone="purple">Optional BYO LLM</Pill> : <Pill tone="ok">0-LLM</Pill>}
-          <Pill tone={badge.tone}>{badge.text}</Pill>
+          {judge ? (
+            <Pill tone="purple" title={JUDGE_NOT_RUN}>Optional BYO LLM</Pill>
+          ) : (
+            <Pill tone="ok" title="This rule runs locally without calling a language model.">0-LLM</Pill>
+          )}
+          <Pill tone={badge.tone}>
+            <ColHelp label={badge.text} tip="Recent matches for this rule. The chart shows daily hits, oldest first." />
+          </Pill>
         </div>
       </div>
       <div className="signal-desc">{rule.description || "No description."}</div>
@@ -474,6 +482,8 @@ export function SignalsView({
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [offline, setOffline] = useState(false);
+  const [backfilling, setBackfilling] = useState(false);
+  const [backfillNotice, setBackfillNotice] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [drawer, setDrawer] = useState<SignalMode | null>(null);
   const [testRun, setTestRun] = useState<TestRun | null>(null);
@@ -527,6 +537,27 @@ export function SignalsView({
     const list = (rules ?? []).map((r) => (r.signal_id === next.signal_id ? next : r));
     setRules(list);
     changed.current(list);
+  };
+
+  const backfill = async () => {
+    setBackfilling(true);
+    setBackfillNotice(null);
+    setError(null);
+    try {
+      const result = await backfillSignals();
+      const count = (n: number, noun: string) => `${n.toLocaleString()} ${noun}${n === 1 ? "" : "s"}`;
+      setBackfillNotice(
+        `Scanned ${count(result.sessions_scanned, "trace")} across ${count(result.rules_evaluated, "rule")}` +
+        ` · ${count(result.hits_added, "new hit")} · ${count(result.costs_estimated, "cost")} estimated`,
+      );
+      await load();
+    } catch (err) {
+      setError(isUnsupported(err)
+        ? "Upgrade tapekeepd to backfill existing traces."
+        : errorText(err, "Could not backfill existing traces."));
+    } finally {
+      setBackfilling(false);
+    }
   };
 
   const toggle = async (rule: SignalRule) => {
@@ -590,12 +621,27 @@ export function SignalsView({
       <PageHead
         title="Signals: Automated Behavioral & Cost Detectors"
         aside={
-          canManage && !unsupported ? (
-            <button type="button" className="btn btn-primary" onClick={() => setDrawer("deterministic")}>
-              + New Signal Rule
-            </button>
-          ) : !unsupported ? (
-            <Pill title="Only an owner or admin can create, change or delete rules">Read-only view</Pill>
+          !unsupported ? (
+            <div className="bar-group">
+              <button
+                type="button"
+                className="btn"
+                disabled={backfilling || rules === null}
+                aria-busy={backfilling}
+                title="Check up to 2,000 recent traces against enabled deterministic rules and estimate missing costs."
+                onClick={() => void backfill()}
+              >
+                {backfilling ? <span className="backfill-spinner" aria-hidden="true" /> : null}
+                Backfill existing traces
+              </button>
+              {canManage ? (
+                <button type="button" className="btn btn-primary" onClick={() => setDrawer("deterministic")}>
+                  + New Signal Rule
+                </button>
+              ) : (
+                <Pill title="Only an owner or admin can create, change or delete rules">Read-only rules</Pill>
+              )}
+            </div>
           ) : null
         }
       >
@@ -613,6 +659,14 @@ export function SignalsView({
               {error}
             </div>
           ) : null}
+          {backfillNotice ? (
+            <div className="backfill-notice" role="status">
+              <span>{backfillNotice}</span>
+              <button type="button" className="btn" onClick={() => setBackfillNotice(null)}>
+                Dismiss
+              </button>
+            </div>
+          ) : null}
           {rules === null ? (
             error ? null : (
               <div className="empty-state">Loading signal rules...</div>
@@ -621,21 +675,21 @@ export function SignalsView({
             <>
               <div className="stat-strip" aria-label="Signal totals">
                 <div className="sum-cell">
-                  <span>Rules</span>
+                  <ColHelp label="Rules" tip="All saved signal rules, including disabled rules." />
                   <strong>{totals.rules}</strong>
                 </div>
                 <div className="sum-cell">
-                  <span>Enabled</span>
+                  <ColHelp label="Enabled" tip="Rules currently checking incoming traces." />
                   <strong>{totals.enabled}</strong>
                 </div>
                 <div className="sum-cell">
-                  <span>Hits / 24h</span>
+                  <ColHelp label="Hits / 24h" tip="Matches recorded across all rules in the past 24 hours. A trace can match several rules." />
                   <strong className={totals.hits24 > 0 ? "sum-err" : undefined}>
                     {totals.hits24.toLocaleString()}
                   </strong>
                 </div>
                 <div className="sum-cell">
-                  <span>Hits / 7d</span>
+                  <ColHelp label="Hits / 7d" tip="Matches recorded across all rules in the past seven days." />
                   <strong>{totals.hits7.toLocaleString()}</strong>
                 </div>
               </div>

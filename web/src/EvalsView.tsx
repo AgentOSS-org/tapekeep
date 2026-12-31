@@ -1,3 +1,4 @@
+import { ColHelp } from "./ColHelp";
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
   type DatasetItem,
@@ -238,11 +239,11 @@ function CasesPanel({
       <table className="data-table">
         <thead>
           <tr>
-            <th>Case</th>
-            <th>Title</th>
-            <th>Origin trace</th>
-            <th>Added (UTC)</th>
-            <th aria-label="Actions" />
+            <th><ColHelp label="Case" tip="Dataset item used as a test case." /></th>
+            <th><ColHelp label="Title" tip="Name given to the test case when it was added." /></th>
+            <th><ColHelp label="Origin trace" tip="Open the trace this case came from. Cases added directly have no source trace." /></th>
+            <th><ColHelp label="Added (UTC)" tip="Date and time the case was added to the dataset, in UTC." /></th>
+            <th className="num-cell"><ColHelp label="Actions" tip="Remove this case from the dataset." /></th>
           </tr>
         </thead>
         <tbody>
@@ -418,11 +419,11 @@ function SingleRun({ detail }: { readonly detail: EvalRunDetail }) {
       <table className="data-table">
         <thead>
           <tr>
-            <th>Case</th>
-            <th>Result</th>
-            <th className="num-cell">Latency</th>
-            <th className="num-cell">Cost</th>
-            <th>Error</th>
+            <th><ColHelp label="Case" tip="Dataset item used as a test case." /></th>
+            <th><ColHelp label="Result" tip="Whether this case passed the evaluation." /></th>
+            <th className="num-cell"><ColHelp label="Latency" tip="Time the evaluation took to produce a result for this case." /></th>
+            <th className="num-cell"><ColHelp label="Cost" tip="Reported cost to run this case, in US dollars." /></th>
+            <th><ColHelp label="Error" tip="Error message recorded while running the case, if any." /></th>
           </tr>
         </thead>
         <tbody>
@@ -637,7 +638,7 @@ export function EvalsView({
                   <span className="card-sub">{d.description || "No description."}</span>
                   <span className="dataset-foot">
                     {isNumber(d.latest_pass_rate) ? (
-                      <Pill tone={passTone(d.latest_pass_rate)}>
+                      <Pill tone={passTone(d.latest_pass_rate)} title="Share of cases that passed in the latest run.">
                         {formatPct(d.latest_pass_rate)} latest pass rate
                       </Pill>
                     ) : (
@@ -699,9 +700,15 @@ export function EvalsView({
                   </div>
                   {summary ? (
                     <div className="pill-row">
-                      <Pill tone={DELTA_PILL[summary.passRate.tone]}>{summary.passRate.text}</Pill>
-                      <Pill tone={DELTA_PILL[summary.cost.tone]}>{summary.cost.text}</Pill>
-                      <Pill tone={DELTA_PILL[summary.p95.tone]}>{summary.p95.text}</Pill>
+                      <Pill tone={DELTA_PILL[summary.passRate.tone]}>
+                        <ColHelp label={summary.passRate.text} tip="Share of cases that passed in each run. The change is in percentage points." />
+                      </Pill>
+                      <Pill tone={DELTA_PILL[summary.cost.tone]}>
+                        <ColHelp label={summary.cost.text} tip="Total cost in US dollars for each run and the percentage change from baseline." />
+                      </Pill>
+                      <Pill tone={DELTA_PILL[summary.p95.tone]}>
+                        <ColHelp label={summary.p95.text} tip="95% of cases finished within this time. Lower times mean faster runs." />
+                      </Pill>
                     </div>
                   ) : null}
                 </div>
@@ -745,13 +752,13 @@ export function EvalsView({
                     <table className="data-table">
                       <thead>
                         <tr>
-                          <th>Case</th>
-                          <th>Origin trace</th>
-                          <th>Baseline</th>
-                          <th>Candidate</th>
-                          <th className="num-cell">Latency Δ</th>
-                          <th className="num-cell">Cost Δ</th>
-                          <th>Status</th>
+                          <th><ColHelp label="Case" tip="Dataset item used as a test case." /></th>
+                          <th><ColHelp label="Origin trace" tip="Open the trace this case came from. Cases added directly have no source trace." /></th>
+                          <th><ColHelp label="Baseline" tip="Result from the reference run." /></th>
+                          <th><ColHelp label="Candidate" tip="Result from the run being compared with the baseline." /></th>
+                          <th className="num-cell"><ColHelp label="Latency Δ" tip="Candidate time minus baseline time. Negative values mean the candidate was faster." /></th>
+                          <th className="num-cell"><ColHelp label="Cost Δ" tip="Candidate cost minus baseline cost in US dollars. Negative values mean the candidate cost less." /></th>
+                          <th><ColHelp label="Status" tip="How the outcome changed between runs, including cases added or removed." /></th>
                         </tr>
                       </thead>
                       <tbody>

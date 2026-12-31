@@ -98,7 +98,15 @@ export function sortRows(
     .map((entry) => entry.row);
 }
 
+// SQLite returns 0/1 and Postgres returns booleans. A query may omit provenance altogether.
+export function sqlCost(name: string, value: unknown, flag: unknown) {
+  if (name !== "cost_usd" || (typeof flag !== "boolean" && flag !== 0 && flag !== 1)) return null;
+  const amount = asNumber(value);
+  return amount === null ? null : { cost_usd: amount, cost_estimated: Boolean(flag) };
+}
+
 export interface ChartBar {
+  readonly cost: ReturnType<typeof sqlCost>;
   readonly label: string;
   readonly value: number;
   readonly pct: number;
@@ -126,9 +134,10 @@ export function extractChart(
   options: { readonly valueColumn?: string | null; readonly sql?: string } = {},
 ): Chart | null {
   if (table.rows.length === 0) return null;
-  const numeric = numericColumns(table);
+  const estimate = table.columns.includes("cost_usd") ? table.columns.indexOf("cost_estimated") : -1;
+  const numeric = numericColumns(table).filter((i) => i !== estimate);
   if (numeric.length === 0) return null;
-  const textColumns = table.columns.map((_, i) => i).filter((i) => !numeric.includes(i));
+  const textColumns = table.columns.map((_, i) => i).filter((i) => i !== estimate && !numeric.includes(i));
   // why: a result of numbers only still needs a name for each bar, so its first column becomes that name
   const labelAt = textColumns.length > 0 ? textColumns.slice(0, 2) : numeric.length > 1 ? [numeric[0]!] : [];
   const valueAt = numeric.filter((i) => !labelAt.includes(i));
@@ -153,6 +162,7 @@ export function extractChart(
       value,
       pct: max > 0 ? (Math.abs(value) / max) * 100 : 0,
       text: formatCell(value),
+      cost: sqlCost(valueColumn, value, row[estimate]),
     };
   });
   return {

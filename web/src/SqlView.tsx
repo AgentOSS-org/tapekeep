@@ -1,3 +1,5 @@
+import { ColHelp } from "./ColHelp";
+import { Cost } from "./Cost";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type SqlResult, isAbort, isUnsupported, runSqlQuery } from "./api";
 import { CopyButton, PageHead, Pill, UnsupportedNotice, errorText } from "./shared";
@@ -10,12 +12,38 @@ import {
   numericColumns,
   readOnlyProblem,
   sortRows,
+  sqlCost,
   sqlPresets,
   toCsv,
 } from "./sqlResults";
 
 const LIMITS: ReadonlyArray<number> = [50, 200, 500, 1000];
 const VIEWS = "v_traces · v_spans · v_scores · v_signals · v_signal_hits · v_datasets · v_eval_runs";
+
+const COLUMN_HELP = new Map([
+  ["repo_slug", "Repository where the traces were recorded."],
+  ["traces", "Number of traces in this group."],
+  ["cache_pct", "Average share of input tokens read from cache, in percent."],
+  ["spend_usd", "Total trace cost in US dollars, including any estimates."],
+  ["cached_tokens", "Input tokens read from cache across these traces."],
+  ["signal", "Rule that matched the trace."],
+  ["source", "Harness or SDK that produced the trace."],
+  ["hits", "Number of matches for this rule and source."],
+  ["avg_trace_cost", "Average cost in US dollars of matching traces, including any estimates."],
+  ["run_uid", "Unique ID of the evaluation run."],
+  ["dataset_name", "Dataset used for this run."],
+  ["git_sha", "Git commit evaluated in this run."],
+  ["model", "Model used for this run."],
+  ["pass_pct", "Percentage of cases that passed."],
+  ["p95_ms", "95% of cases finished within this many milliseconds."],
+  ["cost_usd", "Cost in US dollars. Select cost_estimated on traces or spans to identify estimates."],
+  ["cost_estimated", "True when the cost includes an estimate from model prices and token counts."],
+]);
+
+function renderCell(name: string, value: unknown, estimate: unknown) {
+  const cost = sqlCost(name, value, estimate);
+  return cost ? <Cost record={cost} /> : formatCell(value);
+}
 
 function downloadText(filename: string, text: string, mime: string): void {
   const url = URL.createObjectURL(new Blob([text], { type: mime }));
@@ -98,6 +126,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
   };
 
   const result = shown?.result ?? null;
+  const estimateColumn = result?.columns.indexOf("cost_estimated") ?? -1;
   const chart = useMemo(
     () => (shown ? extractChart(shown.result, { valueColumn: metric, sql: shown.sql }) : null),
     [shown, metric],
@@ -153,7 +182,9 @@ export function SqlView({ backend }: { readonly backend: string }) {
           <div className="grid-2">
             <div className="card">
               <div className="card-header">
-                <strong className="card-title">Read-Only SQL Query</strong>
+                <strong className="card-title">
+                  <ColHelp label="Read-Only SQL Query" tip="Choose a preset to run it, or edit a single SELECT query and press Ctrl or ⌘ + Enter." />
+                </strong>
                 <div className="bar-group">
                   <label className="run-pick">
                     <span>Limit</span>
@@ -196,8 +227,8 @@ export function SqlView({ backend }: { readonly backend: string }) {
                   }
                 }}
               />
-              <div className="sql-views" title="The only tables a query may read">
-                Views: {VIEWS}
+              <div className="sql-views">
+                <ColHelp label="Views" tip="Queries can read these views. Each view includes only records you have permission to see." /> {VIEWS}
               </div>
               <div className="sql-views" title="What reads the same on SQLite and PostgreSQL">
                 Dates are text: started_at &gt;= &apos;2026-12-01&apos; · yes/no columns: WHERE enabled
@@ -220,7 +251,9 @@ export function SqlView({ backend }: { readonly backend: string }) {
 
             <div className="card">
               <div className="card-header">
-                <strong className="card-title">{shown?.title ?? "Visual breakdown"}</strong>
+                <strong className="card-title">
+                  <ColHelp label={shown?.title ?? "Visual breakdown"} tip="Bars compare a numeric column across the first rows returned by the query." />
+                </strong>
                 <span className="sql-timing">
                   {result
                     ? `${result.elapsed_ms.toLocaleString("en-US", { maximumFractionDigits: 1 })} ms · ${result.backend}`
@@ -263,7 +296,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
                         key={`${at}-${bar.label}`}
                         className="chart-bar-row"
                         role="listitem"
-                        title={`${bar.label}: ${bar.text} ${chart.valueColumn}`}
+                        title={`${bar.label}: ${bar.cost?.cost_estimated ? "~" : ""}${bar.text} ${chart.valueColumn}`}
                       >
                         <span className="chart-bar-label">{bar.label}</span>
                         <svg
@@ -283,7 +316,9 @@ export function SqlView({ backend }: { readonly backend: string }) {
                             ry="3"
                           />
                         </svg>
-                        <span className="chart-bar-val">{bar.text}</span>
+                        <span className="chart-bar-val">
+                          {bar.cost ? <Cost record={bar.cost} /> : bar.text}
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -311,7 +346,9 @@ export function SqlView({ backend }: { readonly backend: string }) {
           <div className="card">
             <div className="card-header">
               <div className="bar-group">
-                <strong className="card-title">Result Rows</strong>
+                <strong className="card-title">
+                  <ColHelp label="Result Rows" tip="Click a column to sort the returned rows. CSV exports use the current sort order." />
+                </strong>
                 {result ? (
                   <Pill>
                     {result.row_count.toLocaleString()} row{result.row_count === 1 ? "" : "s"}
@@ -353,17 +390,15 @@ export function SqlView({ backend }: { readonly backend: string }) {
                             className={numeric.includes(col) ? "num-cell" : undefined}
                             aria-sort={dir === "asc" ? "ascending" : dir === "desc" ? "descending" : "none"}
                           >
-                            <button
-                              type="button"
-                              className="th-sort"
-                              title={`Sort by ${name}`}
-                              onClick={() => sortBy(col)}
+                            <ColHelp
+                              label={name}
+                              tip={`${COLUMN_HELP.get(name) ?? "Column returned by your query."} Click to sort ascending, descending, then reset.`}
+                              onSort={() => sortBy(col)}
                             >
-                              {name}
                               <span className="th-arrow" aria-hidden="true">
                                 {dir === "asc" ? "▲" : dir === "desc" ? "▼" : ""}
                               </span>
-                            </button>
+                            </ColHelp>
                           </th>
                         );
                       })}
@@ -372,7 +407,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
                   <tbody>
                     {rows.map((row, at) => (
                       <tr key={at}>
-                        {result.columns.map((_, col) => (
+                        {result.columns.map((name, col) => (
                           <td
                             key={col}
                             className={
@@ -383,7 +418,7 @@ export function SqlView({ backend }: { readonly backend: string }) {
                                   : "mono"
                             }
                           >
-                            {formatCell(row[col])}
+                            {renderCell(name, row[col], row[estimateColumn])}
                           </td>
                         ))}
                       </tr>

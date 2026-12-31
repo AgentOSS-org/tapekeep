@@ -11,6 +11,7 @@ import {
   orderByColumn,
   readOnlyProblem,
   sortRows,
+  sqlCost,
   sqlPresets,
   toCsv,
 } from "../src/sqlResults.ts";
@@ -173,4 +174,19 @@ test("the three presets read only the documented views and use dates both databa
   }
   assert.match(presets[0]!.sql, /started_at >= '2026-12-01'/);
   assert.match(presets[1]!.sql, /created_at >= '2026-12-24'/);
+});
+
+test("SQL cost provenance follows the matching row and stays out of chart axes", () => {
+  const chart = extractChart({
+    columns: ["cost_usd", "cost_estimated"],
+    rows: [[null, 0], [0.42, 1], ["0.03", 0]],
+  })!;
+  assert.deepEqual(chart.choices, ["cost_usd"]);
+  assert.deepEqual(chart.bars.map((bar) => bar.cost), [
+    { cost_usd: 0.42, cost_estimated: true },
+    { cost_usd: 0.03, cost_estimated: false },
+  ]);
+  assert.equal(sqlCost("cost_usd", "0.03", true)?.cost_estimated, true);
+  assert.equal(sqlCost("cost_usd", "0.03", undefined), null);
+  assert.equal(sqlCost("traces", 42, true), null);
 });

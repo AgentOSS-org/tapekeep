@@ -50,8 +50,11 @@ import {
   revokeAdminToken,
   setSignInExpiredHandler,
 } from "./api";
+import { ColHelp } from "./ColHelp";
+import { Cost } from "./Cost";
+import { useCollectors } from "./collectors";
 import { EvalsView } from "./EvalsView";
-import { formatDurationMs, formatScore, formatUsd, isNumber, scoreTone, shortUid } from "./format";
+import { formatDurationMs, formatRelativeAge, formatScore, isNumber, scoreTone, shortUid } from "./format";
 import { SignalsView } from "./SignalsView";
 import { AddToDatasetModal, ScorePanel } from "./SpanPanels";
 import { SqlView } from "./SqlView";
@@ -341,18 +344,6 @@ function shortRepo(slug: string | null): string {
   return withoutScheme.startsWith("github.com/") ? withoutScheme.slice(11) : withoutScheme;
 }
 
-function formatRelativeAge(iso: string): string {
-  const ms = Date.parse(iso);
-  if (Number.isNaN(ms)) return iso.slice(0, 10);
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 60) return `${diffSec}s`;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h`;
-  return `${Math.floor(diffHr / 24)}d`;
-}
-
 function formatPrettyJson(raw: string): string {
   try {
     return JSON.stringify(JSON.parse(raw), null, 2);
@@ -525,7 +516,8 @@ function useLiveTail(signedIn: boolean): {
   useEffect(() => {
     if (!signedIn || paused) return;
     const tell = (event: LiveEvent) => {
-      for (const listener of [...listeners.current]) listener(event);
+      const subscribers = [...listeners.current];
+      for (const listener of subscribers) listener(event);
     };
     let pollTimer = 0;
     const tail = openLiveTail({
@@ -577,8 +569,7 @@ function useLiveTail(signedIn: boolean): {
 const LIVE_TEXT: Readonly<Record<LiveState, { readonly label: string; readonly title: string }>> = {
   live: {
     label: "LIVE",
-    title:
-      "Live tail is on: new traces, signal hits and scores arrive from /v1/stream as they are ingested. Click to pause.",
+    title: "Live browser stream connected to server. Click to pause.",
   },
   connecting: { label: "CONNECTING", title: "Opening the live stream. Click to pause." },
   reconnecting: {
@@ -625,6 +616,8 @@ export function App() {
   const [datasetCount, setDatasetCount] = useState<number | null>(null);
   const { toast, showToast } = useToast();
   const live = useLiveTail(me !== null);
+  const collectors = useCollectors(me?.actor_handle, live.feed);
+  const self = collectors?.self;
   const listSnapshot = useRef<SessionListSnapshot | null>(null);
   const restoreList = useRef(false);
   const lastPerson = useRef<string | null>(null);
@@ -922,6 +915,12 @@ export function App() {
           ) : null}
         </div>
         <div className="topbar-right">
+          {self ? (
+            <span className="collector-pill" data-state={self.state} title={self.title}>
+              <span className="collector-dot" aria-hidden="true" />
+              {self.label}
+            </span>
+          ) : null}
           <LivePill state={live.state} onToggle={live.toggle} />
           {stats ? (
             <div className="kpi-ticker" aria-label="Archive summary metrics">
@@ -974,6 +973,7 @@ export function App() {
             onProblem={setNotice}
             live={live.feed}
             signalRules={signalRules}
+            collectors={collectors}
           />
         ) : null}
         {route.kind === "session" ? (
@@ -1480,7 +1480,7 @@ const SessionListRow = memo(function SessionListRow({
           ) : null}
           <span>
             {formatCachePct(s)}
-            {wide && isNumber(s.cost_usd) ? ` · ${formatUsd(s.cost_usd)}` : ""}
+            {wide && isNumber(s.cost_usd) ? <> · <Cost record={s} /></> : null}
           </span>
         </span>
       </td>
@@ -1506,6 +1506,7 @@ function SessionsView({
   onProblem,
   live,
   signalRules,
+  collectors,
 }: {
   readonly onOpen: (uid: string) => void;
   readonly onRefreshed: () => void;
@@ -1514,6 +1515,7 @@ function SessionsView({
   readonly onProblem: (message: string | null) => void;
   readonly live: LiveFeed;
   readonly signalRules: ReadonlyArray<SignalRule> | null;
+  readonly collectors: ReturnType<typeof useCollectors>;
 }) {
   const [initial] = useState(() => filtersFromSearch(window.location.search));
   const [snapshot] = useState(() =>
@@ -1870,18 +1872,25 @@ function SessionsView({
               {counts ? facets.total.toLocaleString() : ""}
             </span>
           </button>
-          {facets.by_actor.map(([handle, count]) => (
-            <button
-              key={handle}
-              type="button"
-              className="facet-btn"
-              aria-pressed={actor === handle}
-              onClick={() => setActor((cur) => (cur === handle ? "" : handle))}
-            >
-              <span className="facet-label mono">@{handle}</span>
-              <span className="facet-count">{count.toLocaleString()}</span>
-            </button>
-          ))}
+          {facets.by_actor.map(([handle, count]) => {
+            const dev = collectors?.developers.get(handle);
+            return (
+              <button
+                key={handle}
+                type="button"
+                className="facet-btn"
+                title={dev?.facet}
+                aria-pressed={actor === handle}
+                onClick={() => setActor((cur) => (cur === handle ? "" : handle))}
+              >
+                <span className="facet-label mono">
+                  {dev ? <span className="collector-dot" data-state={dev.state} aria-hidden="true" /> : null}
+                  @{handle}
+                </span>
+                <span className="facet-count">{count.toLocaleString()}</span>
+              </button>
+            );
+          })}
         </div>
 
         <div>
@@ -2101,7 +2110,7 @@ function SessionsView({
                   <>
                     <col className="col-signals" />
                     <col className="col-score" />
-                    <col className="col-latency" />
+                    <col className="col-duration" />
                   </>
                 ) : null}
                 <col className="col-ev" />
@@ -2111,21 +2120,21 @@ function SessionsView({
               </colgroup>
               <thead>
                 <tr>
-                  <th>{wide ? "Trace / Title" : "Session"}</th>
-                  <th>Dev</th>
-                  <th>{wide ? "Source" : "Harness"}</th>
-                  <th>Repo</th>
+                  <th><ColHelp label={wide ? "Trace / Title" : "Session"} tip="Trace title and related sub-agents. Open a row to inspect its events." /></th>
+                  <th><ColHelp label="Dev" tip="Developer who uploaded the trace. Click a handle to filter by developer." /></th>
+                  <th><ColHelp label={wide ? "Source" : "Harness"} tip="Harness or SDK that produced this trace." /></th>
+                  <th><ColHelp label="Repo" tip="Repository where the session ran, when available." /></th>
                   {wide ? (
                     <>
-                      <th>Signals</th>
-                      <th>Score</th>
-                      <th className="num-cell">Latency</th>
+                      <th><ColHelp label="Signals" tip="Rules that matched this trace. Click a badge to filter by rule." /></th>
+                      <th><ColHelp label="Score" tip="Average of the scores recorded for this trace." /></th>
+                      <th className="num-cell"><ColHelp label="Duration" tip="Total wall-clock time from first to last event in the trace. Click a row to inspect per-step span latency and TTFT." /></th>
                     </>
                   ) : null}
-                  <th className="num-cell">Ev</th>
-                  <th>{wide ? "Cache / Cost" : "Cache"}</th>
-                  <th className="num-cell">Err</th>
-                  <th className="num-cell">Age</th>
+                  <th className="num-cell"><ColHelp label="Ev" tip="Number of events recorded in this trace." /></th>
+                  <th><ColHelp label={wide ? "Cache / Cost" : "Cache"} tip="Share of input tokens read from cache. Trace cost is in US dollars when available. A tilde marks an estimate." /></th>
+                  <th className="num-cell"><ColHelp label="Err" tip="Number of tool errors in this trace." /></th>
+                  <th className="num-cell"><ColHelp label="Age" tip="Time since the last event in the trace." /></th>
                 </tr>
               </thead>
               <tbody>
@@ -2551,7 +2560,7 @@ function SessionDetailView({
   const inspectedScores = inspectedSpan ? (scoreOfSpan.get(inspectedSpan.event.event_uid) ?? []) : [];
   const inspectedParent =
     inspectedSpan && canFold && inspectedSpan.depth > 0
-      ? [...filteredSpans.slice(0, inspectedIdx)].reverse().find((s) => s.depth < inspectedSpan.depth)
+      ? filteredSpans.slice(0, inspectedIdx).reverse().find((s) => s.depth < inspectedSpan.depth)
       : undefined;
 
   const onScoreCreated = (score: ScoreRecord) => {
@@ -2751,7 +2760,7 @@ function SessionDetailView({
               title="Show or hide the scores on this whole trace"
               onClick={() => setShowScores((v) => !v)}
             >
-              {formatUsd(session.cost_usd)} / {formatScore(avgScore)}
+              <Cost record={session} detail /> / {formatScore(avgScore)}
             </button>
           </div>
         ) : null}
@@ -3289,8 +3298,8 @@ function SessionDetailView({
                   </Pill>
                 ) : null}
                 {isNumber(inspectedSpan.event.cost_usd) ? (
-                  <Pill title="Estimated cost of this span">
-                    Cost: {formatUsd(inspectedSpan.event.cost_usd)}
+                  <Pill>
+                    Cost: <Cost record={inspectedSpan.event} detail />
                   </Pill>
                 ) : null}
                 {session.redactor_version ? (
