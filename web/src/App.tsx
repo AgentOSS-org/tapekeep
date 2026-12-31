@@ -26,8 +26,10 @@ import {
   type SessionFamily,
   type SessionKind,
   type SessionSummary,
+  type SignalHit,
   type SignalRule,
   type StoredEvent,
+  deleteScore,
   fetchAdminOverview,
   fetchDatasets,
   fetchExport,
@@ -56,10 +58,13 @@ import { Cost } from "./Cost";
 import { useCollectors } from "./collectors";
 import { EvalsView } from "./EvalsView";
 import { formatDurationMs, formatRelativeAge, formatScore, isNumber, scoreTone, shortUid } from "./format";
+import { FindingRow, Flag } from "./Findings";
 import { SignalsView } from "./SignalsView";
 import { AddToDatasetModal, ScorePanel } from "./SpanPanels";
 import { SqlView } from "./SqlView";
 import {
+  CopyButton,
+  Field,
   type LiveEvent,
   type LiveFeed,
   Pill,
@@ -83,6 +88,7 @@ import {
   severityTone,
   signalFacets,
   sortedBadges,
+  traceFindings,
 } from "./signals";
 import {
   type ComputedSpan,
@@ -103,7 +109,7 @@ type Route =
   | { readonly kind: "admin" };
 
 type ZoomLevel = 1 | 2 | 4 | 8 | 16 | 32;
-type SpanFilter = "all" | "tools" | "errors" | "redacted" | "empty";
+type SpanFilter = "all" | "tools" | "errors" | "redacted" | "empty" | "flagged";
 
 interface MinimapSlot {
   readonly key: string;
@@ -111,6 +117,7 @@ interface MinimapSlot {
   readonly width: number;
   readonly tone: ComputedSpan["barTone"];
   readonly hasRedaction: boolean;
+  readonly flagged: ComputedSpan | undefined;
   readonly selected: boolean;
   readonly span: ComputedSpan;
   readonly count: number;
@@ -443,6 +450,7 @@ function emptyRecordsHidden(count: number): string {
 function buildMinimapSlots(
   spans: ReadonlyArray<ComputedSpan>,
   selectedUid: string | null,
+  flaggedEvents: ReadonlyMap<string, unknown>,
 ): ReadonlyArray<MinimapSlot> {
   if (spans.length === 0) return [];
   const maxBuckets = 240;
@@ -455,10 +463,12 @@ function buildMinimapSlots(
     const endIdx = Math.max(startIdx + 1, Math.floor(((b + 1) * spans.length) / bucketCount));
     let chosen = spans[startIdx]!;
     let hasRedaction = false;
+    let flagged: ComputedSpan | undefined;
     let selected = false;
 
     for (let i = startIdx; i < endIdx; i += 1) {
       const candidate = spans[i]!;
+      if (!flagged && flaggedEvents.has(candidate.event.event_uid)) flagged = candidate;
       if (candidate.event.redaction_count > 0) hasRedaction = true;
       if (candidate.event.event_uid === selectedUid) {
         selected = true;
@@ -474,6 +484,7 @@ function buildMinimapSlots(
       width: Math.max(2, slotWidth - (bucketCount > 80 ? 0.5 : 1.5)),
       tone: chosen.barTone,
       hasRedaction,
+      flagged,
       selected,
       span: chosen,
       count: endIdx - startIdx,
@@ -979,6 +990,7 @@ export function App() {
         {route.kind === "session" ? (
           <SessionDetailView
             key={route.uid}
+            signalRules={signalRules}
             uid={route.uid}
             onOpen={handleOpenSession}
             onBack={handleBackToSessions}
@@ -2199,6 +2211,7 @@ function averageScore(scores: ReadonlyArray<ScoreRecord>): number | null {
 }
 
 function SessionDetailView({
+  signalRules,
   uid,
   onOpen,
   onBack,
@@ -2213,6 +2226,7 @@ function SessionDetailView({
   readonly onProblem: (message: AlertMessage | null) => void;
   readonly live: LiveFeed;
   readonly showToast: ShowToast;
+  readonly signalRules: readonly SignalRule[] | null;
   readonly onDatasetsChanged: () => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
@@ -2234,6 +2248,27 @@ function SessionDetailView({
   const [hoveredSpan, setHoveredSpan] = useState<ComputedSpan | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
   const [folded, setFolded] = useState<ReadonlySet<string>>(EMPTY_SET);
+  const [hits, setHits] = useState<readonly SignalHit[]>([]);
+  const [hitError, setHitError] = useState<AlertMessage | null>(null);
+  const [hitTick, setHitTick] = useState(0);
+  useEffect(() => {
+    const request = new AbortController();
+    fetchSignalHits({ session: uid, limit: 500 }, request.signal)
+      .then((list) => {
+        setHits(list);
+        setHitError(null);
+      })
+      .catch((err) => {
+        if (!request.signal.aborted && !isUnsupported(err)) {
+          setHitError(errorText(err, "Could not load signal findings."));
+        }
+      });
+    return () => request.abort();
+  }, [uid, attempt, hitTick]);
+  const { findings, byEvent } = useMemo(
+    () => traceFindings(hits, signalRules ?? [], detail?.events ?? []),
+    [hits, signalRules, detail],
+  );
   const [scores, setScores] = useState<ReadonlyArray<ScoreRecord>>([]);
   const [scoresError, setScoresError] = useState<AlertMessage | null>(null);
   const [scoresOff, setScoresOff] = useState(false);
@@ -2313,6 +2348,7 @@ function SessionDetailView({
   useEffect(
     () =>
       live.subscribe((event) => {
+        if (event.type === "signal_hit" && event.data.session_uid === uid) setHitTick((n) => n + 1);
         if (event.type === "score_created" && event.data.session_uid === uid) {
           setScoreTick((n) => n + 1);
         } else if (event.type === "trace_ingested" && event.data.session_uid === uid) {
@@ -2325,10 +2361,12 @@ function SessionDetailView({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // Findings and score controls can resize the virtualized viewport after the trace renders.
     const syncSize = () => setViewportH(el.clientHeight || 640);
     syncSize();
-    window.addEventListener("resize", syncSize);
-    return () => window.removeEventListener("resize", syncSize);
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(el);
+    return () => observer.disconnect();
   }, [fullScreen, detail]);
 
   const { spans: allSpans, totalMs, nested } = useMemo(
@@ -2371,9 +2409,10 @@ function SessionDetailView({
 
   const unfoldedSpans = useMemo(() => {
     const needle = spanSearch.trim().toLowerCase();
-    const rest = spanFilter === "redacted" ? allSpans : shownSpans;
+    const rest = spanFilter === "redacted" || spanFilter === "flagged" ? allSpans : shownSpans;
     const from = spanFilter === "empty" ? emptySpans : rest;
     return from.filter((s) => {
+      if (spanFilter === "flagged" && !byEvent.has(s.event.event_uid)) return false;
       if (spanFilter === "tools" && !(s.kindTone === "tool" || s.event.tool_name)) return false;
       if (spanFilter === "errors" && s.kindTone !== "err") return false;
       if (spanFilter === "redacted" && s.event.redaction_count <= 0) return false;
@@ -2383,7 +2422,7 @@ function SessionDetailView({
       }
       return true;
     });
-  }, [allSpans, shownSpans, emptySpans, spanFilter, spanSearch]);
+  }, [allSpans, shownSpans, emptySpans, spanFilter, spanSearch, byEvent]);
 
   // why: a filter or a search has to find spans inside a folded parent too, so folding only applies to the whole tree
   const canFold = nested && spanFilter === "all" && spanSearch.trim() === "";
@@ -2428,8 +2467,8 @@ function SessionDetailView({
   const inspectedLink = inspectedUid ? familyLinks.get(inspectedUid) : undefined;
 
   const minimapSlots = useMemo(
-    () => buildMinimapSlots(filteredSpans, inspectedUid),
-    [filteredSpans, inspectedUid],
+    () => buildMinimapSlots(filteredSpans, inspectedUid, byEvent),
+    [filteredSpans, inspectedUid, byEvent],
   );
 
   const rowHeight = denseRows ? 23 : 30;
@@ -2460,6 +2499,25 @@ function SessionDetailView({
     },
     [scrollToSpan],
   );
+
+  const onlyFlagged = () => {
+    setSpanFilter("flagged");
+    setSpanSearch("");
+    setActiveIdx(0);
+    scrollRef.current?.scrollTo(0, 0);
+  };
+  const jumpToFinding = (id: string) => {
+    const pos = shownSpans.findIndex((s) => s.event.event_uid === id);
+    const list = pos < 0 ? emptySpans : shownSpans;
+    const idx = pos < 0 ? list.findIndex((s) => s.event.event_uid === id) : pos;
+    const span = list[idx];
+    if (!span) return;
+    setSpanSearch("");
+    setFolded(EMPTY_SET);
+    setSpanFilter(pos < 0 ? "empty" : "all");
+    openSpan(span, idx);
+    window.requestAnimationFrame(() => scrollToSpan(span, idx));
+  };
 
   const jumpNextError = useCallback(() => {
     // why: the next error may sit inside a folded parent, so the search runs over the open tree and unfolds it
@@ -2569,6 +2627,20 @@ function SessionDetailView({
     setScores((known) => [score, ...known.filter((s) => s.score_uid !== score.score_uid)]);
     showToast(
       `Recorded ${score.name} ${formatScore(score.value_num)} on ${score.event_uid ? "span" : "trace"} ${shortUid(score.event_uid ?? score.session_uid)}`,
+      {
+        label: "Undo",
+        run: () => {
+          showToast("Removing score…");
+          void deleteScore(score.score_uid).then(() => {
+            onScoreDeleted(score.score_uid);
+            showToast("Score removed");
+          }).catch(err => {
+            const error = errorText(err, "Could not undo the score.");
+            showToast(typeof error === "string" ? error : error.message);
+            setScoresError(error);
+          });
+        },
+      },
     );
   };
   const onScoreDeleted = (scoreUid: string) => {
@@ -2647,7 +2719,7 @@ function SessionDetailView({
           {counts.errors > 0 ? (
             <span className="badge badge-danger">{counts.errors} err</span>
           ) : null}
-          {sessionSignals.map((badge) => (
+          {sessionSignals.filter(b => !findings.some(f => f.hit.signal_id === b.signal_id)).map((badge) => (
             <Pill
               key={badge.name}
               tone={severityTone(badge.severity)}
@@ -2716,6 +2788,16 @@ function SessionDetailView({
           </ExportLink>
         </div>
       </div>
+
+      <ErrorAlert error={hitError} />
+      {findings.length > 0 && (
+        <section className="finding-strip" aria-label="Signal findings">
+          {findings.map((f) => (
+            <FindingRow key={f.hit.hit_uid} finding={f} count={byEvent.size}
+              onJump={jumpToFinding} onFilter={onlyFlagged} />
+          ))}
+        </section>
+      )}
 
       <div className={showCostCell ? "summary-strip summary-strip-7" : "summary-strip"}>
         <div className="sum-cell">
@@ -2828,6 +2910,10 @@ function SessionDetailView({
             >
               Redacted {counts.redacted}
             </button>
+            {findings.length > 0 && (
+              <button type="button" className="seg-btn" aria-pressed={spanFilter === "flagged"}
+                onClick={onlyFlagged}>Flagged {byEvent.size}</button>
+            )}
             {counts.empty > 0 ? (
               <button
                 type="button"
@@ -2969,6 +3055,13 @@ function SessionDetailView({
                     if (pos >= 0) openSpan(slot.span, pos, true);
                   }}
                 />
+                {slot.flagged && (
+                  <path className="mm-flag" d="M0 11V1H9L7 4L9 7H0"
+                    transform={`translate(${Math.min(990, slot.x + slot.width / 2 - 1)} 0)`}
+                    onClick={() => openSpan(slot.flagged!, filteredSpans.indexOf(slot.flagged!), true)}>
+                    <title>Flagged span #{slot.flagged.event.seq_num}</title>
+                  </path>
+                )}
                 {slot.hasRedaction ? (
                   <circle
                     className="mm-red-dot"
@@ -3035,6 +3128,7 @@ function SessionDetailView({
                   const link = familyLinks.get(span.event.event_uid);
                   const isFolded = canFold && folded.has(span.event.event_uid);
                   const inside = hiddenUnder.get(span.event.event_uid) ?? 0;
+                  const flags = byEvent.get(span.event.event_uid);
                   const rowScore = averageScore(scoreOfSpan.get(span.event.event_uid) ?? []);
                   const rowCls = [
                     "wf-row",
@@ -3092,6 +3186,12 @@ function SessionDetailView({
                         <span className="wf-summary" title={span.summary}>
                           {span.summary}
                         </span>
+                        {flags?.length ? (
+                          <span className={`row-flag finding-${severityTone(flags[0]!.hit.severity)}`}
+                            title={flags.map(f => f.hit.signal_name).join(", ")}>
+                            <Flag/><span>{flags[0]!.hit.signal_name}{flags.length > 1 ? ` +${flags.length-1}` : ""}</span>
+                          </span>
+                        ) : null}
                         {inside > 0 ? (
                           <span className="pill wf-inside" title={`${inside} spans folded inside`}>
                             +{inside}
@@ -3234,7 +3334,10 @@ function SessionDetailView({
               </div>
             </div>
 
-            <div className="pullout-body" tabIndex={0}>
+            <div className="pullout-body" tabIndex={0} key={inspectedSpan.event.event_uid}>
+              {byEvent.get(inspectedSpan.event.event_uid)?.map(f => (
+                <FindingRow key={f.hit.hit_uid} finding={f} event={inspectedSpan.event} />
+              ))}
               <div className="kv-grid">
                 <span className="kv-k">Timestamp</span>
                 <span className="kv-v">
@@ -3398,6 +3501,7 @@ function SessionDetailView({
 
       {promotion ? (
         <AddToDatasetModal
+          events={events}
           sessionUid={session.session_uid}
           eventUid={promotion.eventUid}
           defaultTitle={promotion.title}
@@ -3593,10 +3697,18 @@ function loadSavedAdminCustomDirs(): Record<string, ReadonlyArray<string>> {
   }
 }
 
+const TOKEN_USES = [
+  ["ingest", "A developer’s machine", "Upload traces, score spans, add cases and submit eval runs. No access to trace contents."],
+  ["read", "CI, dashboards or an MCP agent", "Read, search, export and query visible traces. Can propose rules but cannot approve them or submit runs."],
+  ["admin", "Server automation", "Manage tokens and signal rules, approve proposals and access archive data."],
+] as const;
+
 function AdminView() {
   const [data, setData] = useState<AdminOverview | null>(null);
   const [actorHandle, setActorHandle] = useState("");
   const [scope, setScope] = useState("ingest");
+  const [minting, setMinting] = useState(false);
+  const validActor = /^[a-zA-Z0-9._-]{2,32}$/.test(actorHandle.trim());
   const [minted, setMinted] = useState<(MintedTokenResponse & { readonly actor: string }) | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedAddCmd, setCopiedAddCmd] = useState(false);
@@ -3672,7 +3784,9 @@ function AdminView() {
     setMintError(null);
     setMinted(null);
     setCopiedCmd(false);
-    const trimmedActor = actorHandle.trim();
+    if (minting || !validActor) return;
+    setMinting(true);
+    const trimmedActor = actorHandle.trim().toLowerCase();
     try {
       const res = await mintAdminToken(trimmedActor, scope);
       setMinted({ ...res, actor: trimmedActor });
@@ -3680,6 +3794,8 @@ function AdminView() {
       await load();
     } catch (err) {
       setMintError(errorText(err, "Failed to mint token."));
+    } finally {
+      setMinting(false);
     }
   };
 
@@ -3716,7 +3832,9 @@ function AdminView() {
   const onboardCmd = minted
     ? minted.scope === "ingest"
       ? `tapekeep connect --url ${serverOrigin} --token "${minted.plaintext}"${extraFlagsSuffix}`
-      : `tapekeep login --url ${serverOrigin} --read-token "${minted.plaintext}"\ntapekeep mcp config --client claude-code --write`
+      : minted.scope === "admin"
+        ? `export TAPEKEEP_TOKEN=${shellQuoteArg(minted.plaintext)}`
+        : `tapekeep login --url ${serverOrigin} --read-token "${minted.plaintext}"\ntapekeep mcp config --client claude-code --write`
     : "";
 
   const additiveHarnessCmd = useMemo(() => {
@@ -3766,7 +3884,15 @@ function AdminView() {
             </button>
           </div>
           <p className="muted">
-            Send this command to @{minted.actor} to connect their machine to this archive server.
+            Copy it now and share it only through a trusted channel. If it leaks, revoke it below.
+          </p>
+          <div className="bar-group">
+            <code className="token-plain">{minted.plaintext}</code>
+            <CopyButton key={minted.token_id} text={minted.plaintext} label="Copy token" />
+            <button type="button" className="btn" onClick={() => setMinted(null)}>Done</button>
+          </div>
+          <p className="muted">
+            {minted.scope === "ingest" ? "Connect a developer laptop" : minted.scope === "read" ? "Sign in and set up Claude Code over MCP" : "Use in a trusted shell on the configured server"}
           </p>
           <pre>{onboardCmd}</pre>
         </div>
@@ -3893,29 +4019,31 @@ function AdminView() {
           <strong>Mint scoped bearer token</strong>
         </div>
         <div className="p-md">
-          <form className="bar-group" onSubmit={(e) => void handleMint(e)}>
-            <input
-              className="input"
-              placeholder="Actor handle (e.g. alice)"
-              value={actorHandle}
-              onChange={(e) => setActorHandle(e.target.value)}
-              required
-            />
-            <select
-              className="select"
-              aria-label="Token scope"
-              value={scope}
-              onChange={(e) => setScope(e.target.value)}
-            >
-              <option value="ingest">ingest</option>
-              <option value="read">read</option>
-              <option value="mcp_read">mcp_read (same as read)</option>
-              <option value="export">export (same as read)</option>
-              <option value="admin">admin</option>
-            </select>
-            <button type="submit" className="btn btn-primary">
-              Mint token
-            </button>
+          <form className="form-stack mint-form" onSubmit={(e) => void handleMint(e)}>
+            <strong>What will use it?</strong>
+            <div className="guide-three" role="group" aria-label="Token scope">
+              {TOKEN_USES.map(([value, title, hint]) => (
+                <button key={value} type="button" className="guide-card" aria-pressed={scope === value}
+                  onClick={() => setScope(value)}>
+                  <strong>{title} <Pill tone={value === "admin" ? "danger" : "cobalt"}>{value}</Pill></strong>
+                  <span>{hint}</span>
+                </button>
+              ))}
+            </div>
+            {scope === "admin" && <div className="alert alert-danger">Anyone with this token can manage the server.</div>}
+            <Field label="Who is it for?" hint={actorHandle && !validActor
+              ? "Use 2 to 32 letters, digits, dots, dashes or underscores."
+              : scope === "ingest" ? "Traces are filed under this actor handle." : "The token uses this actor’s permissions."}>
+              <input className="input" placeholder="Actor handle (e.g. alice)" value={actorHandle}
+                autoComplete="off" spellCheck={false} aria-invalid={!!actorHandle && !validActor}
+                onChange={e => setActorHandle(e.target.value)} required />
+            </Field>
+            <div className="guide-line">
+              <span className="form-hint">The token stays valid until revoked.</span>
+              <button type="submit" className="btn btn-primary" disabled={minting || !validActor}>
+                {minting ? "Creating…" : `Create ${scope} token`}
+              </button>
+            </div>
           </form>
           <ErrorAlert error={mintError} className="mt-sm" />
         </div>

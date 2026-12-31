@@ -16,7 +16,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tapekeep_auth::{TokenScope, hash_opaque_secret};
 use tapekeep_schema::observability::{
-    BackfillRequest, NewDataset, NewDatasetItem, NewEvalRun, NewScore, NewSignalRule,
+    ApproveSignalProposal, BackfillRequest, DismissSignalProposal, NewDataset, NewDatasetItem,
+    NewEvalRun, NewScore, NewSignalProposal, NewSignalRule, ProposalStatus, SignalPreviewRequest,
     SignalRulePatch, SqlQueryRequest,
 };
 use tapekeep_schema::{
@@ -35,7 +36,9 @@ use crate::{
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const MAX_RUN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BACKFILL_BYTES: usize = 4 * 1024;
+const MAX_REVIEW_BYTES: usize = 128 * 1024;
 const DEFAULT_HITS: u32 = 50;
+const DEFAULT_PROPOSALS: u32 = 50;
 const DEFAULT_ITEMS: u32 = 200;
 const DEFAULT_RUNS: u32 = 50;
 
@@ -51,6 +54,13 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/v1/signals", get(list_signals).post(create_signal))
         .route("/v1/signals/hits", get(list_signal_hits))
         .route("/v1/signals/backfill", post(backfill_signals))
+        .route("/v1/signals/preview", post(preview_signal))
+        .route(
+            "/v1/signals/proposals",
+            get(list_proposals).post(propose_signal),
+        )
+        .route("/v1/signals/proposals/{id}/approve", post(approve_proposal))
+        .route("/v1/signals/proposals/{id}/dismiss", post(dismiss_proposal))
         .route(
             "/v1/signals/{id}",
             patch(update_signal).delete(delete_signal),
@@ -78,10 +88,17 @@ pub(crate) fn describe() -> Value {
         "/v1/sessions/{uid}/scores": { "get": { "summary": "The scores of one session, newest first" } },
         "/v1/signals": {
             "get": { "summary": "The signal rules, with how often each one matched in the last 24 hours and 7 days" },
-            "post": { "summary": "Add a signal rule: retry_loop, cache_thrash, secret_in_prompt, scope_drift or latency_spike with limits of your own. Needs an owner or admin" }
+            "post": { "summary": "Add a signal rule: retry_loop, cache_thrash, secret_in_prompt, scope_drift, latency_spike, event_match or trace_metric with limits of your own. Needs an owner or admin" }
         },
         "/v1/signals/hits": { "get": { "summary": "What the signal rules found, newest first. `signal` and `session` narrow it" } },
         "/v1/signals/backfill": { "post": { "summary": "Run the rules that are on over the newest sessions that you may read, and estimate missing costs from list prices. `rule_id` picks one rule, `limit` is 2000 and at most 5000, `include_costs` is true. Running it again adds nothing twice" } },
+        "/v1/signals/preview": { "post": { "summary": "Try a rule that is not stored on the newest sessions that you may read. `rule_json` describes it, `limit` is 200 and at most 200. Stores no rule and no hit. A token that only uploads sees no sessions here" } },
+        "/v1/signals/proposals": {
+            "get": { "summary": "The signal rules that agents and people proposed, newest first. `status` is pending, approved, dismissed or all, `limit` is 50 and at most 200" },
+            "post": { "summary": "Propose a signal rule with `name`, `rule_json` and `rationale`. It does nothing until an owner or admin approves it. At most 50 can wait at once. Any token may do this" }
+        },
+        "/v1/signals/proposals/{id}/approve": { "post": { "summary": "Make a rule from a pending proposal. The body may change its name, description, rule_json, severity, enabled or webhook_url and add a review_note. Needs an owner or admin" } },
+        "/v1/signals/proposals/{id}/dismiss": { "post": { "summary": "Close a pending proposal without making a rule. The body may hold a review_note. Needs an owner or admin" } },
         "/v1/signals/{id}": {
             "patch": { "summary": "Turn a rule on or off, or change its text, severity, limits or webhook address. Takes the id or the name. Needs an owner or admin" },
             "delete": { "summary": "Delete a rule of your own and what it found. Built-in rules can only be turned off. Needs an owner or admin" }
@@ -228,6 +245,32 @@ async fn body_of<T: DeserializeOwned>(request: Request) -> Result<T, Response> {
     }
 }
 
+async fn body_or_nothing<T: DeserializeOwned + Default>(
+    request: Request,
+    most: usize,
+    hint: &str,
+) -> Result<T, Response> {
+    let Ok(body) = to_bytes(request.into_body(), most).await else {
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            E_INVALID_INPUT,
+            format!("this request may have at most {most} bytes"),
+            hint,
+        ));
+    };
+    if body.trim_ascii().is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&body).map_err(|e| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            E_INVALID_INPUT,
+            format!("invalid JSON: {e}"),
+            hint,
+        )
+    })
+}
+
 async fn let_in(
     caller: Result<CallerContext, Response>,
     request: Request,
@@ -343,6 +386,95 @@ async fn test_signal(
     answer(StatusCode::OK, told)
 }
 
+// why: a proposal changes nothing by itself, so any token may make one, and the archive shows an upload token no session
+async fn proposer(state: &AppState, headers: &HeaderMap) -> Result<CallerContext, Response> {
+    check_protocol_version(headers)?;
+    if let Some(caller) = authenticate_change(state, headers).await? {
+        return Ok(caller);
+    }
+    let bearer = extract_bearer(headers).ok_or_else(sign_in_first)?;
+    state
+        .store
+        .verify_bearer_token(&hash_opaque_secret(&bearer))
+        .await
+        .map_err(refused)?
+        .ok_or_else(sign_in_first)
+}
+
+async fn preview_signal(State(state): State<AppState>, request: Request) -> Answer {
+    let caller = proposer(&state, request.headers()).await;
+    let (caller, request) = let_in(caller, request).await?;
+    let asked: SignalPreviewRequest = body_of(request).await?;
+    let found = state.store.preview_signal(&caller, asked).await;
+    answer(StatusCode::OK, found)
+}
+
+async fn propose_signal(State(state): State<AppState>, request: Request) -> Answer {
+    let caller = proposer(&state, request.headers()).await;
+    let (caller, request) = let_in(caller, request).await?;
+    let proposal: NewSignalProposal = body_of(request).await?;
+    let made = state.store.propose_signal(&caller, proposal).await;
+    answer(StatusCode::CREATED, made)
+}
+
+async fn list_proposals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Asked,
+) -> Answer {
+    let caller = reader(&state, &headers).await?;
+    let asked = named(&q, "status");
+    let status = ProposalStatus::parse_filter(asked).ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            E_INVALID_INPUT,
+            format!("'{}' is not a status", asked.unwrap_or_default()),
+            "Use `pending`, `approved`, `dismissed` or `all`.",
+        )
+    })?;
+    let limit = limit_or(&q, DEFAULT_PROPOSALS)?;
+    let found = state
+        .store
+        .list_signal_proposals(&caller, status, limit)
+        .await;
+    answer(
+        StatusCode::OK,
+        found.map(|proposals| json!({ "proposals": proposals })),
+    )
+}
+
+async fn approve_proposal(
+    State(state): State<AppState>,
+    PathPart(id): PathPart,
+    request: Request,
+) -> Answer {
+    let caller = writer(&state, request.headers()).await;
+    let (caller, request) = let_in(caller, request).await?;
+    let hint = "Send a JSON object with what to change, like {\"severity\": \"high\"}, or nothing.";
+    let edits: ApproveSignalProposal = body_or_nothing(request, MAX_REVIEW_BYTES, hint).await?;
+    let done = state
+        .store
+        .approve_signal_proposal(&caller, &id, edits)
+        .await;
+    answer(StatusCode::OK, done)
+}
+
+async fn dismiss_proposal(
+    State(state): State<AppState>,
+    PathPart(id): PathPart,
+    request: Request,
+) -> Answer {
+    let caller = writer(&state, request.headers()).await;
+    let (caller, request) = let_in(caller, request).await?;
+    let hint = "Send a JSON object, like {\"review_note\": \"We have this one\"}, or nothing.";
+    let why: DismissSignalProposal = body_or_nothing(request, MAX_REVIEW_BYTES, hint).await?;
+    let done = state.store.dismiss_signal_proposal(&caller, &id, why).await;
+    answer(
+        StatusCode::OK,
+        done.map(|proposal| json!({ "proposal": proposal })),
+    )
+}
+
 // why: an upload token must not learn how many sessions there are, and it gets told why instead of being asked to sign in
 async fn backfiller(state: &AppState, headers: &HeaderMap) -> Result<CallerContext, Response> {
     check_protocol_version(headers)?;
@@ -371,26 +503,8 @@ async fn backfiller(state: &AppState, headers: &HeaderMap) -> Result<CallerConte
 async fn backfill_signals(State(state): State<AppState>, request: Request) -> Answer {
     let caller = backfiller(&state, request.headers()).await;
     let (caller, request) = let_in(caller, request).await?;
-    let body = to_bytes(request.into_body(), MAX_BACKFILL_BYTES).await;
-    let asked: BackfillRequest = match body {
-        Ok(body) if body.trim_ascii().is_empty() => BackfillRequest::default(),
-        Ok(body) => serde_json::from_slice(&body).map_err(|e| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                E_INVALID_INPUT,
-                format!("invalid JSON: {e}"),
-                "Send a JSON object, like {\"limit\": 2000}, or nothing.",
-            )
-        })?,
-        Err(_) => {
-            return Err(api_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                E_INVALID_INPUT,
-                format!("this request may have at most {MAX_BACKFILL_BYTES} bytes"),
-                "Send a JSON object, like {\"limit\": 2000}, or nothing.",
-            ));
-        }
-    };
+    let hint = "Send a JSON object, like {\"limit\": 2000}, or nothing.";
+    let asked: BackfillRequest = body_or_nothing(request, MAX_BACKFILL_BYTES, hint).await?;
     // why: a browser that closes meanwhile must not leave a half-finished run without its audit entry
     let run = tokio::spawn(async move { state.store.backfill_signals(&caller, asked).await });
     let done = run.await.map_err(|e| {

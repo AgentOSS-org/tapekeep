@@ -1,4 +1,4 @@
-import type { EvalCaseResult, EvalCompare, EvalCompareCase, EvalRunSummary } from "./api";
+import type { StoredEvent, EvalCaseResult, EvalCompare, EvalCompareCase, EvalRunSummary } from "./api";
 import type { Tone } from "./format";
 
 export type CaseStatus = "improved" | "regressed" | "same_pass" | "same_fail" | "new" | "removed";
@@ -189,4 +189,35 @@ export function runLabel(run: EvalRunSummary): string {
   if (run.git_sha) parts.push(run.git_sha.slice(0, 7));
   if (run.model) parts.push(run.model);
   return parts.join(" · ");
+}
+
+export function datasetNameProblem(name: string, taken: readonly string[] = []): string | null {
+  const n = name.trim();
+  if (!n) return "Give the dataset a name.";
+  if (n.startsWith("ds_") || /[\\/]/.test(n)) return "Avoid slashes and the reserved prefix ds_.";
+  if ([...n].length > 120 || /\p{Cc}/u.test(n)) return "Use a single line with up to 120 characters.";
+  return taken.includes(n) ? "A dataset with this name already exists." : null;
+}
+
+// Mirror datasets::fill_from_trace. Pin the displayed pair when submitting, even if more spans arrive.
+export function datasetSnapshot(events: readonly StoredEvent[], eventUid: string | null) {
+  const ordered = [...events].sort(
+    (a, b) => a.seq_num - b.seq_num || (a.event_uid < b.event_uid ? -1 : a.event_uid > b.event_uid ? 1 : 0),
+  );
+  const i = ordered.findIndex((e) => e.event_uid === eventUid);
+  const own = ordered[i];
+  const question = (e: StoredEvent) => e.event_kind === "user_msg" && e.text_body !== "";
+  const answer = (e: StoredEvent) => e.event_kind === "assistant_msg" && e.text_body !== "";
+  const input = !own
+    ? ordered.find(question)
+    : own.event_kind === "user_msg"
+      ? own
+      : ordered.slice(0, i).reverse().find(question);
+  const expected = !own
+    ? ordered.reverse().find(answer)
+    : own.event_kind === "user_msg"
+      ? ordered.slice(i + 1).find(answer)
+      : own;
+  const snapshot = (e: StoredEvent | undefined) => (e ? { text: e.text_body, event_uid: e.event_uid } : null);
+  return { input: snapshot(input), expected: snapshot(expected) };
 }

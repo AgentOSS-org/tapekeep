@@ -203,14 +203,21 @@ fn mcp_tools_expose_required_annotations() {
     assert!(arr.len() >= 5);
     for tool in arr {
         let ann = tool.get("annotations").expect("tool annotations missing");
-        assert_eq!(ann.get("readOnlyHint").and_then(Value::as_bool), Some(true));
+        // why: it stores a proposal for a manager to review, and nothing else that MCP offers stores anything
+        let only_reads = tool["name"] != "propose_signal";
+        assert_eq!(
+            ann.get("readOnlyHint").and_then(Value::as_bool),
+            Some(only_reads),
+            "{}",
+            tool["name"]
+        );
         assert_eq!(
             ann.get("destructiveHint").and_then(Value::as_bool),
             Some(false)
         );
         assert_eq!(
             ann.get("idempotentHint").and_then(Value::as_bool),
-            Some(true)
+            Some(only_reads)
         );
     }
     let fb = send_feedback_tool_definition();

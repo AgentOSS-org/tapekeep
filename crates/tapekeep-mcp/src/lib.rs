@@ -3,13 +3,19 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tapekeep_export::{ExportFormat, export_sessions, export_short_eval_cases};
-use tapekeep_schema::observability::{DEFAULT_SQL_ROWS, MAX_SQL_ROWS};
+use tapekeep_schema::E_CONFLICT;
+use tapekeep_schema::observability::{
+    DEFAULT_SQL_ROWS, MAX_DRY_RUN_SESSIONS, MAX_PROPOSAL_SAMPLES, MAX_SQL_ROWS, NewSignalProposal,
+    ProposalSource, ProposalStatus, SignalMode, SignalPreviewRequest,
+};
 use tapekeep_store::{
     ArchiveStore, CallerContext, MAX_EVENTS_PER_PAGE, PageStart, SessionFilter, SessionSummary,
     SignalHitFilter, StoreError, load_family, load_session, with_families,
 };
 
 const FAMILY_IN_TRACE: u32 = 50;
+const MATCHES_IN_A_PREVIEW: usize = 20;
+const CONFLICT: i32 = -32009;
 
 pub const DEFAULT_TOKEN_BUDGET: usize = 4_000;
 pub const HARD_MAX_TOKEN_BUDGET: usize = 16_000;
@@ -240,6 +246,10 @@ pub async fn handle_mcp_request(
                             tapekeep_store::E_FORBIDDEN,
                             "Use a token scoped to the target team and repository.",
                         ),
+                        CONFLICT => (
+                            E_CONFLICT,
+                            "Nothing was changed. Run list_signals and list_signal_proposals to see what is there already.",
+                        ),
                         _ => (
                             tapekeep_store::E_INTERNAL,
                             "Run tapekeep doctor to verify archive health.",
@@ -267,7 +277,7 @@ pub async fn handle_mcp_request(
             result: None,
             error: Some(json!({
                 "code": -32601,
-                "message": format!("method '{other}' not supported (read-only MCP surface)")
+                "message": format!("method '{other}' not supported")
             })),
         },
     }
@@ -305,6 +315,15 @@ v_signals(signal_id, name, description, mode, severity, enabled, created_at); \
 v_signal_hits(hit_uid, signal_id, signal_name, trace_uid, span_uid, severity, reason, created_at); \
 v_datasets(dataset_id, name, description, created_at); \
 v_eval_runs(run_uid, dataset_id, dataset_name, name, git_sha, model, total_cases, passed_cases, pass_rate, p95_ms, total_cost_usd, created_at). Read-only; framed as untrusted data.";
+
+const RULE_JSON_DESCRIPTION: &str = "One check, named by `kind`: \
+{\"kind\":\"event_match\",\"event_kinds\":[\"tool_call\"],\"tool_name\":\"^bash$\",\"tool_status\":\"error\",\"text_pattern\":\"rm -rf\",\"min_matches\":1} finds entries, needs at least one of event_kinds (user_msg, assistant_msg, thinking, tool_call, tool_result, error, usage, system, summary), tool_name (regex), tool_status (error or ok) and text_pattern (regex); \
+{\"kind\":\"trace_metric\",\"metric\":\"cost_usd\",\"op\":\"gt\",\"value\":2.5,\"repo_pattern\":\"acme/\",\"harness\":\"claude-code\"} compares one number of a session (cost_usd, input_tokens, output_tokens, cache_read_tokens, tool_call_count, error_count or duration_ms with gt, gte, lt, lte, eq or neq) or one text (primary_model or harness with eq, neq, contains or matches), repo_pattern and harness are optional; \
+{\"kind\":\"retry_loop\",\"min_consecutive\":3}; \
+{\"kind\":\"cache_thrash\",\"min_input_tokens\":80000,\"max_cache_ratio\":0.25}; \
+{\"kind\":\"secret_in_prompt\",\"min_redactions\":1}; \
+{\"kind\":\"scope_drift\",\"paths\":\"migrations/|auth/\"}; \
+{\"kind\":\"latency_spike\",\"max_ttft_ms\":5000,\"max_duration_ms\":60000}. Patterns are Rust regular expressions without look-around.";
 
 pub fn tool_definitions() -> Value {
     let readonly = json!({
@@ -408,6 +427,55 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "preview_signal",
+            "description": "Try a signal rule that is not stored on up to 200 of the newest sessions that you may read. Says how many match and shows up to 20 of them with the reason. Stores no rule. Use it before propose_signal. Read-only; framed as untrusted data.",
+            "annotations": readonly,
+            "inputSchema": {
+                "type": "object",
+                "required": ["rule_json"],
+                "properties": {
+                    "rule_json": { "type": "object", "description": RULE_JSON_DESCRIPTION },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_DRY_RUN_SESSIONS, "description": "How many sessions to look at" },
+                    "max_tokens": { "type": "integer", "minimum": 256, "maximum": 16000 }
+                }
+            }
+        },
+        {
+            "name": "propose_signal",
+            "description": "Propose a signal rule for this team. It does nothing until an owner or admin approves it in the Tapekeep Console. Run list_signals, list_signal_proposals and preview_signal first, so that you propose nothing twice and nothing that matches everything. Everybody in the team can read a proposal, so put no private text or secret into it.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["name", "rule_json", "rationale"],
+                "properties": {
+                    "name": { "type": "string", "description": "1 to 64 lowercase letters, digits, dashes or dots, like dangerous-bash-cmd" },
+                    "description": { "type": "string", "description": "What the rule finds, in one sentence" },
+                    "rule_json": { "type": "object", "description": RULE_JSON_DESCRIPTION },
+                    "severity": { "type": "string", "enum": ["high", "medium", "info"] },
+                    "rationale": { "type": "string", "description": "What you saw and why this rule helps, up to 1000 characters" },
+                    "sample_session_uids": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_PROPOSAL_SAMPLES, "description": "Sessions that show the problem" }
+                }
+            }
+        },
+        {
+            "name": "list_signal_proposals",
+            "description": "List the signal rules that were proposed for this team, newest first, with who proposed them, why and what an owner or admin decided. `status` is pending by default. Read-only; framed as untrusted data.",
+            "annotations": readonly,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["pending", "approved", "dismissed", "all"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "max_tokens": { "type": "integer", "minimum": 256, "maximum": 16000 }
+                }
+            }
+        },
+        {
             "name": "list_eval_runs",
             "description": "List the newest eval runs with pass rate, p95 latency, cost, git commit and model. `dataset` keeps the runs of one dataset by name or id. Read-only; framed as untrusted data.",
             "annotations": readonly,
@@ -428,6 +496,8 @@ fn map_store_err(err: StoreError) -> (i32, String) {
         StoreError::NotFound(m) => (-32004, m),
         StoreError::Forbidden(m) => (-32003, m),
         StoreError::InvalidInput(m) => (-32602, m),
+        StoreError::Conflict(m) => (CONFLICT, m),
+        e @ StoreError::RedactionCanaryRejected(_) => (-32602, e.to_string()),
         other => (-32000, other.to_string()),
     }
 }
@@ -664,6 +734,68 @@ async fn dispatch_tool(
                 max_tokens,
             ))
         }
+        "preview_signal" => {
+            let asked = SignalPreviewRequest {
+                mode: SignalMode::Deterministic,
+                rule_json: rule_of(&args)?,
+                limit: args.get("limit").and_then(Value::as_i64),
+            };
+            let mut found = store
+                .preview_signal(caller, asked)
+                .await
+                .map_err(map_store_err)?;
+            found.matches.truncate(MATCHES_IN_A_PREVIEW);
+            Ok(framed(&json!(found), max_tokens))
+        }
+        "propose_signal" => {
+            let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
+            let needed = |key: &str| {
+                text(key).ok_or_else(|| (-32602, format!("missing required parameter '{key}'")))
+            };
+            let samples = match args.get("sample_session_uids") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(uids) => serde_json::from_value(uids.clone())
+                    .map_err(|e| (-32602, format!("sample_session_uids: {e}")))?,
+            };
+            let proposal = NewSignalProposal {
+                name: needed("name")?,
+                description: text("description").unwrap_or_default(),
+                mode: SignalMode::Deterministic,
+                rule_json: rule_of(&args)?,
+                severity: text("severity"),
+                rationale: needed("rationale")?,
+                sample_session_uids: samples,
+                proposed_by_source: ProposalSource::Mcp,
+            };
+            let made = store
+                .propose_signal(caller, proposal)
+                .await
+                .map_err(map_store_err)?;
+            let note = format!(
+                "Pending owner/admin approval in the Tapekeep Console (Signals) or via tapekeep signals approve {}.",
+                made.proposal_id
+            );
+            // why: it holds only what the caller just sent, and two numbers, so nothing here needs the fence
+            let told = json!({ "proposal": made, "note": note });
+            Ok(json!({
+                "content": [{ "type": "text", "text": told.to_string() }],
+                "_meta": { "data_origin": "signal_proposal" }
+            }))
+        }
+        "list_signal_proposals" => {
+            let status = args.get("status").and_then(Value::as_str);
+            let status = ProposalStatus::parse_filter(status).ok_or_else(|| {
+                (
+                    -32602,
+                    "status must be pending, approved, dismissed or all".to_string(),
+                )
+            })?;
+            let proposals = store
+                .list_signal_proposals(caller, status, limit_of(&args, 200, 50))
+                .await
+                .map_err(map_store_err)?;
+            Ok(framed(&json!({ "proposals": proposals }), max_tokens))
+        }
         "list_eval_runs" => {
             let dataset = args.get("dataset").and_then(Value::as_str);
             let runs = store
@@ -674,9 +806,14 @@ async fn dispatch_tool(
         }
         other => Err((
             -32601,
-            format!("unknown MCP tool '{other}'. `tools/list` names the read-only tools"),
+            format!("unknown MCP tool '{other}'. `tools/list` names the tools"),
         )),
     }
+}
+
+fn rule_of(args: &Value) -> Result<Value, (i32, String)> {
+    let rule = args.get("rule_json").cloned();
+    rule.ok_or((-32602, "missing required parameter 'rule_json'".into()))
 }
 
 fn limit_of(args: &Value, most: u32, usual: u32) -> u32 {
