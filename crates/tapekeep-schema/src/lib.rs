@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod account;
+pub mod observability;
 pub mod own_server;
 
 pub const WIRE_SCHEMA_VERSION: u32 = 1;
