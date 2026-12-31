@@ -6,6 +6,7 @@ mod db;
 mod live;
 pub mod observability;
 pub mod postgres;
+mod proposals;
 mod scores;
 mod signals;
 mod sql_guard;

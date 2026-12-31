@@ -115,6 +115,7 @@ pub(crate) const REAL_TABLES: &[&str] = &[
     "scores",
     "sessions",
     "signal_hits",
+    "signal_proposals",
     "signal_rules",
     "tapekeep_schema_migrations",
     "teams",
