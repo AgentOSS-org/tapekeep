@@ -20,8 +20,10 @@ if (!await flush()) console.warn("Some spans were dropped or rejected");
 ```
 
 Start the loopback receiver with `tapekeep watch --otlp-listen 127.0.0.1:4318`.
-Supply a repository slug that your collector allows. When the archive
-serves both `POST /v1/traces` and `POST /v1/scores` from one base, use
+Supply a repository slug that your collector allows. Set `TAPEKEEP_TOKEN`
+to an ingest or admin token to record scores. The CLI receives spans and
+`tapekeepd` accepts scores. If a proxy serves both `POST /v1/traces` and
+`POST /v1/scores` from one base, use
 `init({ url: process.env.TAPEKEEP_URL, token: process.env.TAPEKEEP_TOKEN })`.
 The archive token stays off a separate OTLP endpoint. Use HTTPS off loopback.
 

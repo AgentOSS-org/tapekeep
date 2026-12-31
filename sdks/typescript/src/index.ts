@@ -33,7 +33,7 @@ const context = new AsyncLocalStorage<Span>();
 let client: Client | undefined;
 const mask = "[REDACTED]";
 const sensitive = /password|passwd|secret|api[-_. ]?key|authorization|cookie|access[-_. ]?token|refresh[-_. ]?token|(^|[._-])token$/i;
-const secret = /-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?-----END [^-\n]*PRIVATE KEY-----|\b(?:bearer|basic)\s+[\w./+=-]+|\b(?:sk-[\w-]{6,}|tk_(?:rd|ing|mcp|exp)_[\w-]+|gh[pousr]_[\w-]+|github_pat_[\w-]+|AKIA[A-Z0-9]{16})|(?:api[-_ ]?key|token|password|passwd|secret|authorization)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|(?:(?:bearer|basic)\s+)?[^\s,;]+)/gi;
+const secret = /-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?-----END [^-\n]*PRIVATE KEY-----|\b(?:bearer|basic)\s+[\w./+=-]+|\b(?:sk-[\w-]{6,}|tk_(?:rd|ing|mcp|exp|adm)_[\w-]+|gh[pousr]_[\w-]+|github_pat_[\w-]+|AKIA[A-Z0-9]{16})|(?:api[-_ ]?key|token|password|passwd|secret|authorization)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|(?:(?:bearer|basic)\s+)?[^\s,;]+)/gi;
 
 function endpoint(base: string): string {
   const u = new URL(base);

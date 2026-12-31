@@ -105,11 +105,11 @@ class SDKTests(unittest.TestCase):
     def test_redaction_before_enqueue_and_score(self):
         with tk.span("Acme lookup", attributes={
             "api_key": "key-value", "text": "Authorization: Bearer raw-value",
-            "note": "archive-token sk-secretcode", "nested": {"password": "inner-value"}
+            "note": "archive-token sk-secretcode tk_adm_sensitive", "nested": {"password": "inner-value"}
         }):
             pass
         encoded = json.dumps(self.spans())
-        for secret in ("key-value", "raw-value", "archive-token", "sk-secretcode", "inner-value", "Acme"):
+        for secret in ("key-value", "raw-value", "archive-token", "sk-secretcode", "tk_adm_sensitive", "inner-value", "Acme"):
             self.assertNotIn(secret, encoded)
         self.assertIn("[company]", encoded)
         self.assertIn("[REDACTED]", encoded)

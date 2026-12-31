@@ -26,7 +26,7 @@ _sensitive = re.compile(
 _secrets = re.compile(
     r"-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?-----END [^-\n]*PRIVATE KEY-----|"
     r"\b(?:bearer|basic)\s+[\w./+=-]+|"
-    r"\b(?:sk-[\w-]{6,}|tk_(?:rd|ing|mcp|exp)_[\w-]+|gh[pousr]_[\w-]+|github_pat_[\w-]+|AKIA[A-Z0-9]{16})|"
+    r"\b(?:sk-[\w-]{6,}|tk_(?:rd|ing|mcp|exp|adm)_[\w-]+|gh[pousr]_[\w-]+|github_pat_[\w-]+|AKIA[A-Z0-9]{16})|"
     r"""(?:api[-_ ]?key|token|password|passwd|secret|authorization)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|(?:(?:bearer|basic)\s+)?[^\s,;]+)""",
     re.I)
 _mask = "[REDACTED]"

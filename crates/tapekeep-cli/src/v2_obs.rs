@@ -2,6 +2,7 @@
 //! can talk to a newer archive without changing the ingest protocol.
 mod runner;
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -9,13 +10,13 @@ use clap::{Args, Subcommand, ValueEnum};
 use reqwest::{Client, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tapekeep_schema::{E_INVALID_INPUT, PROTOCOL_HEADER, PROTOCOL_VERSION};
+use tapekeep_schema::{E_AUTH_REQUIRED, E_INVALID_INPUT, PROTOCOL_HEADER, PROTOCOL_VERSION};
 use url::Url;
 
 use crate::tables::{clean, pad, width};
 use crate::{
-    CliError, check_http_response, load_redactor_with_mode, map_anyhow_error, note_print,
-    send_error,
+    CliError, ClientConfig, check_http_response, load_redactor_with_mode, map_anyhow_error,
+    note_print, read_token, send_error,
 };
 
 type Result<T> = std::result::Result<T, CliError>;
@@ -140,6 +141,9 @@ pub(crate) struct Run {
     /// Fail CI after saving the run if its pass rate is below this fraction
     #[arg(long, value_parser = threshold)]
     fail_below: Option<f64>,
+    /// Read cases and comparisons with this token, submit results with --token
+    #[arg(long, env = "TAPEKEEP_READ_TOKEN", hide_env_values = true)]
+    read_token: Option<String>,
     /// Wall time allowed for each case
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_secs: u64,
@@ -220,22 +224,46 @@ struct Comparison {
     cases: Vec<Value>,
 }
 
+enum Access {
+    Read,
+    Write,
+}
+
 pub(crate) struct Api {
     http: Client,
     base: Url,
-    token: String,
+    cfg: ClientConfig,
+    token: Option<String>,
+    read_override: Option<String>,
     json: bool,
 }
 
 impl Api {
-    pub fn new(http: Client, url: &str, token: String, json: bool) -> Result<Self> {
+    pub fn new(
+        http: Client,
+        url: &str,
+        cfg: ClientConfig,
+        token: Option<String>,
+        read_override: Option<&str>,
+        json: bool,
+    ) -> Result<Self> {
         let base = Url::parse(url).map_err(map_anyhow_error)?;
         Ok(Self {
             http,
             base,
+            cfg,
             token,
+            read_override: read_override.map(str::to_owned),
             json,
         })
+    }
+
+    fn write_token(&self) -> Result<&str> {
+        self.token.as_deref()
+            .or_else(|| self.cfg.token.as_deref().filter(|t| !t.trim().is_empty()))
+            .or_else(|| self.cfg.read_token.as_deref().filter(|t| t.starts_with("tk_adm_")))
+            .ok_or_else(|| CliError::new(E_AUTH_REQUIRED, "An ingest token is required to save changes.",
+                "Pass --token or save an ingest token with tapekeep login --token <tk_ing_...>."))
     }
 
     fn url(&self, path: &[&str]) -> Result<Url> {
@@ -251,13 +279,30 @@ impl Api {
         Ok(url)
     }
 
-    async fn send(&self, request: RequestBuilder) -> Result<Value> {
+    async fn read(&self, request: RequestBuilder) -> Result<Value> {
+        self.send(request, Access::Read).await
+    }
+
+    async fn send(&self, request: RequestBuilder, access: Access) -> Result<Value> {
+        let token = match access {
+            Access::Read => {
+                let explicit = self.read_override.as_deref().or(self.token.as_deref());
+                read_token(&self.cfg, explicit)?
+            }
+            Access::Write => self.write_token()?,
+        };
         let response = request
-            .bearer_auth(&self.token)
+            .bearer_auth(token)
             .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
             .send()
             .await
             .map_err(|e| send_error(&e))?;
+        if matches!(access, Access::Write) && response.status() == reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(crate::token_refused(
+                "run `tapekeep login --token <new-ingest-token>`",
+            ));
+        }
         check_http_response(response)
             .await?
             .json()
@@ -266,11 +311,12 @@ impl Api {
     }
 
     async fn get(&self, path: &[&str]) -> Result<Value> {
-        self.send(self.http.get(self.url(path)?)).await
+        self.read(self.http.get(self.url(path)?)).await
     }
 
     async fn post(&self, path: &[&str], body: &impl Serialize) -> Result<Value> {
-        self.send(self.http.post(self.url(path)?).json(body)).await
+        self.send(self.http.post(self.url(path)?).json(body), Access::Write)
+            .await
     }
 
     fn show(&self, body: &Value, fields: &[&str]) {
@@ -288,9 +334,11 @@ impl Api {
     }
 
     async fn sql(&self, sql: &str, format: Format, limit: u32) -> Result<()> {
-        let body = self
-            .post(&["sql"], &json!({ "sql": sql, "limit": limit }))
-            .await?;
+        let query = self
+            .http
+            .post(self.url(&["sql"])?)
+            .json(&json!({ "sql": sql, "limit": limit }));
+        let body = self.read(query).await?;
         if self.json || matches!(format, Format::Json) {
             println!("{body:#}");
             return Ok(());
@@ -344,7 +392,7 @@ impl Api {
                 url.query_pairs_mut()
                     .append_pair("limit", &limit.to_string());
                 self.show(
-                    &self.send(self.http.get(url)).await?,
+                    &self.read(self.http.get(url)).await?,
                     &[
                         "created_at",
                         "signal_name",
@@ -356,9 +404,11 @@ impl Api {
                 );
             }
             Signals::Test { id_or_name } => {
-                let body = self
-                    .post(&["signals", &id_or_name, "test"], &json!({}))
-                    .await?;
+                let test = self
+                    .http
+                    .post(self.url(&["signals", &id_or_name, "test"])?)
+                    .json(&json!({}));
+                let body = self.read(test).await?;
                 if self.json {
                     println!("{body:#}");
                 } else {
@@ -375,11 +425,48 @@ impl Api {
         Ok(())
     }
 
-    async fn items(&self, dataset: &str, limit: usize) -> Result<Value> {
-        let mut url = self.url(&["datasets", dataset, "items"])?;
-        url.query_pairs_mut()
-            .append_pair("limit", &limit.to_string());
-        self.send(self.http.get(url)).await
+    async fn items(&self, dataset: &str, for_run: bool) -> Result<Value> {
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut url = self.url(&["datasets", dataset, "items"])?;
+            url.query_pairs_mut()
+                .append_pair("limit", &ITEM_PAGE.to_string());
+            if let Some(cursor) = &after {
+                url.query_pairs_mut().append_pair("after", cursor);
+            }
+            let Value::Array(page) = self.read(self.http.get(url)).await? else {
+                return Err(invalid(
+                    "The archive did not return a list of dataset items.",
+                ));
+            };
+            if for_run && items.len() + page.len() > MAX_CASES {
+                return Err(invalid(
+                    "A run can contain at most 5,000 cases. Split this dataset.",
+                ));
+            }
+            let full = page.len() >= ITEM_PAGE;
+            for item in page {
+                let id = item["item_uid"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| invalid("The archive returned a case without an item UID."))?;
+                if !seen.insert(id.to_owned()) {
+                    return Err(invalid(
+                        "The archive repeated a dataset item. Retry with a stable dataset.",
+                    ));
+                }
+                items.push(item);
+            }
+            if !full {
+                return Ok(Value::Array(items));
+            }
+            after = items
+                .last()
+                .and_then(|item| item["item_uid"].as_str())
+                .map(str::to_owned);
+        }
     }
 
     async fn dataset(&self, action: Dataset) -> Result<()> {
@@ -415,7 +502,7 @@ impl Api {
                 self.show(&body, ITEM_FIELDS);
             }
             Dataset::Items { dataset } => {
-                self.show(&self.items(&dataset, ITEM_PAGE).await?, ITEM_FIELDS)
+                self.show(&self.items(&dataset, false).await?, ITEM_FIELDS)
             }
         }
         Ok(())
@@ -426,53 +513,31 @@ impl Api {
         url.query_pairs_mut()
             .append_pair("baseline", baseline)
             .append_pair("candidate", candidate);
-        self.send(self.http.get(url)).await
-    }
-
-    async fn cases(&self, dataset: &str) -> Result<Vec<Case>> {
-        let fetch = async |limit| -> Result<Vec<Case>> {
-            serde_json::from_value(self.items(dataset, limit).await?).map_err(map_anyhow_error)
-        };
-        let mut cases = fetch(ITEM_PAGE).await?;
-        if cases.is_empty() {
-            return Err(invalid("The dataset has no cases to run."));
-        }
-        // A full page could be a prefix. Never pass CI on a partial dataset.
-        if cases.len() >= ITEM_PAGE {
-            let datasets = self.get(&["datasets"]).await?;
-            let total = datasets
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|row| row["dataset_id"] == dataset || row["name"] == dataset)
-                .and_then(|row| row["item_count"].as_u64())
-                .and_then(|count| usize::try_from(count).ok())
-                .ok_or_else(|| invalid("Could not verify the number of cases in the dataset."))?;
-            if total > cases.len() {
-                cases = fetch(total).await?;
-            }
-            if total != cases.len() {
-                return Err(invalid(
-                    "The archive returned a partial dataset. Split the dataset or retry.",
-                ));
-            }
-        }
-        Ok(cases)
+        self.read(self.http.get(url)).await
     }
 
     async fn run(&self, run: Run, config_dir: &Path, state_dir: &Path) -> Result<()> {
         if run.cmd.trim().is_empty() {
             return Err(invalid("Supply a nonempty command with --cmd."));
         }
-        let items = self.cases(&run.dataset).await?;
+        // Fail before launching the evaluator if we cannot submit the run.
+        self.write_token()?;
+        let items: Vec<Case> = serde_json::from_value(self.items(&run.dataset, true).await?)
+            .map_err(map_anyhow_error)?;
+        if items.is_empty() {
+            return Err(invalid("The dataset has no cases to run."));
+        }
         let redactor = load_redactor_with_mode(config_dir, state_dir, true)?;
         let mut results = Vec::with_capacity(items.len());
+        let mut result_bytes = 0;
         for case in items {
-            results.push(
-                runner::evaluate(&run, case, &redactor)
-                    .await
-                    .map_err(map_anyhow_error)?,
-            );
+            let result = runner::evaluate(&run, case, &redactor)
+                .await
+                .map_err(map_anyhow_error)?;
+            // Stop retaining output as soon as a single atomic POST cannot fit.
+            result_bytes += serde_json::to_vec(&result).map_err(map_anyhow_error)?.len();
+            check_run_size(result_bytes)?;
+            results.push(result);
         }
         let submission = Submission {
             dataset: &run.dataset,
@@ -482,7 +547,14 @@ impl Api {
             baseline_run_uid: run.baseline.as_deref(),
             results,
         };
-        let mut detail = self.post(&["evals", "runs"], &submission).await?;
+        let payload = serde_json::to_vec(&submission).map_err(map_anyhow_error)?;
+        check_run_size(payload.len())?;
+        let request = self
+            .http
+            .post(self.url(&["evals", "runs"])?)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload);
+        let mut detail = self.send(request, Access::Write).await?;
         let summary: RunSummary =
             serde_json::from_value(detail["run"].clone()).map_err(map_anyhow_error)?;
         if !self.json {
@@ -528,6 +600,8 @@ impl Api {
 }
 
 const ITEM_PAGE: usize = 200;
+const MAX_CASES: usize = 5_000;
+const MAX_RUN_BYTES: usize = 16 * 1024 * 1024;
 const ITEM_FIELDS: &[&str] = &[
     "item_uid",
     "source_session_uid",
@@ -536,6 +610,19 @@ const ITEM_FIELDS: &[&str] = &[
 ];
 
 impl Commands {
+    pub fn read_override(&self) -> Option<&str> {
+        match self {
+            Self::Eval {
+                action: Eval::Run(run),
+            } => run
+                .read_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty()),
+            _ => None,
+        }
+    }
+
     pub async fn execute(self, api: &Api, config_dir: &Path, state_dir: &Path) -> Result<()> {
         match self {
             Self::Sql { sql, format, limit } => api.sql(&sql, format, limit).await,
@@ -582,6 +669,15 @@ impl Commands {
             }
         }
     }
+}
+
+fn check_run_size(bytes: usize) -> Result<()> {
+    if bytes > MAX_RUN_BYTES {
+        return Err(invalid(
+            "Eval results exceed 16 MiB. Reduce evaluator output or split the dataset.",
+        ));
+    }
+    Ok(())
 }
 
 fn invalid(message: &str) -> CliError {

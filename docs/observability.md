@@ -1,10 +1,19 @@
 # From a trace to a regression test
 
-Use a v2 archive and a bearer token with access to the relevant repositories.
-The CLI uses your saved archive and read token. In CI, supply the archive URL
-with `--url` and put the scoped token in the secret environment variable
-`TAPEKEEP_TOKEN`. Writing scores, datasets and runs needs permission to do so.
-An ingest-only token cannot query the archive.
+Use a v2 archive and scoped tokens for the repositories you want to inspect.
+With the configuration saved by `tapekeep up`, the CLI selects the read
+token for queries and the ingest token for writes. For a team archive,
+save both credentials with `tapekeep login` or provide them in CI.
+
+| Operation | Accepted token scopes |
+| --- | --- |
+| Query SQL, inspect signals, dry-run a rule, list datasets or items, compare runs | Read, MCP read, export, admin |
+| Record a score, create a dataset, promote a trace, submit a run | Ingest, admin |
+
+`--token` or `TAPEKEEP_TOKEN` overrides the saved credentials. An eval run
+needs both permissions. Use `--read-token` or `TAPEKEEP_READ_TOKEN` for
+the read requests made by `eval run` when supplying an ingest token for the
+submission.
 
 ## SQL Lab
 
@@ -36,10 +45,11 @@ tapekeep score ses_abc --name correctness --value 1 --label pass
 tapekeep score ses_abc --span evt_xyz --name relevance --label miss --comment 'Wrong account'
 ```
 
-`signals` defaults to `list`. Built-in rules flag repeated failures, poor cache
-reuse, redactions, sensitive file paths and slow spans. `test` takes a rule ID
-or name and scans up to 200 visible sessions without saving hits. Scores
-created with the CLI use source `human`. Omit `--span` to score the session.
+`signals` defaults to `list`. Built-in rules are `retry-loop`, `cache-thrash`,
+`secret-in-prompt`, `scope-drift` and `latency-spike`. The `test` command
+accepts a rule ID or name and scans up to 200 visible sessions without
+saving hits. Scores created with the CLI use source `human`. Omit `--span`
+to score the session.
 
 ## Build a dataset
 
@@ -51,7 +61,9 @@ tapekeep dataset list
 ```
 
 Use a dataset ID or its name. Omitting `--span` promotes the trace. The
-archive supplies redacted input and expected output. Inspect `expected_json`
+archive supplies redacted input and expected output. When an ingest token
+promotes a trace, the response hides both fields. Run `tapekeep dataset items refunds --json`
+with read access to inspect the stored cases and their `expected_json`
 before using the dataset as a gate. For explicit assertions, add a case
 with `POST /v1/datasets/refunds/items` and the following JSON body.
 
@@ -70,7 +82,8 @@ with `POST /v1/datasets/refunds/items` and the following JSON body.
 case. Use a fixed command from your own repository. Never interpolate
 untrusted case text into shell code. The subprocess receives one JSON
 document on stdin, followed by a newline. The CLI removes `TAPEKEEP_TOKEN`
-from its environment. Limit any other credentials available to that process.
+and `TAPEKEEP_READ_TOKEN` from the child's environment. Limit any other
+credentials available to that process.
 
 ```json
 {
@@ -113,11 +126,14 @@ Each case has a 60-second default timeout and a limit of 256 KiB per
 output stream. Timeouts and excess output fail that case. Output and
 stderr go through the CLI redactor before the results are submitted.
 Keep secrets out of evaluator output, run names and comments. A dataset
-with no cases returns an error. If the first 200 items fill a page, the CLI checks the dataset size and
-requests all cases. It stops if the archive cannot return the full set.
+with no cases returns an error. The CLI reads the dataset oldest first in
+pages of 200 items. A repeated item stops the run. Submit at most 5,000
+cases and 16 MiB of results in a single run. Split larger datasets before
+running them.
 
-For CI, inject the archive URL, token and baseline UID as environment
-variables. The runner saves the run before checking the gate.
+For CI, set `TAPEKEEP_URL` and `BASELINE_RUN_UID`, then supply an ingest
+token as the secret `TAPEKEEP_TOKEN` and a read token as the secret
+`TAPEKEEP_READ_TOKEN`. The runner saves the run before checking the gate.
 
 ```sh
 tapekeep --url "$TAPEKEEP_URL" eval run refunds \
@@ -139,9 +155,10 @@ counts. With `--baseline --json`, the saved detail includes a
 Install the [Python SDK](../sdks/python/README.md) or
 [TypeScript SDK](../sdks/typescript/README.md) from this checkout.
 Both send redacted OTLP/HTTP JSON to `/v1/traces` and submit API scores
-to `/v1/scores`. A single URL works when both routes are available there.
-For the local archive, run the [OTLP receiver](guide.md#collect-opentelemetry)
-and specify its address separately.
+to `/v1/scores`. Tapekeep's CLI receives spans and `tapekeepd` accepts scores
+with an ingest or admin token. Run the [OTLP receiver](guide.md#collect-opentelemetry)
+and specify its address separately. A shared URL works if you have a proxy
+that routes both paths to the appropriate services.
 
 ```sh
 tapekeep watch --otlp-listen 127.0.0.1:4318

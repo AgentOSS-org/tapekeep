@@ -192,8 +192,9 @@ struct Cli {
     #[arg(
         long,
         env = "TAPEKEEP_TOKEN",
+        hide_env_values = true,
         global = true,
-        help = "Override scoped bearer token (tk_ing_... / tk_rd_... / tk_mcp_... / tk_exp_...)"
+        help = "Override scoped bearer token (tk_ing_... / tk_rd_... / tk_mcp_... / tk_exp_... / tk_adm_...)"
     )]
     token: Option<String>,
 
@@ -3129,9 +3130,18 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
 
         Command::Observability(command) => {
             let http = build_pinned_client().map_err(map_anyhow_error)?;
-            let (url, token) =
-                resolve_remote_for_read(&http, &config_dir, cli.url, cli.token).await?;
-            let api = v2_obs::Api::new(http, &url, token, json_mode)?;
+            let token = cli
+                .token
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty());
+            let (url, cfg) = resolve_remote_config(
+                &http,
+                &config_dir,
+                cli.url,
+                token.is_some() || command.read_override().is_some(),
+            )
+            .await?;
+            let api = v2_obs::Api::new(http, &url, cfg, token, command.read_override(), json_mode)?;
             command.execute(&api, &config_dir, &state_dir).await
         }
 
@@ -4829,14 +4839,25 @@ async fn resolve_remote_for_read(
     cli_url: Option<String>,
     cli_token: Option<String>,
 ) -> std::result::Result<(String, String), CliError> {
-    let mut cfg = load_config(config_dir).map_err(map_anyhow_error)?;
     let explicit = cli_token
-        .map(|t| t.trim().to_string())
+        .as_deref()
+        .map(str::trim)
         .filter(|t| !t.is_empty());
+    let (url, cfg) = resolve_remote_config(http, config_dir, cli_url, explicit.is_some()).await?;
+    Ok((url, read_token(&cfg, explicit)?.to_owned()))
+}
+
+async fn resolve_remote_config(
+    http: &Client,
+    config_dir: &Path,
+    cli_url: Option<String>,
+    has_new_token: bool,
+) -> std::result::Result<(String, ClientConfig), CliError> {
+    let mut cfg = load_config(config_dir).map_err(map_anyhow_error)?;
     if let Some(u) = cli_url {
-        cfg.move_to(&u, explicit.is_some())?;
+        cfg.move_to(&u, has_new_token)?;
     }
-    let url_raw = cfg.server_url.ok_or_else(|| {
+    let url_raw = cfg.server_url.as_deref().ok_or_else(|| {
         CliError::new(
             E_USAGE,
             "server URL not set: pass --url or run `tapekeep up` / `tapekeep connect`",
@@ -4845,13 +4866,20 @@ async fn resolve_remote_for_read(
             ),
         )
     })?;
-    let valid = validate_server_url(&url_raw).map_err(map_anyhow_error)?;
+    let valid = validate_server_url(url_raw).map_err(map_anyhow_error)?;
     let url = proven_url(http, valid.as_str(), cfg.local_archive.as_deref()).await?;
+    Ok((url, cfg))
+}
+
+fn read_token<'a>(
+    cfg: &'a ClientConfig,
+    explicit: Option<&'a str>,
+) -> std::result::Result<&'a str, CliError> {
     let tok = if let Some(t) = explicit {
         t
-    } else if let Some(rt) = cfg.read_token.filter(|t| !t.trim().is_empty()) {
+    } else if let Some(rt) = cfg.read_token.as_deref().filter(|t| !t.trim().is_empty()) {
         rt
-    } else if let Some(t) = cfg.token.filter(|t| !t.trim().is_empty()) {
+    } else if let Some(t) = cfg.token.as_deref().filter(|t| !t.trim().is_empty()) {
         if t.starts_with("tk_ing_") {
             return Err(CliError::new(
                 E_FORBIDDEN,
@@ -4867,7 +4895,7 @@ async fn resolve_remote_for_read(
             "For a local solo vault, re-run `tapekeep up --once` to mint a local read token automatically.",
         ));
     };
-    Ok((url, tok))
+    Ok(tok)
 }
 
 impl From<NotOurs> for CliError {

@@ -88,9 +88,9 @@ test("observation keeps client behavior and collects usage without prompts or ou
 
 test("redacts secrets before sending spans and scores", async () => {
   trace("Acme", () => {}, { kind: "tool", attributes: { apiKey: "key-value", text: "authorization: Bearer raw-value",
-    note: "archive-token sk-secretcode", nested: { password: "inner-value" } } });
+    note: "archive-token sk-secretcode tk_adm_sensitive", nested: { password: "inner-value" } } });
   const encoded = JSON.stringify(await spans());
-  assert.doesNotMatch(encoded, /Acme|key-value|raw-value|archive-token|sk-secretcode|inner-value/);
+  assert.doesNotMatch(encoded, /Acme|key-value|raw-value|archive-token|sk-secretcode|tk_adm_sensitive|inner-value/);
   assert.match(encoded, /\[company\]/);
   assert.match(encoded, /\[REDACTED\]/);
   reply = { score_uid: "scr_x" };

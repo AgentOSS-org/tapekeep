@@ -24,8 +24,10 @@ if not tk.flush():
 ```
 
 Start the loopback receiver with `tapekeep watch --otlp-listen 127.0.0.1:4318`.
-Use the repository slug allowed by your collector. When both routes are
-served from the same base, one line is enough.
+Use the repository slug allowed by your collector. Set `TAPEKEEP_TOKEN`
+to an ingest or admin token to record scores. The CLI receives spans and
+`tapekeepd` accepts scores. With a proxy serving both routes on one base,
+you can omit the separate OTLP URL.
 
 ```python
 tk.init(url=os.environ["TAPEKEEP_URL"], token=os.environ["TAPEKEEP_TOKEN"])

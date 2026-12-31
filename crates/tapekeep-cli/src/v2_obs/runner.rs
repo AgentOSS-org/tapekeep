@@ -47,6 +47,7 @@ async fn capture(run: &Run, input: &[u8]) -> Result<Capture> {
     let mut child = shell
         .arg(&run.cmd)
         .env_remove("TAPEKEEP_TOKEN")
+        .env_remove("TAPEKEEP_READ_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

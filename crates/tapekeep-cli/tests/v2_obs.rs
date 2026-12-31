@@ -10,9 +10,52 @@ mod tests {
     struct Request {
         route: String,
         body: Value,
+        token: String,
+    }
+
+    fn saved(dir: &std::path::Path, url: &str, credentials: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                r#"
+client_id = "cli_stub"
+host_label = "test"
+namespace = "local"
+server_url = "{url}"
+capture_all_repos = false
+allowed_repos = []
+{credentials}
+"#
+            ),
+        )
+        .unwrap();
     }
 
     fn run(args: &[&str], replies: Vec<Reply>, code: i32) -> (Output, Vec<Request>) {
+        let result = configured(args, replies, code, |_, dir, url| {
+            saved(
+                dir,
+                url,
+                "token = 'tk_ing_saved'\nread_token = 'tk_rd_saved'",
+            );
+        });
+        for req in &result.1 {
+            let read = req.route.starts_with("GET ")
+                || req.route == "POST /v1/sql"
+                || req.route.starts_with("POST /v1/signals/");
+            let expected = if read { "tk_rd_saved" } else { "tk_ing_saved" };
+            assert_eq!(req.token, expected, "{}", req.route);
+        }
+        result
+    }
+
+    fn configured(
+        args: &[&str],
+        replies: Vec<Reply>,
+        code: i32,
+        configure: impl FnOnce(&mut Command, &std::path::Path, &str),
+    ) -> (Output, Vec<Request>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let count = replies.len();
@@ -31,7 +74,11 @@ mod tests {
                     assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
                 }
                 let headers = headers.to_ascii_lowercase();
-                assert!(headers.contains("authorization: bearer tk_rd_stub\r\n"));
+                let token = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("authorization: bearer "))
+                    .unwrap()
+                    .to_owned();
                 assert!(headers.contains("x-tapekeep-protocol: 1\r\n"));
                 let size = headers
                     .lines()
@@ -45,7 +92,7 @@ mod tests {
                 } else {
                     serde_json::from_slice(&bytes).unwrap()
                 };
-                requests.push(Request { route, body });
+                requests.push(Request { route, body, token });
                 let response = serde_json::to_vec(&reply).unwrap();
                 write!(stream, "HTTP/1.1 {status} Reply\r\nX-Tapekeep-Protocol: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
                 stream.write_all(&response).unwrap();
@@ -53,18 +100,20 @@ mod tests {
             requests
         });
         let home = tempfile::tempdir().unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_tapekeep"))
-            .env("HOME", home.path())
-            .env("TAPEKEEP_TOKEN", "tk_rd_stub")
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_tapekeep"));
+        let dir = home.path().join("config");
+        let url = format!("http://{addr}");
+        cli.env("HOME", home.path())
+            .env_remove("TAPEKEEP_TOKEN")
+            .env_remove("TAPEKEEP_READ_TOKEN")
             .arg("--config-dir")
-            .arg(home.path().join("config"))
+            .arg(&dir)
             .arg("--state-dir")
             .arg(home.path().join("state"))
             .arg("--url")
-            .arg(format!("http://{addr}"))
-            .args(args)
-            .output()
-            .unwrap();
+            .arg(&url);
+        configure(&mut cli, &dir, &url);
+        let out = cli.args(args).output().unwrap();
         // Release accept even when the CLI rejects its arguments.
         drop(TcpStream::connect(addr));
         let requests = serve.join().unwrap();
@@ -400,26 +449,120 @@ mod tests {
         assert!(item["error_text"].as_str().unwrap().contains("256 KiB"));
     }
 
+    fn page(start: usize) -> Value {
+        Value::Array(
+            (start..start + 200)
+                .map(|n| case(&format!("i {n}+"), json!({})))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn dataset_items_follow_encoded_cursors() {
+        let (out, requests) = run(
+            &["dataset", "items", "ds", "--json"],
+            vec![
+                Reply(200, page(0)),
+                Reply(200, json!([case("last", json!({}))])),
+            ],
+            0,
+        );
+        assert_eq!(
+            requests[1].route,
+            "GET /v1/datasets/ds/items?limit=200&after=i+199%2B"
+        );
+        let items: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(items.len(), 201);
+        assert_eq!(items[200]["item_uid"], "last");
+    }
+
     #[cfg(unix)]
     #[test]
-    fn never_gates_on_a_truncated_or_empty_dataset() {
-        let items = Value::Array((0..200).map(|n| case(&n.to_string(), json!({}))).collect());
-        let (out, requests) = run(
+    fn eval_combines_all_pages_before_one_atomic_submission() {
+        let detail = json!({"run":summary("r2",1.0,9,0.0),"results":[]});
+        let (_, requests) = run(
             &["eval", "run", "ds", "--cmd", "exit 0", "--fail-below", "1"],
             vec![
-                Reply(200, items.clone()),
-                Reply(200, json!([{"name":"ds","item_count":201}])),
-                Reply(200, items),
+                Reply(200, page(0)),
+                Reply(200, json!([case("last", json!({}))])),
+                Reply(201, detail),
             ],
-            2,
+            0,
         );
-        assert_eq!(requests[2].route, "GET /v1/datasets/ds/items?limit=201");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("partial dataset"));
-        run(
-            &["eval", "run", "ds", "--cmd", "true"],
-            vec![Reply(200, json!([]))],
-            2,
+        assert_eq!(
+            requests[1].route,
+            "GET /v1/datasets/ds/items?limit=200&after=i+199%2B"
         );
+        assert_eq!(requests[2].route, "POST /v1/evals/runs");
+        let results = requests[2].body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 201);
+        assert_eq!(results[200]["item_uid"], "last");
+    }
+
+    #[test]
+    fn never_gates_on_a_repeated_empty_or_oversized_dataset() {
+        let args = ["eval", "run", "ds", "--cmd", "unused", "--fail-below", "1"];
+        let (out, _) = run(&args, vec![Reply(200, page(0)), Reply(200, page(0))], 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("repeated a dataset item"));
+        run(&args, vec![Reply(200, json!([]))], 2);
+        let mut replies = (0..25)
+            .map(|n| Reply(200, page(n * 200)))
+            .collect::<Vec<_>>();
+        replies.push(Reply(200, json!([case("over", json!({}))])));
+        let (out, _) = run(&args, replies, 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("5,000"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ci_credentials_are_scoped_and_not_inherited_by_the_command() {
+        let detail = json!({"run":summary("r2",1.0,5,0.0),"results":[]});
+        let cmd = r#"test -z "$TAPEKEEP_TOKEN$TAPEKEEP_READ_TOKEN""#;
+        let (_, requests) = configured(
+            &["eval", "run", "ds", "--cmd", cmd, "--baseline", "r1"],
+            vec![
+                Reply(200, json!([case("i", json!({}))])),
+                Reply(201, detail),
+                Reply(200, comparison()),
+            ],
+            0,
+            |cli, _, _| {
+                cli.env("TAPEKEEP_TOKEN", "tk_ing_ci")
+                    .env("TAPEKEEP_READ_TOKEN", "tk_rd_ci");
+            },
+        );
+        assert_eq!(requests[0].token, "tk_rd_ci");
+        assert_eq!(requests[1].token, "tk_ing_ci");
+        assert_eq!(requests[2].token, "tk_rd_ci");
+        assert_eq!(requests[1].body["results"][0]["passed"], true);
+    }
+
+    #[test]
+    fn writes_work_with_ingest_only_and_cannot_reuse_a_foreign_token() {
+        let args = ["dataset", "create", "demo"];
+        let (_, requests) = configured(
+            &args,
+            vec![Reply(201, json!({"name":"demo"}))],
+            0,
+            |_, dir, url| saved(dir, url, "token = 'tk_ing_only'"),
+        );
+        assert_eq!(requests[0].token, "tk_ing_only");
+        configured(&args, vec![], 3, |_, dir, url| {
+            saved(dir, url, "read_token = 'tk_rd_only'")
+        });
+        configured(&args, vec![], 3, |_, dir, _| {
+            saved(dir, "https://elsewhere.example", "token = 'tk_ing_old'")
+        });
+        let (_, requests) = configured(
+            &args,
+            vec![Reply(201, json!({"name":"demo"}))],
+            0,
+            |cli, dir, url| {
+                saved(dir, url, "token = 'tk_ing_saved'");
+                cli.env("TAPEKEEP_TOKEN", "tk_adm_explicit");
+            },
+        );
+        assert_eq!(requests[0].token, "tk_adm_explicit");
     }
 
     #[cfg(unix)]
@@ -445,6 +588,19 @@ mod tests {
             json!({"score_uid":"scr_2"}),
         );
         assert!(!body.to_string().contains(&key));
+    }
+
+    #[test]
+    fn rejected_tokens_suggest_renewing_the_correct_credential() {
+        for (args, expected) in [
+            (vec!["sql", "select 1", "--json"], "login --read-token"),
+            (vec!["dataset", "create", "demo", "--json"], "login --token"),
+        ] {
+            let (out, _) = run(&args, vec![Reply(401, json!({}))], 3);
+            assert!(out.stdout.is_empty());
+            let error = serde_json::from_slice::<Value>(&out.stderr).unwrap();
+            assert!(error["error"]["hint"].as_str().unwrap().contains(expected));
+        }
     }
 
     #[test]
