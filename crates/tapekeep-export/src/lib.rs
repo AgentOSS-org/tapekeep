@@ -1298,6 +1298,7 @@ mod tests {
                 avg_score: None,
                 duration_ms: None,
                 cost_usd: None,
+                cost_estimated: false,
             },
             events: vec![
                 StoredEvent {
@@ -1322,6 +1323,7 @@ mod tests {
                     duration_ms: None,
                     ttft_ms: None,
                     cost_usd: None,
+                    cost_estimated: false,
                     span_kind: None,
                 },
                 StoredEvent {
@@ -1347,6 +1349,7 @@ mod tests {
                     duration_ms: None,
                     ttft_ms: None,
                     cost_usd: None,
+                    cost_estimated: false,
                     span_kind: None,
                 },
                 StoredEvent {
@@ -1371,6 +1374,7 @@ mod tests {
                     duration_ms: None,
                     ttft_ms: None,
                     cost_usd: None,
+                    cost_estimated: false,
                     span_kind: None,
                 },
                 StoredEvent {
@@ -1396,6 +1400,7 @@ mod tests {
                     duration_ms: None,
                     ttft_ms: None,
                     cost_usd: None,
+                    cost_estimated: false,
                     span_kind: None,
                 },
             ],
@@ -1641,6 +1646,7 @@ mod tests {
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: false,
                 span_kind: None,
             })
             .collect();

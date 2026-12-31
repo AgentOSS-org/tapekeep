@@ -25,6 +25,8 @@ mod upload_queue {
         max_unpacked: usize,
         refuse_text: Option<&'static str>,
         token_ok: bool,
+        beats: Vec<(String, serde_json::Value)>,
+        knows_beats: bool,
     }
 
     #[derive(Clone)]
@@ -44,6 +46,8 @@ mod upload_queue {
                 max_unpacked: 10 << 20,
                 refuse_text: None,
                 token_ok: true,
+                beats: Vec::new(),
+                knows_beats: true,
             }));
             let shared = Arc::clone(&archive);
             thread::spawn(move || {
@@ -92,6 +96,19 @@ mod upload_queue {
             }
             let (code, reply) = if head.starts_with("POST /v1/ingest/batches") {
                 ingest(&body, &mut archive.lock().unwrap())
+            } else if head.starts_with("POST /v1/collector/heartbeat") {
+                let mut archive = archive.lock().unwrap();
+                archive
+                    .beats
+                    .push((head.clone(), serde_json::from_slice(&body).unwrap()));
+                if archive.knows_beats {
+                    (
+                        200,
+                        json!({ "ok": true, "server_time": "2026-12-20T10:00:00Z" }),
+                    )
+                } else {
+                    (404, json!({ "error": { "message": "no such page" } }))
+                }
             } else {
                 (200, json!({ "ok": true }))
             };
@@ -271,6 +288,101 @@ mod upload_queue {
         }
         watchers.into_iter().for_each(stop);
         assert_eq!(server.count(), lines);
+    }
+
+    #[cfg(unix)]
+    fn end_politely(child: &mut Child) {
+        let pid = child.id().to_string();
+        let told = Command::new("kill").args(["-TERM", &pid]).status();
+        assert!(told.unwrap().success());
+        let ended = child.wait().unwrap();
+        assert!(ended.success(), "{ended:?}");
+    }
+
+    #[cfg(unix)]
+    impl Server {
+        fn beats(&self) -> Vec<String> {
+            let archive = self.archive.lock().unwrap();
+            let status = |(_, told): &(String, serde_json::Value)| told["status"].clone();
+            let beats = archive.beats.iter().map(status);
+            beats.map(|s| s.as_str().unwrap().to_string()).collect()
+        }
+
+        fn wait_for_a_beat(&self) {
+            let end = Instant::now() + Duration::from_secs(60);
+            while self.beats().is_empty() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
+            // why: the program learns of the answer a moment after this server has sent it
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_watcher_says_that_it_records_and_that_it_stopped() {
+        let server = Server::start();
+        let home = Home::new(&server);
+        assert!(home.collect_once().status.success());
+        assert!(server.beats().is_empty(), "a single round is no recording");
+        let mut watcher = home.watch();
+        server.wait_for_a_beat();
+        // why: it waits for its turn, so it must not say that it records, nor that it stopped
+        let mut second = home
+            .command(&["watch", "--all-repos", "--interval-secs", "1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = BufReader::new(second.stderr.take().unwrap());
+        let mut said = said.lines().map_while(Result::ok);
+        assert!(said.any(|line| line.contains("another Tapekeep is already collecting")));
+        end_politely(&mut second);
+        assert_eq!(server.beats(), ["active"]);
+        end_politely(&mut watcher);
+        assert_eq!(server.beats(), ["active", "stopped"]);
+
+        let config = fs::read_to_string(home.0.path().join(".config/tapekeep/config.toml"));
+        let config = config.unwrap();
+        for (head, told) in &server.archive.lock().unwrap().beats {
+            let head = head.to_ascii_lowercase();
+            assert!(head.contains("authorization: bearer tk_ing_test\r\n"));
+            assert!(head.contains("x-tapekeep-protocol: 1\r\n"));
+            assert_eq!(told["collector_version"], env!("CARGO_PKG_VERSION"));
+            let client = told["client_id"].as_str().unwrap();
+            assert!(config.contains(&format!("\"{client}\"")), "{client}");
+            assert_eq!(told.as_object().unwrap().len(), 3, "{told}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_without_heartbeats_gets_every_entry_and_no_complaint() {
+        let server = Server::start();
+        server.archive.lock().unwrap().knows_beats = false;
+        let home = Home::new(&server);
+        let lines = home.sessions(2, 5);
+        let mut watcher = home
+            .command(&["watch", "--all-repos", "--interval-secs", "1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        server.wait_for_a_beat();
+        server.wait_for(lines, Duration::from_secs(60));
+        end_politely(&mut watcher);
+        assert_eq!(server.count(), lines);
+        assert_eq!(
+            server.beats(),
+            ["active"],
+            "it has nobody to say goodbye to"
+        );
+        let mut said = String::new();
+        let mut errors = watcher.stderr.take().unwrap();
+        errors.read_to_string(&mut said).unwrap();
+        for word in ["heartbeat", "404", "no such page"] {
+            assert!(!said.contains(word), "{said}");
+        }
     }
 
     #[test]

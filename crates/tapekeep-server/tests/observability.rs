@@ -14,6 +14,7 @@ use tapekeep_auth::{
     AuthRateLimiter, HashParams, McpSessionSigner, OperatorRole, PasswordHasher, TokenScope,
     hash_password_sync, mint_scoped_token,
 };
+use tapekeep_schema::prices::PRICES_AS_OF;
 use tapekeep_schema::{
     BatchEnvelope, DEFAULT_WORKSPACE_ID, EventKind, EventRecord, HarnessKind, RedactionProof,
     SessionUpsert, ToolCallRecord, ToolStatus, UsageRecord, Visibility, WIRE_SCHEMA_VERSION,
@@ -240,6 +241,7 @@ fn failing_session(uid: &str, repo: &str, visibility: Visibility) -> BatchEnvelo
         duration_ms: Some(20),
         ttft_ms: None,
         cost_usd: Some(0.5),
+        cost_estimated: None,
         span_kind: None,
     };
     let asked = EventRecord {
@@ -440,6 +442,163 @@ async fn nobody_gets_in_without_the_right_token_or_from_another_website() {
             426,
             "{path}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_backfill_needs_more_than_an_upload_token() {
+    let s = filled().await;
+    let path = "/v1/signals/backfill";
+    let ingest = s.token("ann", TokenScope::Ingest, None).await;
+    let read = s.token("ann", TokenScope::Read, None).await;
+    let owner = s.cookie("owner").await;
+    for (by, status, code) in [
+        (As::Nobody, 401, "E_AUTH_REQUIRED"),
+        (As::Token("tk_rd_nonsense"), 401, "E_AUTH_REQUIRED"),
+        (As::Token(&ingest), 403, "E_FORBIDDEN"),
+        (As::OtherSite(&owner), 403, "E_FORBIDDEN"),
+    ] {
+        let (got, body) = s.post(&by, path, json!({})).await;
+        assert_eq!((got, &body["error"]["code"]), (status, &json!(code)));
+    }
+    let rule = json!({"name": "two-in-a-row", "description": "", "mode": "deterministic",
+        "rule_json": {"kind": "retry_loop", "min_consecutive": 2}, "severity": "high"});
+    let (status, body) = s.post(&As::Browser(&owner), "/v1/signals", rule).await;
+    assert_eq!(status, 201, "{body}");
+    let only = json!({"rule_id": "two-in-a-row", "limit": 10});
+    let (status, done) = s.post(&As::Token(&read), path, only.clone()).await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(
+        done,
+        json!({"sessions_scanned": 3, "rules_evaluated": 1, "hits_added": 3,
+            "costs_estimated": 0, "prices_as_of": PRICES_AS_OF})
+    );
+    let (_, done) = s.post(&As::Browser(&owner), path, only).await;
+    assert_eq!(
+        (&done["sessions_scanned"], &done["hits_added"]),
+        (&json!(4), &json!(1)),
+        "{done}"
+    );
+    let empty = s.request(Method::POST, path, &As::Browser(&owner));
+    let (status, done) = ask(empty).await;
+    assert_eq!((status, &done["hits_added"]), (200, &json!(0)), "{done}");
+    for (bad, status) in [
+        (json!({"limit": 0}), 400),
+        (json!({"limit": 5001}), 400),
+        (json!({"limit": "all"}), 400),
+        (json!({"rule_id": "no-such-rule"}), 404),
+        (json!({"rule_id": "x".repeat(5000)}), 413),
+    ] {
+        let (got, body) = s.post(&As::Token(&read), path, bad.clone()).await;
+        assert_eq!(got, status, "{bad}: {body}");
+    }
+}
+
+fn state_of<'a>(status: &'a Value, handle: &str) -> &'a Value {
+    let people = status["developers"].as_array().unwrap();
+    people.iter().find(|p| p["actor_handle"] == handle).unwrap()
+}
+
+#[tokio::test]
+async fn a_collector_reports_with_its_upload_token_and_the_team_sees_it() {
+    let s = Server::start().await;
+    let (beat, status) = ("/v1/collector/heartbeat", "/v1/collectors/status");
+    let ingest = s.token("ann", TokenScope::Ingest, None).await;
+    let admin = s.token("bob", TokenScope::Admin, None).await;
+    let read = s.token("ann", TokenScope::Read, None).await;
+    let owner = s.cookie("owner").await;
+    for (by, code) in [
+        (As::Nobody, 401),
+        (As::Token("tk_ing_nonsense"), 401),
+        (As::Browser(&owner), 401),
+        (As::Token(&read), 403),
+    ] {
+        assert_eq!(s.post(&by, beat, json!({})).await.0, code);
+    }
+    for by in [As::Nobody, As::Token(&ingest)] {
+        assert_eq!(s.get(&by, status).await.0, 401);
+    }
+    let (_, before) = s.get(&As::Token(&read), status).await;
+    assert_eq!(before["self_handle"], "ann");
+    assert_eq!(before["stale_after_secs"], 180);
+    assert_eq!(state_of(&before, "ann")["state"], "never");
+    assert_eq!(state_of(&before, "ann")["is_self"], true);
+    assert_eq!(state_of(&before, "adam")["last_seen_at"], Value::Null);
+
+    let told = json!({"client_id": "laptop", "status": "active", "collector_version": "1.1.1",
+        "actor_handle": "owner", "last_seen_at": "2099-01-01T00:00:00Z"});
+    let (code, ack) = s.post(&As::Token(&ingest), beat, told).await;
+    assert_eq!((code, &ack["ok"]), (200, &json!(true)), "{ack}");
+    let now = ack["server_time"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(now).is_ok(), "{now}");
+    let empty = s.request(Method::POST, beat, &As::Token(&admin));
+    assert_eq!(ask(empty).await.0, 200);
+    let (_, seen) = s.get(&As::Browser(&owner), status).await;
+    assert_eq!(seen["developers"][0]["actor_handle"], "owner");
+    assert_eq!(state_of(&seen, "owner")["state"], "never", "{seen}");
+    for handle in ["ann", "bob"] {
+        let person = state_of(&seen, handle);
+        assert_eq!(person["state"], "recording", "{seen}");
+        assert_eq!(person["active_collectors"], 1);
+        assert_eq!(person["last_upload_at"], Value::Null);
+        assert!(
+            person["last_seen_at"].as_str().unwrap() < "2099",
+            "{person}"
+        );
+    }
+    let stop = json!({"client_id": "laptop", "status": "stopped"});
+    assert_eq!(s.post(&As::Token(&ingest), beat, stop).await.0, 200);
+    let (_, seen) = s.get(&As::Token(&read), status).await;
+    assert_eq!(state_of(&seen, "ann")["state"], "stopped");
+
+    s.upload(&ingest, &failing_session("up", API, Visibility::Team))
+        .await;
+    let (_, seen) = s.get(&As::Token(&read), status).await;
+    let ann = state_of(&seen, "ann");
+    assert_eq!(ann["state"], "recording", "an upload is a sign of life");
+    assert_eq!(ann["last_upload_at"], ann["last_seen_at"], "{ann}");
+
+    for (bad, code) in [
+        (json!({"status": "asleep"}), 400),
+        (json!([1]), 400),
+        (json!({"client_id": "x".repeat(200)}), 400),
+        (json!({"client_id": "x".repeat(5000)}), 413),
+    ] {
+        let (got, body) = s.post(&As::Token(&ingest), beat, bad.clone()).await;
+        assert_eq!(got, code, "{bad}: {body}");
+    }
+    let (_, api) = s.get(&As::Nobody, "/v1/openapi.json").await;
+    for (path, method) in [
+        (beat, "post"),
+        (status, "get"),
+        ("/v1/signals/backfill", "post"),
+    ] {
+        assert!(api["paths"][path][method].is_object(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_api_marks_an_estimated_cost() {
+    let s = Server::start().await;
+    let ingest = s.token("ann", TokenScope::Ingest, None).await;
+    let read = s.token("ann", TokenScope::Read, None).await;
+    let mut batch = failing_session("est", API, Visibility::Team);
+    for event in &mut batch.events {
+        event.cost_usd = None;
+        event.model = Some("claude-opus-5-6".into());
+    }
+    s.upload(&ingest, &batch).await;
+    s.upload(&ingest, &failing_session("told", API, Visibility::Team))
+        .await;
+    for (uid, is_estimated) in [("est", true), ("told", false)] {
+        let (_, page) = s
+            .get(&As::Token(&read), &format!("/v1/sessions/{uid}"))
+            .await;
+        let session = &page["session"];
+        assert_eq!(session["cost_estimated"], is_estimated, "{session}");
+        assert!(session["cost_usd"].as_f64().unwrap() > 0.0, "{session}");
+        assert_eq!(page["events"][1]["cost_estimated"], is_estimated);
+        assert_eq!(page["events"][2]["cost_estimated"], false);
     }
 }
 

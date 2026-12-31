@@ -5,6 +5,7 @@ mod before_sending;
 mod closed_logs;
 mod collect;
 mod first_run;
+mod heartbeat;
 mod hello;
 mod joining;
 mod json_import;
@@ -19,7 +20,6 @@ mod otlp_rx;
 mod otlp_wire;
 mod own_password;
 mod own_server;
-mod prices;
 mod quoting;
 mod save_changes;
 mod self_update;
@@ -163,7 +163,7 @@ Every day:
   search       Search archived sessions
   show         Inspect one archived session turn by turn
   sql          Query archive views with read-only SQL
-  signals      Inspect signal rules, recent hits, and dry-run matches
+  signals      Inspect signal rules and hits, or evaluate past sessions (`signals backfill`)
   eval         Run a local evaluator or compare two archived runs
   export       Export sessions (jsonl, parquet, chat-openai, chat-anthropic, eval-cases, raw-bundle)
 

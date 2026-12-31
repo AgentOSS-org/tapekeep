@@ -32,7 +32,7 @@ use crate::{
     tool_counts_sql, tool_status, unknown_start, usage_increase, usage_values,
 };
 
-pub const CURRENT_PG_SCHEMA_VERSION: i64 = 10;
+pub const CURRENT_PG_SCHEMA_VERSION: i64 = 11;
 
 const MIGRATION_LOCK: i64 = 0x7461_7065_6b65_6570;
 
@@ -98,6 +98,12 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS span_kind TEXT;
 ";
 
+pub const POSTGRES_V11_MIGRATION_DDL: &str = "
+ALTER TABLE events ADD COLUMN IF NOT EXISTS cost_estimated BOOLEAN NOT NULL DEFAULT FALSE;
+DROP VIEW IF EXISTS tk_sql_traces;
+DROP VIEW IF EXISTS tk_sql_spans;
+";
+
 pub const POSTGRES_MIGRATIONS: &[(i32, &str, &str)] = &[
     (1, "initial tapekeep archive schema", POSTGRES_SCHEMA_DDL),
     (
@@ -144,6 +150,11 @@ pub const POSTGRES_MIGRATIONS: &[(i32, &str, &str)] = &[
         10,
         "span timings and costs, scores, signals, datasets, eval runs and the views for SQL",
         POSTGRES_V10_MIGRATION_DDL,
+    ),
+    (
+        11,
+        "which costs are estimates, and when each collector was last heard",
+        POSTGRES_V11_MIGRATION_DDL,
     ),
 ];
 
@@ -457,8 +468,13 @@ async fn apply_postgres_migrations(
             }
         }
         if version == 10 {
+            tx.batch_execute(TABLES_DDL).await.map_err(pg_err)?;
+        }
+        // why: the index and the views name columns of version 11, so version 10 cannot make them
+        if version == 11 {
             for sql in [
                 TABLES_DDL,
+                crate::DROP_OLD_SPAN_INDEX_SQL,
                 crate::SPAN_INDEX_SQL,
                 &crate::sql_run::postgres_views_ddl(),
             ] {
@@ -556,6 +572,7 @@ fn session_summary(r: &tokio_postgres::Row) -> SessionSummary {
         avg_score: None,
         duration_ms: None,
         cost_usd: None,
+        cost_estimated: false,
     }
 }
 
@@ -582,6 +599,26 @@ const OWNS_USAGE: &str = "SELECT EXISTS (SELECT 1 FROM usage_tokens
      WHERE usage_dedup_key = $1 AND team_id = $2 AND actor_handle = $3)";
 const SESSION_TAKEN: &str = "SELECT EXISTS (SELECT 1 FROM sessions
      WHERE session_uid = $1 AND NOT (team_id = $2 AND actor_handle = $3))";
+
+async fn note_upload(
+    tx: &tokio_postgres::Transaction<'_>,
+    owner: &Owner,
+    client_id: &str,
+) -> Result<(), StoreError> {
+    let now = crate::collectors::stamp(Utc::now());
+    tx.execute(
+        crate::collectors::NOTE_UPLOAD_SQL,
+        &[
+            &owner.team_id,
+            &owner.handle,
+            &crate::collectors::client_or_default(client_id),
+            &now,
+        ],
+    )
+    .await
+    .map_err(pg_err)?;
+    Ok(())
+}
 
 // why: uploads share a lock on their token's row, so waiting for that row here could block them or deadlock
 async fn note_token_use(client: &tokio_postgres::Client, token_id: &str, now: DateTime<Utc>) {
@@ -1633,6 +1670,7 @@ impl ArchiveStore for PostgresStore {
                 let prev_dedup: i64 = prev.get(1);
                 let prev_sha256: Option<&[u8]> = prev.get(2);
                 crate::check_same_upload(batch_idempotency_key, prev_sha256, &content_sha256)?;
+                note_upload(&tx, &owner, &batch.client_id).await?;
                 tx.commit().await.map_err(pg_err)?;
                 return Ok(IngestAck {
                     batch_idempotency_key: batch_idempotency_key.to_string(),
@@ -1865,9 +1903,10 @@ impl ArchiveStore for PostgresStore {
                      (event_uid, session_uid, team_id, seq_num, parent_event_uid, event_kind,
                       role, model, occurred_at, ingested_at, text_body, raw_zstd, raw_sha256,
                       raw_bytes_uncomp, zstd_dict_id, redaction_count, batch_key,
-                      duration_ms, ttft_ms, cost_usd, span_kind)
+                      duration_ms, ttft_ms, cost_usd, span_kind,
+                      cost_estimated)
                      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                             $18,$19,$20,$21)
+                             $18,$19,$20,$21,$22)
                      ON CONFLICT(event_uid) DO NOTHING",
                         &[
                             &uid,
@@ -1891,6 +1930,7 @@ impl ArchiveStore for PostgresStore {
                             &span.ttft_ms,
                             &span.cost_usd,
                             &span.span_kind,
+                            &span.cost_estimated,
                         ],
                     )
                     .await
@@ -1977,6 +2017,7 @@ impl ArchiveStore for PostgresStore {
                             &span.ttft_ms,
                             &span.cost_usd,
                             &span.span_kind,
+                            &span.cost_estimated,
                         ],
                     )
                     .await
@@ -2075,14 +2116,24 @@ impl ArchiveStore for PostgresStore {
                         )
                         .await
                         .map_err(pg_err)?;
-                    if u_ins > 0 {
+                    let total = if u_ins > 0 {
                         added = values;
-                        break;
+                        values
+                    } else if owns_row(&tx, OWNS_USAGE, &key, &owner).await? {
+                        let total;
+                        (added, total) = raise_stored_usage(&tx, session_uid, &key, u).await?;
+                        total
+                    } else {
+                        continue;
+                    };
+                    if added != [0; 5]
+                        && let Some(usd) = crate::estimated_cost(&ses_harness, ev, total)
+                    {
+                        tx.execute(crate::RAISE_ESTIMATE_SQL, &[&key, &usd])
+                            .await
+                            .map_err(pg_err)?;
                     }
-                    if owns_row(&tx, OWNS_USAGE, &key, &owner).await? {
-                        added = raise_stored_usage(&tx, session_uid, &key, u).await?;
-                        break;
-                    }
+                    break;
                 }
             }
             let [u_in, u_out, u_cr, u_cw, u_reas] = added;
@@ -2174,6 +2225,8 @@ impl ArchiveStore for PostgresStore {
             accepted > 0 && feed.is_watched(),
         )
         .await?;
+        // why: uploads of one collector share this row, so it is written last and held only for a moment
+        note_upload(&tx, &owner, &batch.client_id).await?;
         tx.commit().await.map_err(pg_err)?;
         feed.publish(seen);
         note_token_use(&client, &token_id, Utc::now()).await;
@@ -2358,7 +2411,8 @@ impl ArchiveStore for PostgresStore {
                         e.role, e.model, e.occurred_at, e.text_body, e.redaction_count, e.raw_zstd,
                         e.zstd_dict_id, tc.tool_name, tc.status, tc.error_summary, tc.call_id,
                         e.raw_bytes_uncomp, e.raw_sha256,
-                        COALESCE(e.duration_ms, tc.duration_ms), e.ttft_ms, e.cost_usd, e.span_kind
+                        COALESCE(e.duration_ms, tc.duration_ms), e.ttft_ms, e.cost_usd, e.span_kind,
+                        e.cost_estimated
                  FROM events e
                  LEFT JOIN tool_calls tc ON tc.event_uid = e.event_uid
                  WHERE e.session_uid = $1 AND e.seq_num >= $4
@@ -2411,6 +2465,7 @@ impl ArchiveStore for PostgresStore {
                     duration_ms: r.get(18),
                     ttft_ms: r.get(19),
                     cost_usd: r.get(20),
+                    cost_estimated: r.get(22),
                     span_kind: r.get(21),
                 }
             })
@@ -3065,7 +3120,7 @@ async fn raise_stored_usage(
     session_uid: &str,
     key: &str,
     u: &UsageRecord,
-) -> Result<[i64; 5], StoreError> {
+) -> Result<([i64; 5], [i64; 5]), StoreError> {
     let Some(r) = tx
         .query_opt(
             "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -3076,9 +3131,10 @@ async fn raise_stored_usage(
         .await
         .map_err(pg_err)?
     else {
-        return Ok([0; 5]);
+        return Ok(([0; 5], [0; 5]));
     };
-    let added = usage_increase([r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)], u);
+    let stored: [i64; 5] = std::array::from_fn(|i| r.get(i));
+    let added = usage_increase(stored, u);
     if added != [0; 5] {
         tx.execute(
             "UPDATE usage_tokens SET
@@ -3093,7 +3149,7 @@ async fn raise_stored_usage(
         .await
         .map_err(pg_err)?;
     }
-    Ok(added)
+    Ok((added, std::array::from_fn(|i| stored[i] + added[i])))
 }
 
 fn search_text(query: Option<&str>) -> Option<&str> {

@@ -6,6 +6,12 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Per-developer collector status.** `tapekeep watch` now sends periodic heartbeats (`POST /v1/collector/heartbeat`) and a shutdown notice on exit; `GET /v1/collectors/status` reports whether each team member's recorder is `recording`, `stopped`, `offline`, or `never`.
+- **Estimated trace & span costs.** Sessions with known model and token counts now receive estimated `cost_usd` values marked with `cost_estimated: true` at ingest (always overridden by reported costs) across SQLite, PostgreSQL, `v_traces`, and `v_spans`.
+- **Signals & cost backfill.** Added `POST /v1/signals/backfill` and `tapekeep signals backfill` to idempotently evaluate enabled signal rules and fill missing estimated costs across existing visible sessions.
+
 ## [1.1.0] - 2026-12-31
 
 ### Added

@@ -1,3 +1,5 @@
+mod backfill;
+mod collectors;
 mod copies;
 mod datasets;
 mod db;
@@ -18,6 +20,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tapekeep_auth::{OperatorRole, TokenScope};
 use tapekeep_schema::observability::{SessionSignalBadge, span_cost, span_kind, span_millis};
+use tapekeep_schema::prices::estimate_usage;
 use tapekeep_schema::{
     BatchEnvelope, EventKind, EventRecord, HarnessKind, IngestAck, MAX_BATCH_BYTES,
     MOST_TOKENS_OF_A_REPLY, SchemaError, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
@@ -25,6 +28,7 @@ use tapekeep_schema::{
 };
 use thiserror::Error;
 
+pub use collectors::NewHeartbeat;
 pub use live::{LiveBody, LiveEvent, LiveEvents};
 pub use observability::{MAX_ITEMS_PER_PAGE, MAX_LISTED, ObservabilityStore, SignalHitFilter};
 pub use postgres::PostgresStore;
@@ -727,6 +731,8 @@ pub struct SessionSummary {
     pub duration_ms: Option<i64>,
     #[serde(default)]
     pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_estimated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -756,6 +762,8 @@ pub struct StoredEvent {
     pub ttft_ms: Option<i64>,
     #[serde(default)]
     pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_estimated: bool,
     #[serde(default)]
     pub span_kind: Option<String>,
 }
@@ -1473,24 +1481,50 @@ fn usage_values(u: &UsageRecord) -> [i64; 5] {
 }
 
 const SPAN_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_events_session_spans
-    ON events(session_uid, redaction_count, duration_ms, ttft_ms, cost_usd)";
+    ON events(session_uid, redaction_count, duration_ms, ttft_ms, cost_usd, cost_estimated)";
+
+const DROP_OLD_SPAN_INDEX_SQL: &str = "DROP INDEX IF EXISTS idx_events_session_spans";
 
 // why: copies of one entry arrive in any order, and the largest value is the same whichever comes first
+// why: what a tool was charged replaces an estimate, however large that is, and never the other way round
 const RAISE_SPAN_SQL: &str = "UPDATE events SET
       duration_ms = CASE WHEN CAST($2 AS BIGINT) IS NULL OR duration_ms >= $2
                          THEN duration_ms ELSE $2 END,
       ttft_ms = CASE WHEN CAST($3 AS BIGINT) IS NULL OR ttft_ms >= $3
                      THEN ttft_ms ELSE $3 END,
-      cost_usd = CASE WHEN CAST($4 AS DOUBLE PRECISION) IS NULL OR cost_usd >= $4
-                      THEN cost_usd ELSE $4 END,
+      cost_usd = CASE WHEN CAST($4 AS DOUBLE PRECISION) IS NOT NULL
+                       AND (cost_usd IS NULL OR (cost_estimated AND NOT CAST($6 AS BOOLEAN))
+                            OR (cost_estimated = CAST($6 AS BOOLEAN) AND cost_usd < $4))
+                      THEN $4 ELSE cost_usd END,
+      cost_estimated = CASE WHEN CAST($4 AS DOUBLE PRECISION) IS NOT NULL
+                             AND (cost_usd IS NULL OR (cost_estimated AND NOT CAST($6 AS BOOLEAN)))
+                            THEN CAST($6 AS BOOLEAN) ELSE cost_estimated END,
       span_kind = CASE WHEN CAST($5 AS TEXT) IS NULL OR span_kind >= $5
                        THEN span_kind ELSE $5 END
     WHERE event_uid = $1";
+
+// why: several entries can repeat the usage of one reply, and only the entry that holds the stored count may cost something
+const RAISE_ESTIMATE_SQL: &str = "UPDATE events SET cost_usd = $2, cost_estimated = TRUE
+    WHERE event_uid = (SELECT event_uid FROM usage_tokens WHERE usage_dedup_key = $1)
+      AND (cost_usd IS NULL OR (cost_estimated AND cost_usd < $2))";
+
+fn estimated_cost(harness: &str, ev: &EventRecord, tokens: [i64; 5]) -> Option<f64> {
+    let usage = ev.usage.as_ref().filter(|_| ev.cost_usd.is_none())?;
+    estimate_usage(
+        HarnessKind::parse_str(harness)?,
+        ev.model.as_deref()?,
+        ev.occurred_at,
+        tokens,
+        &usage.dedup_key,
+        &ev.raw_verbatim_json,
+    )
+}
 
 struct SpanNumbers {
     duration_ms: Option<i64>,
     ttft_ms: Option<i64>,
     cost_usd: Option<f64>,
+    cost_estimated: bool,
     span_kind: Option<&'static str>,
 }
 
@@ -1500,6 +1534,7 @@ impl SpanNumbers {
             duration_ms: span_millis(ev.duration_ms),
             ttft_ms: span_millis(ev.ttft_ms),
             cost_usd: span_cost(ev.cost_usd),
+            cost_estimated: span_cost(ev.cost_usd).is_some() && ev.cost_estimated == Some(true),
             span_kind: span_kind(ev.span_kind.as_deref()),
         }
     }
