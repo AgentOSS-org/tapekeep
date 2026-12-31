@@ -21,6 +21,13 @@ jobs:
   rust-ci:
     uses: AgentOSS-org/.github/.github/workflows/rust-ci-reusable.yml@d9758a2f9c9b66e0dbefd68a3e58bcdc74f184f0
 
+  # A change that people can notice needs a line in CHANGELOG.md, or the label no-changelog.
+  changelog:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: AgentOSS-org/.github/.github/workflows/changelog-reusable.yml@db871e9f93068a7bc454be29897e4f795ca6119c
+
   checks:
     name: Check ${{ matrix.check }}
     strategy:
@@ -65,13 +72,14 @@ jobs:
     name: ci
     # Without always(), a failure above would skip this job, and GitHub counts a skipped required check as passed.
     if: always()
-    needs: [rust-ci, checks]
+    needs: [rust-ci, changelog, checks]
     runs-on: ubuntu-latest
     steps:
       - name: Require every job to have passed
         env:
           RUST: ${{ needs.rust-ci.result }}
+          CHANGELOG: ${{ needs.changelog.result }}
           CHECKS: ${{ needs.checks.result }}
         run: |
-          echo "rust-ci: ${RUST}, checks: ${CHECKS}"
-          [ "$RUST" = "success" ] && [ "$CHECKS" = "success" ]
+          echo "rust-ci: ${RUST}, changelog: ${CHANGELOG}, checks: ${CHECKS}"
+          [ "$RUST" = "success" ] && [ "$CHANGELOG" = "success" ] && [ "$CHECKS" = "success" ]
