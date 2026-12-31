@@ -201,16 +201,18 @@ mod up_ctrl_c {
     fn two_ups_at_once_leave_one_recorder() {
         let home = Home::new();
         home.up(&["--once"]);
-        std::thread::scope(|s| {
-            for _ in 0..3 {
-                s.spawn(|| home.up(&[]));
-            }
-        });
-        assert!(soon(|| home.watcher().is_some_and(|pid| is_alive(&pid))));
-        let log = fs::read_to_string(home.state("watcher.log")).unwrap_or_default();
-        home.run(&["down"]);
-        let status = home.run(&["status"]);
-        assert!(status.contains("Recording        : no."), "{status}{log}");
+        for _ in 0..3 {
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(|| home.up(&[]));
+                }
+            });
+            assert!(soon(|| home.watcher().is_some_and(|pid| is_alive(&pid))));
+            let log = fs::read_to_string(home.state("watcher.log")).unwrap_or_default();
+            home.run(&["down"]);
+            let status = home.run(&["status"]);
+            assert!(status.contains("Recording        : no."), "{status}{log}");
+        }
     }
 
     #[test]
