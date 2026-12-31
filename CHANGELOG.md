@@ -9,6 +9,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 ### Added
 
 - Added server-side behavioral signals (`retry-loop`, `cache-thrash`, `secret-in-prompt`, `scope-drift`, `latency-spike`), span and session scores, evaluation datasets and run comparisons, read-only access-scoped SQL queries (`POST /v1/sql`), an authenticated live SSE stream (`GET /v1/stream`), server-side `?signal=` session filtering, and read-only MCP tools (`query_sql`, `list_signals`, `list_eval_runs`) across SQLite and PostgreSQL.
+- Added the v2 observability console with a live-tailing Traces table, nested span waterfall with TTFT markers and pullout scoring/dataset promotion, and dedicated Signals (`/signals`), Evals & Datasets (`/evals`), and SQL & Dashboards (`/sql`) views.
 
 ## [1.0.8] - 2026-12-30
 
