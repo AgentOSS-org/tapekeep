@@ -304,7 +304,9 @@ mod saved_token_server {
             (TEAM_CONFIG, true),
         ] {
             let home = tempfile::tempdir().unwrap();
-            save(home.path(), "http://127.0.0.1:7620").unwrap();
+            // The default port may already serve a real archive on this machine.
+            let local = Server::answering("200 OK".into()).unwrap();
+            save(home.path(), &local.url).unwrap();
             let saved = || fs::read_to_string(config(home.path())).unwrap();
             fs::write(config(home.path()), saved().replace(TEAM_CONFIG, own)).unwrap();
             let login = |url| {
@@ -313,7 +315,7 @@ mod saved_token_server {
                 assert!(out.status.success(), "{said}");
                 (saved().contains("capture_all_repos = true"), said)
             };
-            assert!(login("http://127.0.0.1:7620").0, "{own}");
+            assert!(login(&local.url).0, "{own}");
             let (sends_all, said) = login("https://team.example");
             assert_eq!(sends_all, all_repos, "{own}");
             assert_eq!(said.contains("No repo is sent"), !all_repos, "{said}");
