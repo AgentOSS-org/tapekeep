@@ -1,5 +1,13 @@
 mod copies;
+mod datasets;
+mod db;
+mod live;
+pub mod observability;
 pub mod postgres;
+mod scores;
+mod signals;
+mod sql_guard;
+mod sql_run;
 pub mod sqlite;
 
 use std::borrow::Cow;
@@ -9,6 +17,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tapekeep_auth::{OperatorRole, TokenScope};
+use tapekeep_schema::observability::{SessionSignalBadge, span_cost, span_kind, span_millis};
 use tapekeep_schema::{
     BatchEnvelope, EventKind, EventRecord, HarnessKind, IngestAck, MAX_BATCH_BYTES,
     MOST_TOKENS_OF_A_REPLY, SchemaError, SessionLink, SessionUpsert, ToolCallRecord, ToolStatus,
@@ -16,6 +25,8 @@ use tapekeep_schema::{
 };
 use thiserror::Error;
 
+pub use live::{LiveBody, LiveEvent, LiveEvents};
+pub use observability::{MAX_ITEMS_PER_PAGE, MAX_LISTED, ObservabilityStore, SignalHitFilter};
 pub use postgres::PostgresStore;
 pub use sqlite::SqliteStore;
 pub use tapekeep_auth::Principal;
@@ -288,6 +299,8 @@ pub enum StoreError {
     Conflict(String),
     #[error("{0}")]
     DiskFull(String),
+    #[error("{0}")]
+    InvalidInput(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -695,6 +708,14 @@ pub struct SessionSummary {
     pub reasoning_tokens: i64,
     pub redactor_version: String,
     pub ruleset_sha256: String,
+    #[serde(default)]
+    pub signals: Vec<SessionSignalBadge>,
+    #[serde(default)]
+    pub avg_score: Option<f64>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -718,6 +739,14 @@ pub struct StoredEvent {
     pub error_summary: Option<String>,
     #[serde(default)]
     pub started_session_uid: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub ttft_ms: Option<i64>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub span_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1060,7 +1089,7 @@ pub struct StoppedToken {
 }
 
 #[async_trait]
-pub trait ArchiveStore: Send + Sync {
+pub trait ArchiveStore: ObservabilityStore {
     async fn ensure_team(
         &self,
         slug: &str,
@@ -1430,6 +1459,46 @@ fn usage_values(u: &UsageRecord) -> [i64; 5] {
         u.reasoning_tokens,
     ]
     .map(|n| token_count(Some(n)))
+}
+
+const SPAN_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_events_session_spans
+    ON events(session_uid, redaction_count, duration_ms, ttft_ms, cost_usd)";
+
+// why: copies of one entry arrive in any order, and the largest value is the same whichever comes first
+const RAISE_SPAN_SQL: &str = "UPDATE events SET
+      duration_ms = CASE WHEN CAST($2 AS BIGINT) IS NULL OR duration_ms >= $2
+                         THEN duration_ms ELSE $2 END,
+      ttft_ms = CASE WHEN CAST($3 AS BIGINT) IS NULL OR ttft_ms >= $3
+                     THEN ttft_ms ELSE $3 END,
+      cost_usd = CASE WHEN CAST($4 AS DOUBLE PRECISION) IS NULL OR cost_usd >= $4
+                      THEN cost_usd ELSE $4 END,
+      span_kind = CASE WHEN CAST($5 AS TEXT) IS NULL OR span_kind >= $5
+                       THEN span_kind ELSE $5 END
+    WHERE event_uid = $1";
+
+struct SpanNumbers {
+    duration_ms: Option<i64>,
+    ttft_ms: Option<i64>,
+    cost_usd: Option<f64>,
+    span_kind: Option<&'static str>,
+}
+
+impl SpanNumbers {
+    fn of(ev: &EventRecord) -> Self {
+        Self {
+            duration_ms: span_millis(ev.duration_ms),
+            ttft_ms: span_millis(ev.ttft_ms),
+            cost_usd: span_cost(ev.cost_usd),
+            span_kind: span_kind(ev.span_kind.as_deref()),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.duration_ms.is_none()
+            && self.ttft_ms.is_none()
+            && self.cost_usd.is_none()
+            && self.span_kind.is_none()
+    }
 }
 
 fn hidden_in(ev: &EventRecord) -> i64 {
