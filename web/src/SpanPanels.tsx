@@ -10,7 +10,7 @@ import {
   isUnsupported,
 } from "./api";
 import { formatScore, formatUtc, scoreTone } from "./format";
-import { Field, Modal, Pill, type ShowToast, errorText } from "./shared";
+import { type ActionError, type AlertMessage, ErrorAlert, Field, Modal, Pill, type ShowToast, errorText } from "./shared";
 
 const QUICK_SCORE_NAME = "correctness";
 
@@ -18,6 +18,7 @@ export function ScorePanel({
   sessionUid,
   eventUid,
   scores,
+  loadError,
   unsupported,
   onCreated,
   onDeleted,
@@ -26,22 +27,19 @@ export function ScorePanel({
   readonly eventUid: string | null;
   readonly scores: ReadonlyArray<ScoreRecord>;
   readonly unsupported: boolean;
+  readonly loadError: AlertMessage | null;
   readonly onCreated: (score: ScoreRecord) => void;
   readonly onDeleted: (scoreUid: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [custom, setCustom] = useState(false);
   const [name, setName] = useState(QUICK_SCORE_NAME);
   const [value, setValue] = useState("0.5");
   const [label, setLabel] = useState("");
   const [comment, setComment] = useState("");
+  const [removeError, setRemoveError] = useState<ActionError | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
-
-  useEffect(() => {
-    setError(null);
-    setConfirming(null);
-  }, [eventUid]);
 
   const send = async (score: {
     readonly name: string;
@@ -90,12 +88,12 @@ export function ScorePanel({
 
   const remove = async (scoreUid: string) => {
     setConfirming(null);
-    setError(null);
+    setRemoveError(null);
     try {
       await deleteScore(scoreUid);
       onDeleted(scoreUid);
     } catch (err) {
-      setError(errorText(err, "The score was not deleted."));
+      setRemoveError({ id: scoreUid, message: errorText(err, "The score was not deleted.") });
     }
   };
 
@@ -104,7 +102,7 @@ export function ScorePanel({
       <div>
         <div className="sec-lbl">Scores</div>
         <div className="notice notice-inline" role="status">
-          Scoring needs the v2 observability API. This tapekeepd answered 404 for{" "}
+          Scoring needs the v2 observability API. This tapekeepd does not support{" "}
           <code>/v1/sessions/&#123;uid&#125;/scores</code>.
         </div>
       </div>
@@ -177,14 +175,11 @@ export function ScorePanel({
         </form>
       ) : null}
 
-      {error ? (
-        <div className="alert alert-danger mt-sm" role="alert">
-          {error}
-        </div>
-      ) : null}
+      <ErrorAlert error={error} className="mt-sm" />
 
+      <ErrorAlert error={loadError} className="mt-sm" />
       {scores.length === 0 ? (
-        <div className="score-none">No scores on this {eventUid ? "span" : "trace"} yet.</div>
+        loadError ? null : <div className="score-none">No scores on this {eventUid ? "span" : "trace"} yet.</div>
       ) : (
         <ul className="score-list">
           {scores.map((score) => (
@@ -219,6 +214,7 @@ export function ScorePanel({
                   Delete
                 </button>
               )}
+              {removeError?.id === score.score_uid ? <ErrorAlert error={removeError.message} /> : null}
             </li>
           ))}
         </ul>
@@ -253,7 +249,7 @@ export function AddToDatasetModal({
   const [newDescription, setNewDescription] = useState("");
   const [title, setTitle] = useState(defaultTitle);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
 
   useEffect(() => {
     const request = new AbortController();
@@ -307,6 +303,7 @@ export function AddToDatasetModal({
       footer={
         unsupported ? null : (
           <>
+            <ErrorAlert error={error} />
             <button type="button" className="btn" onClick={onClose}>
               Cancel
             </button>
@@ -324,16 +321,11 @@ export function AddToDatasetModal({
     >
       {unsupported ? (
         <div className="notice notice-inline" role="status">
-          Datasets need the v2 observability API. This tapekeepd answered 404 for{" "}
+          Datasets need the v2 observability API. This tapekeepd does not support{" "}
           <code>/v1/datasets</code>.
         </div>
       ) : (
         <form id="add-to-dataset" className="form-stack" onSubmit={(ev) => void submit(ev)}>
-          {error ? (
-            <div className="alert alert-danger" role="alert">
-              {error}
-            </div>
-          ) : null}
           <div>
             <div className="form-label">Dataset</div>
             {datasets === null ? (

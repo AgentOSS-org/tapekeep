@@ -13,12 +13,12 @@ import {
 } from "react";
 import {
   type AdminOverview,
-  ApiClientError,
   type ArchiveStats,
   type FailureAggregate,
   type KindCounts,
   type ListedSession,
   type LiveTailStatus,
+  type MintedTokenResponse,
   type PrincipalInfo,
   type ScoreRecord,
   type SessionCounts,
@@ -30,6 +30,7 @@ import {
   type StoredEvent,
   fetchAdminOverview,
   fetchDatasets,
+  fetchExport,
   fetchFailures,
   fetchFamily,
   fetchMe,
@@ -50,8 +51,11 @@ import {
   revokeAdminToken,
   setSignInExpiredHandler,
 } from "./api";
+import { ColHelp } from "./ColHelp";
+import { Cost } from "./Cost";
+import { useCollectors } from "./collectors";
 import { EvalsView } from "./EvalsView";
-import { formatDurationMs, formatScore, formatUsd, isNumber, scoreTone, shortUid } from "./format";
+import { formatDurationMs, formatRelativeAge, formatScore, isNumber, scoreTone, shortUid } from "./format";
 import { SignalsView } from "./SignalsView";
 import { AddToDatasetModal, ScorePanel } from "./SpanPanels";
 import { SqlView } from "./SqlView";
@@ -63,6 +67,10 @@ import {
   type ShowToast,
   Toast,
   copyTextToClipboard,
+  downloadBlob,
+  type ActionError,
+  type AlertMessage,
+  ErrorAlert,
   errorText,
   overlayOpen,
   useReconnect,
@@ -269,19 +277,18 @@ function ExportLink({
 }: {
   readonly className?: string;
   readonly href: string;
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
   readonly children: ReactNode;
 }) {
   const onClick = (ev: ReactMouseEvent) => {
-    if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
     ev.preventDefault();
     onProblem(null);
-    void fetchMe()
-      .then(() => window.location.assign(href))
+    void fetchExport(href)
+      .then(({ filename, blob }) => downloadBlob(filename, blob))
       .catch((err) => onProblem(errorText(err, "Export failed.")));
   };
   return (
-    <a className={className} href={href} onClick={onClick}>
+    <a className={className} href={href} download onClick={onClick}>
       {children}
     </a>
   );
@@ -339,18 +346,6 @@ function shortRepo(slug: string | null): string {
       ? slug.slice(7)
       : slug;
   return withoutScheme.startsWith("github.com/") ? withoutScheme.slice(11) : withoutScheme;
-}
-
-function formatRelativeAge(iso: string): string {
-  const ms = Date.parse(iso);
-  if (Number.isNaN(ms)) return iso.slice(0, 10);
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 60) return `${diffSec}s`;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h`;
-  return `${Math.floor(diffHr / 24)}d`;
 }
 
 function formatPrettyJson(raw: string): string {
@@ -525,7 +520,8 @@ function useLiveTail(signedIn: boolean): {
   useEffect(() => {
     if (!signedIn || paused) return;
     const tell = (event: LiveEvent) => {
-      for (const listener of [...listeners.current]) listener(event);
+      const subscribers = [...listeners.current];
+      for (const listener of subscribers) listener(event);
     };
     let pollTimer = 0;
     const tail = openLiveTail({
@@ -577,8 +573,7 @@ function useLiveTail(signedIn: boolean): {
 const LIVE_TEXT: Readonly<Record<LiveState, { readonly label: string; readonly title: string }>> = {
   live: {
     label: "LIVE",
-    title:
-      "Live tail is on: new traces, signal hits and scores arrive from /v1/stream as they are ingested. Click to pause.",
+    title: "Live browser stream connected to server. Click to pause.",
   },
   connecting: { label: "CONNECTING", title: "Opening the live stream. Click to pause." },
   reconnecting: {
@@ -620,11 +615,13 @@ export function App() {
   const [stats, setStats] = useState<ArchiveStats | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [expired, setExpired] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<AlertMessage | null>(null);
   const [signalRules, setSignalRules] = useState<ReadonlyArray<SignalRule> | null>(null);
   const [datasetCount, setDatasetCount] = useState<number | null>(null);
   const { toast, showToast } = useToast();
   const live = useLiveTail(me !== null);
+  const collectors = useCollectors(me?.actor_handle, live.feed);
+  const self = collectors?.self;
   const listSnapshot = useRef<SessionListSnapshot | null>(null);
   const restoreList = useRef(false);
   const lastPerson = useRef<string | null>(null);
@@ -922,6 +919,12 @@ export function App() {
           ) : null}
         </div>
         <div className="topbar-right">
+          {self ? (
+            <span className="collector-pill" data-state={self.state} title={self.title}>
+              <span className="collector-dot" aria-hidden="true" />
+              {self.label}
+            </span>
+          ) : null}
           <LivePill state={live.state} onToggle={live.toggle} />
           {stats ? (
             <div className="kpi-ticker" aria-label="Archive summary metrics">
@@ -960,11 +963,7 @@ export function App() {
       </header>
 
       <main className="app-main">
-        {notice ? (
-          <div className="alert alert-danger" role="alert">
-            {notice}
-          </div>
-        ) : null}
+        <ErrorAlert error={notice} />
         {route.kind === "sessions" ? (
           <SessionsView
             onOpen={handleOpenSession}
@@ -974,6 +973,7 @@ export function App() {
             onProblem={setNotice}
             live={live.feed}
             signalRules={signalRules}
+            collectors={collectors}
           />
         ) : null}
         {route.kind === "session" ? (
@@ -1048,7 +1048,7 @@ function LoginView({
   const [handle, setHandle] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState<string | null>(
+  const [error, setError] = useState<AlertMessage | null>(
     expired ? "Your sign-in has expired. Sign in again to carry on where you were." : null,
   );
   const [busy, setBusy] = useState(false);
@@ -1061,11 +1061,7 @@ function LoginView({
       await loginWithPassword(handle.trim(), password);
       await onLoggedIn();
     } catch (err) {
-      if (err instanceof ApiClientError) {
-        setError(err.hint ? `${err.message} ${err.hint}` : err.message);
-      } else {
-        setError("Sign in failed. Verify tapekeepd is running.");
-      }
+      setError(errorText(err, "Sign in failed. Verify tapekeepd is running."));
     } finally {
       setBusy(false);
     }
@@ -1198,11 +1194,7 @@ function LoginView({
                 </p>
               </div>
 
-              {error ? (
-                <div className="alert alert-danger" role="alert">
-                  {error}
-                </div>
-              ) : null}
+              <ErrorAlert error={error} />
 
               <form
                 method="POST"
@@ -1480,7 +1472,7 @@ const SessionListRow = memo(function SessionListRow({
           ) : null}
           <span>
             {formatCachePct(s)}
-            {wide && isNumber(s.cost_usd) ? ` · ${formatUsd(s.cost_usd)}` : ""}
+            {wide && isNumber(s.cost_usd) ? <> · <Cost record={s} /></> : null}
           </span>
         </span>
       </td>
@@ -1506,14 +1498,16 @@ function SessionsView({
   onProblem,
   live,
   signalRules,
+  collectors,
 }: {
   readonly onOpen: (uid: string) => void;
   readonly onRefreshed: () => void;
   readonly restored: SessionListSnapshot | null;
   readonly onLeave: (snapshot: SessionListSnapshot) => void;
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
   readonly live: LiveFeed;
   readonly signalRules: ReadonlyArray<SignalRule> | null;
+  readonly collectors: ReturnType<typeof useCollectors>;
 }) {
   const [initial] = useState(() => filtersFromSearch(window.location.search));
   const [snapshot] = useState(() =>
@@ -1537,7 +1531,7 @@ function SessionsView({
   const [selectedIdx, setSelectedIdx] = useState(snapshot?.selectedIdx ?? 0);
   const [loading, setLoading] = useState(snapshot === null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
@@ -1699,6 +1693,12 @@ function SessionsView({
     if (window.location.pathname === "/sessions" && window.location.search !== search) {
       window.history.replaceState({}, "", `/sessions${search}`);
     }
+    // Discard the old filter's rows and pagination before the new request can fail.
+    setSessions([]);
+    setHasMore(false);
+    setNextOffset(0);
+    setUnfolded(new Map());
+    setSelectedIdx(0);
     void load();
   }, [load, qs]);
 
@@ -1870,18 +1870,25 @@ function SessionsView({
               {counts ? facets.total.toLocaleString() : ""}
             </span>
           </button>
-          {facets.by_actor.map(([handle, count]) => (
-            <button
-              key={handle}
-              type="button"
-              className="facet-btn"
-              aria-pressed={actor === handle}
-              onClick={() => setActor((cur) => (cur === handle ? "" : handle))}
-            >
-              <span className="facet-label mono">@{handle}</span>
-              <span className="facet-count">{count.toLocaleString()}</span>
-            </button>
-          ))}
+          {facets.by_actor.map(([handle, count]) => {
+            const dev = collectors?.developers.get(handle);
+            return (
+              <button
+                key={handle}
+                type="button"
+                className="facet-btn"
+                title={dev?.facet}
+                aria-pressed={actor === handle}
+                onClick={() => setActor((cur) => (cur === handle ? "" : handle))}
+              >
+                <span className="facet-label mono">
+                  {dev ? <span className="collector-dot" data-state={dev.state} aria-hidden="true" /> : null}
+                  @{handle}
+                </span>
+                <span className="facet-count">{count.toLocaleString()}</span>
+              </button>
+            );
+          })}
         </div>
 
         <div>
@@ -2067,7 +2074,7 @@ function SessionsView({
           </div>
         </div>
 
-        {error ? <div className="alert alert-danger">{error}</div> : null}
+        <ErrorAlert error={error} />
 
         <div className="table-wrap" ref={tableRef}>
           {loading ? (
@@ -2101,7 +2108,7 @@ function SessionsView({
                   <>
                     <col className="col-signals" />
                     <col className="col-score" />
-                    <col className="col-latency" />
+                    <col className="col-duration" />
                   </>
                 ) : null}
                 <col className="col-ev" />
@@ -2111,21 +2118,21 @@ function SessionsView({
               </colgroup>
               <thead>
                 <tr>
-                  <th>{wide ? "Trace / Title" : "Session"}</th>
-                  <th>Dev</th>
-                  <th>{wide ? "Source" : "Harness"}</th>
-                  <th>Repo</th>
+                  <th><ColHelp label={wide ? "Trace / Title" : "Session"} tip="Trace title and related sub-agents. Open a row to inspect its events." /></th>
+                  <th><ColHelp label="Dev" tip="Developer who uploaded the trace. Click a handle to filter by developer." /></th>
+                  <th><ColHelp label={wide ? "Source" : "Harness"} tip="Harness or SDK that produced this trace." /></th>
+                  <th><ColHelp label="Repo" tip="Repository where the session ran, when available." /></th>
                   {wide ? (
                     <>
-                      <th>Signals</th>
-                      <th>Score</th>
-                      <th className="num-cell">Latency</th>
+                      <th><ColHelp label="Signals" tip="Rules that matched this trace. Click a badge to filter by rule." /></th>
+                      <th><ColHelp label="Score" tip="Average of the scores recorded for this trace." /></th>
+                      <th className="num-cell"><ColHelp label="Duration" tip="Total wall-clock time from first to last event in the trace. Click a row to inspect per-step span latency and TTFT." /></th>
                     </>
                   ) : null}
-                  <th className="num-cell">Ev</th>
-                  <th>{wide ? "Cache / Cost" : "Cache"}</th>
-                  <th className="num-cell">Err</th>
-                  <th className="num-cell">Age</th>
+                  <th className="num-cell"><ColHelp label="Ev" tip="Number of events recorded in this trace." /></th>
+                  <th><ColHelp label={wide ? "Cache / Cost" : "Cache"} tip="Share of input tokens read from cache. Trace cost is in US dollars when available. A tilde marks an estimate." /></th>
+                  <th className="num-cell"><ColHelp label="Err" tip="Number of tool errors in this trace." /></th>
+                  <th className="num-cell"><ColHelp label="Age" tip="Time since the last event in the trace." /></th>
                 </tr>
               </thead>
               <tbody>
@@ -2203,14 +2210,14 @@ function SessionDetailView({
   readonly uid: string;
   readonly onOpen: (uid: string) => void;
   readonly onBack: () => void;
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
   readonly live: LiveFeed;
   readonly showToast: ShowToast;
   readonly onDatasetsChanged: () => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [family, setFamily] = useState<SessionFamily | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [copiedMd, setCopiedMd] = useState(false);
@@ -2228,6 +2235,7 @@ function SessionDetailView({
   const [activeIdx, setActiveIdx] = useState(0);
   const [folded, setFolded] = useState<ReadonlySet<string>>(EMPTY_SET);
   const [scores, setScores] = useState<ReadonlyArray<ScoreRecord>>([]);
+  const [scoresError, setScoresError] = useState<AlertMessage | null>(null);
   const [scoresOff, setScoresOff] = useState(false);
   const [scoreTick, setScoreTick] = useState(0);
   const [showScores, setShowScores] = useState(false);
@@ -2291,10 +2299,13 @@ function SessionDetailView({
       .then((list) => {
         setScores(list);
         setScoresOff(false);
+        setScoresError(null);
       })
       .catch((err) => {
         // why: the trace itself loaded, so a missing scores API only switches the scoring controls off
-        if (!request.signal.aborted && isUnsupported(err)) setScoresOff(true);
+        if (request.signal.aborted) return;
+        if (isUnsupported(err)) setScoresOff(true);
+        else setScoresError(errorText(err, "Could not load scores."));
       });
     return () => request.abort();
   }, [uid, attempt, scoreTick]);
@@ -2530,7 +2541,7 @@ function SessionDetailView({
         <button type="button" className="btn" onClick={onBack}>
           Sessions
         </button>
-        <div className="alert alert-danger mt-md">{error}</div>
+        <ErrorAlert error={error} className="mt-md" />
       </div>
     );
   }
@@ -2551,7 +2562,7 @@ function SessionDetailView({
   const inspectedScores = inspectedSpan ? (scoreOfSpan.get(inspectedSpan.event.event_uid) ?? []) : [];
   const inspectedParent =
     inspectedSpan && canFold && inspectedSpan.depth > 0
-      ? [...filteredSpans.slice(0, inspectedIdx)].reverse().find((s) => s.depth < inspectedSpan.depth)
+      ? filteredSpans.slice(0, inspectedIdx).reverse().find((s) => s.depth < inspectedSpan.depth)
       : undefined;
 
   const onScoreCreated = (score: ScoreRecord) => {
@@ -2751,7 +2762,7 @@ function SessionDetailView({
               title="Show or hide the scores on this whole trace"
               onClick={() => setShowScores((v) => !v)}
             >
-              {formatUsd(session.cost_usd)} / {formatScore(avgScore)}
+              <Cost record={session} detail /> / {formatScore(avgScore)}
             </button>
           </div>
         ) : null}
@@ -2760,6 +2771,7 @@ function SessionDetailView({
       {showScores ? (
         <div className="scores-drawer">
           <ScorePanel
+            loadError={scoresError}
             sessionUid={session.session_uid}
             eventUid={null}
             scores={traceScores}
@@ -3289,8 +3301,8 @@ function SessionDetailView({
                   </Pill>
                 ) : null}
                 {isNumber(inspectedSpan.event.cost_usd) ? (
-                  <Pill title="Estimated cost of this span">
-                    Cost: {formatUsd(inspectedSpan.event.cost_usd)}
+                  <Pill>
+                    Cost: <Cost record={inspectedSpan.event} detail />
                   </Pill>
                 ) : null}
                 {session.redactor_version ? (
@@ -3306,6 +3318,8 @@ function SessionDetailView({
               </div>
 
               <ScorePanel
+                loadError={scoresError}
+                key={inspectedSpan.event.event_uid}
                 sessionUid={session.session_uid}
                 eventUid={inspectedSpan.event.event_uid}
                 scores={inspectedScores}
@@ -3400,11 +3414,11 @@ function SessionDetailView({
 function FailuresView({
   onProblem,
 }: {
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
 }) {
   const [items, setItems] = useState<ReadonlyArray<FailureAggregate>>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
 
   const load = useCallback(() => {
@@ -3432,7 +3446,7 @@ function FailuresView({
           Export eval cases (JSONL)
         </ExportLink>
       </div>
-      {error ? <div className="alert alert-danger">{error}</div> : null}
+      <ErrorAlert error={error} />
       <div className="table-wrap">
         {loading ? (
           <div className="empty-state">Loading failure clusters...</div>
@@ -3583,11 +3597,7 @@ function AdminView() {
   const [data, setData] = useState<AdminOverview | null>(null);
   const [actorHandle, setActorHandle] = useState("");
   const [scope, setScope] = useState("ingest");
-  const [minted, setMinted] = useState<{
-    readonly actor: string;
-    readonly scope: string;
-    readonly plaintext: string;
-  } | null>(null);
+  const [minted, setMinted] = useState<(MintedTokenResponse & { readonly actor: string }) | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedAddCmd, setCopiedAddCmd] = useState(false);
   const [customDirs, setCustomDirs] = useState<Record<string, ReadonlyArray<string>>>(
@@ -3596,11 +3606,11 @@ function AdminView() {
   const [selectedHarness, setSelectedHarness] = useState("claude-code");
   const [newDirInput, setNewDirInput] = useState("");
   const dirInputRef = useRef<HTMLInputElement | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const [confirmingRevoke, setConfirmingRevoke] = useState<string | null>(null);
-  const [mintError, setMintError] = useState<string | null>(null);
-  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [mintError, setMintError] = useState<AlertMessage | null>(null);
+  const [revokeError, setRevokeError] = useState<ActionError | null>(null);
   const mintedRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -3665,7 +3675,7 @@ function AdminView() {
     const trimmedActor = actorHandle.trim();
     try {
       const res = await mintAdminToken(trimmedActor, scope);
-      setMinted({ actor: trimmedActor, scope: res.scope, plaintext: res.plaintext });
+      setMinted({ ...res, actor: trimmedActor });
       setActorHandle("");
       await load();
     } catch (err) {
@@ -3678,9 +3688,10 @@ function AdminView() {
     setConfirmingRevoke(null);
     try {
       await revokeAdminToken(tokenId);
+      setMinted((current) => current?.token_id === tokenId ? null : current);
       await load();
     } catch (err) {
-      setRevokeError(errorText(err, "Failed to revoke token."));
+      setRevokeError({ id: tokenId, message: errorText(err, "Failed to revoke token.") });
     }
   };
 
@@ -3743,7 +3754,7 @@ function AdminView() {
 
   return (
     <div>
-      {error ? <div className="alert alert-danger">{error}</div> : null}
+      <ErrorAlert error={error} />
       {minted ? (
         <div className="onboard-box" ref={mintedRef}>
           <div className="onboard-head">
@@ -3881,11 +3892,6 @@ function AdminView() {
         <div className="panel-head">
           <strong>Mint scoped bearer token</strong>
         </div>
-        {mintError ? (
-          <div className="alert alert-danger" role="alert">
-            {mintError}
-          </div>
-        ) : null}
         <div className="p-md">
           <form className="bar-group" onSubmit={(e) => void handleMint(e)}>
             <input
@@ -3911,6 +3917,7 @@ function AdminView() {
               Mint token
             </button>
           </form>
+          <ErrorAlert error={mintError} className="mt-sm" />
         </div>
       </div>
 
@@ -3918,11 +3925,6 @@ function AdminView() {
         <div className="panel-head">
           <strong>Scoped tokens</strong>
         </div>
-        {revokeError ? (
-          <div className="alert alert-danger" role="alert">
-            {revokeError}
-          </div>
-        ) : null}
         <div className="table-wrap">
           <table className="std-table">
             <thead>
@@ -3980,6 +3982,9 @@ function AdminView() {
                         Revoke
                       </button>
                     )}
+                    {revokeError?.id === tok.token_id ? (
+                      <ErrorAlert error={revokeError.message} className="mt-sm" />
+                    ) : null}
                   </td>
                 </tr>
               ))}

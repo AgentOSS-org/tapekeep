@@ -524,6 +524,7 @@ table {
 }
 
 .dense-table {
+  min-width: 850px;
   table-layout: fixed;
 }
 
@@ -554,14 +555,14 @@ table {
   border-right: 0;
 }
 
-.col-session { width: 41%; }
+.col-session { width: auto; }
 .col-dev { width: 10%; }
 .col-harness { width: 11%; }
 .col-repo { width: 16%; }
-.col-ev { width: 5%; }
-.col-cache { width: 7%; }
-.col-err { width: 5%; }
-.col-age { width: 5%; }
+.col-ev { width: 54px; }
+.col-cache { width: 104px; }
+.col-err { width: 58px; }
+.col-age { width: 58px; }
 
 .num-cell {
   text-align: right;
@@ -1951,6 +1952,33 @@ table {
   line-height: 1.5;
 }
 
+.error-alert {
+  font: var(--weight-medium) var(--text-sm)/1.45 var(--font-sans);
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: left;
+}
+
+.error-hint {
+  margin-top: var(--space-1);
+  color: var(--ink-muted);
+  font-weight: var(--weight-regular);
+}
+
+td .error-alert {
+  max-width: 32em;
+}
+
+.overlay-foot .error-alert,
+.score-item .error-alert {
+  flex-basis: 100%;
+}
+
+.overlay-foot .error-alert {
+  max-height: 25vh;
+  overflow: auto;
+}
+
 .empty-state {
   padding: var(--space-8) var(--space-4);
   text-align: center;
@@ -2075,10 +2103,6 @@ table {
 
   .wf-scroll {
     --wf-label-w: 270px;
-  }
-
-  .dense-table {
-    min-width: 760px;
   }
 
   .sess-model-wide,
@@ -2270,6 +2294,53 @@ table {
   line-height: 39px;
 }
 
+.collector-pill {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  margin-inline: var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  font: var(--weight-medium) var(--text-xs) var(--font-mono);
+  white-space: nowrap;
+}
+
+.collector-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn-bar);
+}
+
+.facet-label .collector-dot {
+  margin-right: 6px;
+  vertical-align: 1px;
+}
+
+.collector-pill[data-state="recording"] .collector-dot,
+.collector-dot[data-state="recording"] {
+  background: var(--success-bar);
+}
+
+.collector-pill[data-state="never"] .collector-dot,
+.collector-dot[data-state="never"] {
+  background: var(--ink-faint);
+}
+
+.cost-est {
+  padding: 0 3px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-elevated);
+  color: var(--ink-muted);
+  font-size: 10px;
+}
+
 .live-pill {
   appearance: none;
   display: inline-flex;
@@ -2402,17 +2473,17 @@ table {
   overflow: hidden;
 }
 
-.dense-table-wide .col-session { width: 24%; }
+.dense-table-wide { min-width: 1120px; }
 .dense-table-wide .col-dev { width: 8%; }
-.dense-table-wide .col-harness { width: 9.2%; }
+.dense-table-wide .col-harness { width: 9%; }
 .dense-table-wide .col-repo { width: 10%; }
-.col-signals { width: 16.5%; }
-.col-score { width: 5%; }
-.col-latency { width: 5.5%; }
-.dense-table-wide .col-ev { width: 3.5%; }
-.dense-table-wide .col-cache { width: 11.3%; }
-.dense-table-wide .col-err { width: 3.5%; }
-.dense-table-wide .col-age { width: 3.5%; }
+.col-signals { width: 14%; }
+.col-score { width: 70px; }
+.col-duration { width: 90px; }
+.dense-table-wide .col-ev { width: 48px; }
+.dense-table-wide .col-cache { width: 156px; }
+.dense-table-wide .col-err,
+.dense-table-wide .col-age { width: 54px; }
 
 /* why: with eleven columns the title needs the room more than the model name, which the waterfall shows anyway */
 .dense-table-wide .sess-model-wide {
@@ -2468,7 +2539,7 @@ table {
 .summary-strip-7 {
   grid-template-columns:
     minmax(0, 0.9fr) minmax(0, 0.7fr) minmax(0, 1.15fr) minmax(0, 0.95fr)
-    minmax(0, 1.3fr) minmax(0, 0.8fr) minmax(0, 1.1fr);
+    minmax(0, 1.3fr) minmax(0, 0.8fr) minmax(max-content, 1.1fr);
 }
 
 .scores-drawer {
@@ -2762,6 +2833,7 @@ table {
 
 .overlay-foot {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding: 10px 14px;
@@ -3147,6 +3219,32 @@ table {
 .toast-show {
   opacity: 1;
   transform: translateY(0);
+}
+
+.backfill-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--success-border);
+  background: var(--success-subtle);
+  color: var(--success);
+  font-size: var(--text-sm);
+}
+
+.backfill-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 800ms linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(1turn); }
 }
 
 .signal-card {
@@ -3609,6 +3707,36 @@ table {
   white-space: nowrap;
 }
 
+.sql-run {
+  display: inline-block;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  font: var(--weight-medium) var(--text-xs) var(--font-mono);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.sql-run[data-state="done"] {
+  color: var(--success);
+  --run-tint: var(--success-subtle);
+}
+
+.sql-run[data-state="failed"] {
+  color: var(--danger);
+  --run-tint: var(--danger-subtle);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sql-run:not([data-state="busy"]) {
+    animation: run-feedback 1.2s ease-out;
+  }
+}
+
+@keyframes run-feedback {
+  0%, 25% { background-color: var(--run-tint); }
+  100% { background-color: transparent; }
+}
+
 .sql-timing {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
@@ -3678,7 +3806,13 @@ table {
   font-variant-numeric: tabular-nums;
 }
 
-.th-sort {
+.col-help {
+  display: inline-flex;
+  anchor-scope: --column;
+}
+
+.col-trigger {
+  anchor-name: --column;
   appearance: none;
   display: inline-flex;
   align-items: center;
@@ -3690,11 +3824,56 @@ table {
   font: inherit;
   text-transform: inherit;
   letter-spacing: inherit;
+  cursor: help;
+}
+
+.th-sort {
   cursor: pointer;
 }
 
-.th-sort:hover {
+.col-cue {
+  display: inline-grid;
+  place-items: center;
+  width: 12px;
+  height: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  font: var(--weight-medium) 9px/1 var(--font-sans);
+}
+
+.col-trigger:is(:hover, :focus-visible) .col-cue {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* The top layer clears scroll containers. Clamp against the viewport even when the table scrolls. */
+.col-tip {
+  --tip-width: min(272px, 100vw - 16px);
+  position: fixed;
+  inset: 40% auto auto calc((100vw - var(--tip-width)) / 2);
+  position-anchor: --column;
+  top: anchor(bottom, 40%);
+  left: clamp(8px, anchor(center, 50%) - var(--tip-width) / 2, 100vw - var(--tip-width) - 8px);
+  position-try-fallbacks: flip-block;
+  margin: 0;
+  width: var(--tip-width);
+  padding: 9px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
   color: var(--ink);
+  font: var(--weight-regular) var(--text-sm)/1.45 var(--font-sans);
+  letter-spacing: normal;
+  text-transform: none;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@supports not selector(:popover-open) {
+  .col-tip { display: none; }
+  .col-help:is(:hover, :focus-within) .col-tip { display: block; }
 }
 
 .th-arrow {
@@ -3729,6 +3908,28 @@ table {
   }
 }
 
+@media (max-width: 1240px) {
+  .topbar {
+    flex-wrap: wrap;
+  }
+
+  .topbar-left,
+  .topbar-right {
+    width: 100%;
+    min-width: 0;
+    min-height: 36px;
+    overflow-x: auto;
+  }
+
+  .topbar-right {
+    border-top: 1px solid var(--line);
+  }
+
+  .topbar-right .tb-live {
+    margin-right: auto;
+  }
+}
+
 @media (max-width: 1180px) {
   .kpi-ticker {
     display: none;
@@ -3755,16 +3956,12 @@ table {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .topbar {
-    overflow-x: auto;
+  .summary-strip-7 .sum-cell:last-child {
+    grid-column: 1 / -1;
   }
 }
 
 @media (max-width: 720px) {
-  .dense-table-wide {
-    min-width: 1080px;
-  }
-
   .summary-strip-7,
   .stat-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3784,6 +3981,7 @@ table {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .backfill-spinner,
   .live-dot,
   .dense-table tbody tr.row-fresh {
     animation: none;

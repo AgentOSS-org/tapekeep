@@ -1,9 +1,11 @@
+import { ColHelp } from "./ColHelp";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type SignalMode,
   type SignalRule,
   type SignalSeverity,
   type SignalTestResult,
+  backfillSignals,
   createSignal,
   deleteSignal,
   fetchSignals,
@@ -22,6 +24,9 @@ import {
   Pill,
   type ShowToast,
   UnsupportedNotice,
+  type ActionError,
+  type AlertMessage,
+  ErrorAlert,
   errorText,
   useReconnect,
 } from "./shared";
@@ -79,6 +84,7 @@ function SignalCard({
   rule,
   canManage,
   busy,
+  error,
   onToggle,
   onTest,
   onViewTraces,
@@ -87,6 +93,7 @@ function SignalCard({
   readonly rule: SignalRule;
   readonly canManage: boolean;
   readonly busy: boolean;
+  readonly error: AlertMessage | null;
   readonly onToggle: (rule: SignalRule) => void;
   readonly onTest: (rule: SignalRule) => void;
   readonly onViewTraces: (name: string) => void;
@@ -104,8 +111,14 @@ function SignalCard({
           {rule.name}
         </strong>
         <div className="pill-row">
-          {judge ? <Pill tone="purple">Optional BYO LLM</Pill> : <Pill tone="ok">0-LLM</Pill>}
-          <Pill tone={badge.tone}>{badge.text}</Pill>
+          {judge ? (
+            <Pill tone="purple" title={JUDGE_NOT_RUN}>Optional BYO LLM</Pill>
+          ) : (
+            <Pill tone="ok" title="This rule runs locally without calling a language model.">0-LLM</Pill>
+          )}
+          <Pill tone={badge.tone}>
+            <ColHelp label={badge.text} tip="Recent matches for this rule. The chart shows daily hits, oldest first." />
+          </Pill>
         </div>
       </div>
       <div className="signal-desc">{rule.description || "No description."}</div>
@@ -137,7 +150,7 @@ function SignalCard({
           </button>
           <span>
             {rule.severity} ·{" "}
-            {rule.hits_7d.toLocaleString()} hits / 7d
+            {rule.hits_7d.toLocaleString()} hit{rule.hits_7d === 1 ? "" : "s"} / 7d
             {rule.webhook_url ? (
               <span title="Saved with the rule. This tapekeepd does not post hits to it.">
                 {" "}
@@ -182,6 +195,7 @@ function SignalCard({
           )}
         </span>
       </div>
+      <ErrorAlert error={error} />
     </article>
   );
 }
@@ -210,7 +224,7 @@ function NewSignalDrawer({
   const [webhook, setWebhook] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
 
   const taken = useMemo(() => rules.map((r) => r.name), [rules]);
   const nameProblem = name ? signalNameProblem(name, taken) : null;
@@ -258,10 +272,13 @@ function NewSignalDrawer({
   return (
     <Drawer
       title="New signal rule"
-      sub="Runs inside tapekeepd on every trace it ingests"
+      sub={mode === "llm"
+        ? "Saved disabled with your rules (not run yet)"
+        : "Runs inside tapekeepd on every trace it ingests"}
       onClose={onClose}
       footer={
         <>
+          <ErrorAlert error={error} />
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
@@ -272,11 +289,6 @@ function NewSignalDrawer({
       }
     >
       <form id="new-signal" className="form-stack" onSubmit={(ev) => void submit(ev)}>
-        {error ? (
-          <div className="alert alert-danger" role="alert">
-            {error}
-          </div>
-        ) : null}
         <div>
           <div className="form-label">Mode</div>
           <div className="seg-group" role="group" aria-label="Rule mode">
@@ -395,7 +407,7 @@ function NewSignalDrawer({
 interface TestRun {
   readonly rule: SignalRule;
   readonly result: SignalTestResult | null;
-  readonly error: string | null;
+  readonly error: AlertMessage | null;
 }
 
 function TestRuleModal({
@@ -416,9 +428,7 @@ function TestRuleModal({
     >
       <pre className="signal-rule">{ruleExpression(rule)}</pre>
       {error ? (
-        <div className="alert alert-danger" role="alert">
-          {error}
-        </div>
+        <ErrorAlert error={error} />
       ) : !result ? (
         <div className="empty-state">Evaluating the rule...</div>
       ) : (
@@ -472,8 +482,12 @@ export function SignalsView({
 }) {
   const [rules, setRules] = useState<ReadonlyArray<SignalRule> | null>(null);
   const [unsupported, setUnsupported] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
+  const [ruleError, setRuleError] = useState<ActionError | null>(null);
+  const [backfillError, setBackfillError] = useState<AlertMessage | null>(null);
+  const [backfilling, setBackfilling] = useState(false);
+  const [backfillNotice, setBackfillNotice] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [drawer, setDrawer] = useState<SignalMode | null>(null);
   const [testRun, setTestRun] = useState<TestRun | null>(null);
@@ -529,29 +543,50 @@ export function SignalsView({
     changed.current(list);
   };
 
+  const backfill = async () => {
+    setBackfilling(true);
+    setBackfillNotice(null);
+    setBackfillError(null);
+    try {
+      const result = await backfillSignals();
+      const count = (n: number, noun: string) => `${n.toLocaleString()} ${noun}${n === 1 ? "" : "s"}`;
+      setBackfillNotice(
+        `Scanned ${count(result.sessions_scanned, "trace")} across ${count(result.rules_evaluated, "rule")}` +
+        ` · ${count(result.hits_added, "new hit")} · ${count(result.costs_estimated, "cost")} estimated`,
+      );
+      await load();
+    } catch (err) {
+      setBackfillError(isUnsupported(err)
+        ? "Upgrade tapekeepd to backfill existing traces."
+        : errorText(err, "Could not backfill existing traces."));
+    } finally {
+      setBackfilling(false);
+    }
+  };
+
   const toggle = async (rule: SignalRule) => {
     setBusyId(rule.signal_id);
-    setError(null);
+    setRuleError(null);
     try {
       const saved = await updateSignal(rule.signal_id, { enabled: !rule.enabled });
       // why: a PATCH answer may leave the counters out, and the card must keep the ones it has
       replace({ ...rule, ...saved, hits_24h: rule.hits_24h, hits_7d: rule.hits_7d, daily_7d: rule.daily_7d });
       showToast(`${rule.name} ${saved.enabled ? "enabled" : "disabled"}`);
     } catch (err) {
-      setError(errorText(err, "The rule was not changed."));
+      setRuleError({ id: rule.signal_id, message: errorText(err, "The rule was not changed.") });
     } finally {
       setBusyId(null);
     }
   };
 
   const remove = async (rule: SignalRule) => {
-    setError(null);
+    setRuleError(null);
     try {
       await deleteSignal(rule.signal_id);
       showToast(`Deleted rule ${rule.name}`);
       await load();
     } catch (err) {
-      setError(errorText(err, "The rule was not deleted."));
+      setRuleError({ id: rule.signal_id, message: errorText(err, "The rule was not deleted.") });
     }
   };
 
@@ -590,12 +625,27 @@ export function SignalsView({
       <PageHead
         title="Signals: Automated Behavioral & Cost Detectors"
         aside={
-          canManage && !unsupported ? (
-            <button type="button" className="btn btn-primary" onClick={() => setDrawer("deterministic")}>
-              + New Signal Rule
-            </button>
-          ) : !unsupported ? (
-            <Pill title="Only an owner or admin can create, change or delete rules">Read-only view</Pill>
+          !unsupported ? (
+            <div className="bar-group">
+              <button
+                type="button"
+                className="btn"
+                disabled={backfilling || rules === null}
+                aria-busy={backfilling}
+                title="Check up to 2,000 recent traces against enabled deterministic rules and estimate missing costs."
+                onClick={() => void backfill()}
+              >
+                {backfilling ? <span className="backfill-spinner" aria-hidden="true" /> : null}
+                Backfill existing traces
+              </button>
+              {canManage ? (
+                <button type="button" className="btn btn-primary" onClick={() => setDrawer("deterministic")}>
+                  + New Signal Rule
+                </button>
+              ) : (
+                <Pill title="Only an owner or admin can create, change or delete rules">Read-only rules</Pill>
+              )}
+            </div>
           ) : null
         }
       >
@@ -608,9 +658,14 @@ export function SignalsView({
         <UnsupportedNotice feature="Signals" endpoint="/v1/signals" />
       ) : (
         <>
-          {error ? (
-            <div className="alert alert-danger" role="alert">
-              {error}
+          <ErrorAlert error={error} />
+          <ErrorAlert error={backfillError} />
+          {backfillNotice ? (
+            <div className="backfill-notice" role="status">
+              <span>{backfillNotice}</span>
+              <button type="button" className="btn" onClick={() => setBackfillNotice(null)}>
+                Dismiss
+              </button>
             </div>
           ) : null}
           {rules === null ? (
@@ -621,21 +676,21 @@ export function SignalsView({
             <>
               <div className="stat-strip" aria-label="Signal totals">
                 <div className="sum-cell">
-                  <span>Rules</span>
+                  <ColHelp label="Rules" tip="All saved signal rules, including disabled rules." />
                   <strong>{totals.rules}</strong>
                 </div>
                 <div className="sum-cell">
-                  <span>Enabled</span>
+                  <ColHelp label="Enabled" tip="Rules currently checking incoming traces." />
                   <strong>{totals.enabled}</strong>
                 </div>
                 <div className="sum-cell">
-                  <span>Hits / 24h</span>
+                  <ColHelp label="Hits / 24h" tip="Matches recorded across all rules in the past 24 hours. A trace can match several rules." />
                   <strong className={totals.hits24 > 0 ? "sum-err" : undefined}>
                     {totals.hits24.toLocaleString()}
                   </strong>
                 </div>
                 <div className="sum-cell">
-                  <span>Hits / 7d</span>
+                  <ColHelp label="Hits / 7d" tip="Matches recorded across all rules in the past seven days." />
                   <strong>{totals.hits7.toLocaleString()}</strong>
                 </div>
               </div>
@@ -646,6 +701,7 @@ export function SignalsView({
                     rule={rule}
                     canManage={canManage}
                     busy={busyId === rule.signal_id}
+                    error={ruleError?.id === rule.signal_id ? ruleError.message : null}
                     onToggle={(r) => void toggle(r)}
                     onTest={test}
                     onViewTraces={onViewTraces}
