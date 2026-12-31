@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf, absolute};
@@ -225,7 +226,10 @@ impl Registered {
                     });
                 }
                 Err(TryLockError::Error(e)) => return Err(e.into()),
-                Err(TryLockError::WouldBlock) if Instant::now() > end => {
+                // why: once another watcher holds the lock and wrote its pid, waiting would let this loser hijack the lock when `down` stops the winner
+                Err(TryLockError::WouldBlock)
+                    if Detached::read(state_dir).is_some() || Instant::now() > end =>
+                {
                     anyhow::bail!("another background recorder is running already")
                 }
                 Err(TryLockError::WouldBlock) => {}
@@ -276,17 +280,23 @@ pub(crate) async fn stop_detached(state_dir: &Path) -> Result<Option<Detached>, 
         forget_dead_watcher(state_dir);
         return Ok(None);
     };
-    end_process(watcher.pid);
+    let mut signaled = HashSet::from([watcher.pid]);
+    let mut active = watcher.pid;
+    end_process(active);
     let end = Instant::now() + STOP_LIMIT;
     // why: the watcher lets go of `collector.lock` before this one, so the next one can record at once
     while is_locked(&state_dir.join(WATCHER_LOCK)) == Some(true) {
+        // why: if a racing watcher took the lock after the first one exited, stop it too instead of timing out
+        if let Some(current) = Detached::read(state_dir)
+            && signaled.insert(current.pid)
+        {
+            end_process(current.pid);
+            active = current.pid;
+        }
         if Instant::now() > end {
             return Err(CliError::new(
                 E_INTERNAL,
-                format!(
-                    "the background recorder (process {}) did not stop",
-                    watcher.pid
-                ),
+                format!("the background recorder (process {active}) did not stop"),
                 "Wait a moment and run this again, or end that process yourself.",
             ));
         }
@@ -337,6 +347,11 @@ pub(crate) async fn start_detached(
         match watcher {
             // why: while another Tapekeep still imports, this one waits and takes over
             Some(watcher) if is_late || is_recording(state_dir) == Some(true) => {
+                // why: if another `up` won the lock first, do not leave our losing child alive to race `down`
+                if watcher.pid != child.id() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 return Ok(watcher);
             }
             None if is_late => {

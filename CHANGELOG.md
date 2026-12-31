@@ -12,6 +12,10 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - Added the v2 observability console with a live-tailing Traces table, nested span waterfall with TTFT markers and pullout scoring/dataset promotion, and dedicated Signals (`/signals`), Evals & Datasets (`/evals`), and SQL & Dashboards (`/sql`) views.
 - Added `tapekeep sql`, `tapekeep signals`, `tapekeep score`, `tapekeep dataset`, and `tapekeep eval run`/`compare` (with `--fail-below` CI gating), OTLP GenAI span enrichment (`duration_ms`, `ttft_ms`, `span_kind`, `cost_usd`, parent span links), and lightweight zero-dependency Python (`sdks/python`) and TypeScript (`sdks/typescript`) tracing SDKs.
 
+### Fixed
+
+- Fixed a race where concurrent `tapekeep up` commands could leave a losing background watcher waiting on `watcher.lock` and taking over when `tapekeep down` stopped the active watcher.
+
 ## [1.0.8] - 2026-12-30
 
 ### Changed
