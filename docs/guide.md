@@ -31,7 +31,7 @@ Tapekeep relies on logged working directories. A command such as `cat /other/rep
 
 ## Running locally
 
-Open the [console](http://127.0.0.1:7620/sessions) after starting `tapekeep up`. Recent sessions appear first while older ones load. When the import is done, `tapekeep up` gives your prompt back and goes on recording in the background. `tapekeep down` stops the recording and the archive's server, and your archive stays.
+Run `tapekeep setup` for a guided interactive setup screen (choose a local archive or team server, username/password, repository and extra Claude profile folders, port, background recording, and MCP client connections), or run `tapekeep up` to start straight away with defaults. Open the [console](http://127.0.0.1:7620/sessions) once started. Recent sessions appear first while older ones load. When the import is done, Tapekeep gives your prompt back and goes on recording in the background. `tapekeep down` stops the recording and the archive's server, and your archive stays.
 
 On macOS, and on Linux with `systemd --user`, the archive and the recorder run as user services and start again at your next login. On Windows, in containers and wherever those services don't work, the recorder is a background process that writes to `watcher.log` in Tapekeep's state folder. After a restart of the computer, run `tapekeep up` again; it saves what was written in the meantime. `tapekeep status` says whether something records.
 
@@ -208,6 +208,8 @@ tapekeep ingest --flush < sessions.jsonl
 The maximum line size is 3 MiB. If a line cannot be read or holds no message, the command reports its number and exits with an error.
 
 ## Collect OpenTelemetry
+
+For nested application spans, read-only queries and CI checks, see [Observability and evaluations](observability.md).
 
 For Claude Code, Codex and Gemini CLI, local logs contain more detail than telemetry. Use telemetry when logs are unavailable, for example with `claude -p --no-session-persistence`.
 

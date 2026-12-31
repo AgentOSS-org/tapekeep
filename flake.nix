@@ -14,7 +14,7 @@
       packages = forAllSystems (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "tapekeep";
-          version = "1.0.8";
+          version = "1.1.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [

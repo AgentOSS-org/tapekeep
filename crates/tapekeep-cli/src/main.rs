@@ -5,11 +5,13 @@ mod before_sending;
 mod closed_logs;
 mod collect;
 mod first_run;
+mod hello;
 mod joining;
 mod json_import;
 mod keyboard;
 mod local_server;
 mod mcp_config;
+mod moment;
 mod older_chats;
 mod onboarding;
 mod open;
@@ -22,7 +24,9 @@ mod quoting;
 mod save_changes;
 mod self_update;
 mod service_manager;
+mod setup_wizard;
 mod tables;
+mod tui;
 mod uninstall;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,6 +97,8 @@ macro_rules! print {
     ($($arg:tt)*) => { note_print(&write!(io::stdout(), $($arg)*)) };
 }
 
+mod v2_obs;
+
 fn print_failed(written: &io::Result<()>) -> Option<&io::Error> {
     written
         .as_ref()
@@ -127,38 +133,65 @@ const ROOT_HELP_TEMPLATE: &str = "\
 {about-with-newline}
 {usage-heading} {usage}
 
-Quick Start:
-  audit        Local read-only audit: expiring chats, cache savings, exposed secrets, top failures
-  up           Start the local archive, backfill sessions, and keep recording in the background
-  down         Stop the local tapekeepd server, background recorder, and Tapekeep user services
-  demo         Launch an ephemeral seeded demo archive on loopback (cleaned up on exit)
+Get Started:
+  setup      Guided setup: archive, login, capture, and AI clients
+  up         Start local archive and record in the background
+  down       Stop local archive and background recorder
+  audit      Check expiring chats, secrets, and cache savings (read-only)
 
-Search & Export:
-  search       Search archived sessions on tapekeepd
-  show         Inspect one archived session from tapekeepd
-  failures     List top recurring tool failures from tapekeepd
-  stats        Show aggregate archive statistics from tapekeepd
-  export       Export archived slices (jsonl, parquet, chat-openai, chat-anthropic, eval-cases, raw-bundle)
+Manage:
+  search     Search archived sessions (also: show, sql, signals, eval, export)
+  connect    Connect to a team server (also: harnesses, mcp)
+  status     Show archive health and queue (also: doctor)
+  update     Install the newest signed release and restart Tapekeep
 
-Collect & Connect:
+Options: -h, --help  |  -V, --version  |  --json  |  --url <URL>  |  --token <TOKEN>
+Run `tapekeep help --all` for all 34 commands, full options, and examples.
+";
+
+const ROOT_ALL_HELP_TEMPLATE: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Start here:
+  setup        Guided interactive setup TUI: archive, login, capture, and AI clients
+  up           Start your local archive, import sessions, and record in the background
+  down         Stop the local archive, background recorder, and user services
+  audit        Local read-only report: expiring chats, cache savings, secrets, failures
+
+Every day:
+  search       Search archived sessions
+  show         Inspect one archived session turn by turn
+  sql          Query archive views with read-only SQL
+  signals      Inspect signal rules, recent hits, and dry-run matches
+  eval         Run a local evaluator or compare two archived runs
+  export       Export sessions (jsonl, parquet, chat-openai, chat-anthropic, eval-cases, raw-bundle)
+
+Connect & fix:
+  connect      Connect this machine to a shared team server
+  harnesses    List supported coding tools or add custom profile folders
+  mcp          Run stdio MCP bridge or write harness MCP config (`mcp config`)
+  status       Show spool queue, checkpoints, and server health
+  doctor       Run redacted local and remote diagnostic checks
+  update       Install the newest signed release and restart Tapekeep
+
+More commands:
+  demo         Try an ephemeral seeded archive on loopback (cleaned up on exit)
+  hello        Interactive overview card of your local AI sessions
+  dataset      Manage evaluation datasets and promote archived traces
+  score        Record a score for a session or span
+  failures     List top recurring tool failures
+  stats        Show aggregate archive statistics
+  login        Update server URL and scoped ingest/read tokens
+  ingest       Import sessions from your own agent via JSONL or OpenTelemetry on stdin
+  watch        Watch and upload sessions in the foreground
+  uninstall    Remove binaries, completions, and services (keeps data unless --purge-data)
   discover     Scan read-only for local AI coding harnesses without uploading anything
   preview      Dry-run the client-side secret redactor on local traces (zero network)
-  harnesses    List supported harnesses or add/remove custom profile folders
-  amp          Get your Amp chats with your own amp program, or stop getting them
   init         Initialize explicit local opt-in config (repos, harnesses, server URL, token)
-  connect      One-command team onboarding: verify server, backfill, and enable service
-  login        Update stored server URL and scoped ingest/read token(s)
-  watch        Watch local harnesses in the foreground, redact, spool, and upload
-  ingest       Import sessions from your own agent: JSONL or OpenTelemetry on stdin
-  mcp          Stdio MCP bridge or generate coding-harness MCP config (`mcp config`)
-
-Manage & Diagnostics:
-  status       Show local spool queue depth, checkpoints, and remote server health
   service      Manage user-level background service (systemd --user / launchd)
-  doctor       Run secret-redacted local and remote diagnostic checks
+  amp          Get your Amp chats with your own amp program, or stop getting them
   completions  Generate shell completion scripts (bash, zsh, fish)
-  update       Install the newest signed release and restart the local archive
-  uninstall    Remove installed binaries, completions, and service units
   feedback     Opt-in client-side bug or UX feedback reporting (off by default)
   help         Print this message or the help of the given subcommand(s)
 
@@ -170,7 +203,7 @@ Options:
 #[command(
     name = "tapekeep",
     version,
-    about = "Thin local trace collector, client-side redactor, offline spooler, and query CLI for Tapekeep",
+    about = "Keep and search your AI coding sessions locally or on a team server",
     help_template = ROOT_HELP_TEMPLATE,
     after_help = "Examples:\n  tapekeep audit --share\n  tapekeep up\n  tapekeep connect --url https://traces.example.com --token tk_ing_... --read-token tk_rd_...\n  tapekeep harnesses add claude-code ~/claude-work\n  tapekeep mcp config --client claude-code"
 )]
@@ -185,8 +218,9 @@ struct Cli {
     #[arg(
         long,
         env = "TAPEKEEP_TOKEN",
+        hide_env_values = true,
         global = true,
-        help = "Override scoped bearer token (tk_ing_... / tk_rd_... / tk_mcp_... / tk_exp_...)"
+        help = "Override scoped bearer token (tk_ing_... / tk_rd_... / tk_mcp_... / tk_exp_... / tk_adm_...)"
     )]
     token: Option<String>,
 
@@ -231,6 +265,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Observability(v2_obs::Commands),
+    #[command(
+        about = "Interactive setup TUI: configure local archive or team server, login, capture, and MCP clients"
+    )]
+    Setup(setup_wizard::SetupOptions),
+    #[command(
+        about = "Interactive overview of your local AI coding sessions with a shareable card"
+    )]
+    Hello {
+        #[arg(long, value_name = "UNIX_MILLISECONDS", hide = true)]
+        installed_at: Option<u64>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Write the card as a PNG and exit without a show"
+        )]
+        save: Option<PathBuf>,
+    },
     #[command(about = "Scan read-only for local AI coding harnesses without uploading anything")]
     Discover {
         #[arg(
@@ -1573,9 +1626,51 @@ async fn check_http_response(resp: HttpResponse) -> std::result::Result<HttpResp
     Err(CliError::new(code, format!("HTTP {status}: {body}"), hint))
 }
 
+fn greet(
+    cfg: DiscoveryConfig,
+    installed_at: Option<u64>,
+    save: Option<&Path>,
+    json: bool,
+) -> io::Result<u8> {
+    use moment::Scene as _;
+    // why: an installer that asks a question of its own needs to know that no card was shown
+    if installed_at.is_some() && !moment::can_play() {
+        return Ok(hello::NO_ROOM);
+    }
+    let mut scene = hello::Hello::new(cfg, installed_at);
+    if let Some(path) = save {
+        hello::KIT.save_as(&mut scene, path)?;
+    } else if json || !moment::can_play() {
+        scene.finish();
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "text": scene.words(), "image": save })
+        );
+        return Ok(0);
+    }
+    if let Some(path) = save {
+        println!("Saved {}", moment::in_home(path));
+        return Ok(0);
+    }
+    hello::KIT.play(&mut scene)
+}
+
+fn is_help_all(args: &[std::ffi::OsString]) -> bool {
+    args.len() == 3 && args[1] == "help" && (args[2] == "--all" || args[2] == "-a")
+}
+
 #[tokio::main]
 async fn main() {
-    let cli = match Cli::try_parse() {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if is_help_all(&raw_args) {
+        let mut cmd =
+            <Cli as clap::CommandFactory>::command().help_template(ROOT_ALL_HELP_TEMPLATE);
+        print!("{}", cmd.render_help());
+        return;
+    }
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) if err.use_stderr() && std::env::args_os().any(|a| a == "--json") => {
             let err = usage_error(&err);
@@ -1585,7 +1680,43 @@ async fn main() {
         Err(err) => err.exit(),
     };
     let json_mode = cli.json;
-    if let Err(err) = run_cli(cli).await {
+    if let Command::Hello { installed_at, save } = &cli.cmd {
+        let config_dir = cli.config_dir.clone().unwrap_or_else(default_config_dir);
+        let cli_harness_dirs = match parse_cli_harness_dirs(&cli.claude_dir, &cli.harness_dir) {
+            Ok(dirs) => dirs,
+            Err(err) => {
+                map_anyhow_error(err).print_stderr(json_mode);
+                std::process::exit(1);
+            }
+        };
+        let saved = load_config(&config_dir).unwrap_or_default();
+        let discovery = build_discovery_config(
+            &saved.workspace_roots,
+            &[],
+            &saved.harness_dirs,
+            &cli_harness_dirs,
+        );
+        match greet(discovery, *installed_at, save.as_deref(), json_mode) {
+            // why: the installer still has to say how to reach the program, so it starts `setup` itself
+            Ok(code) if code == hello::START && installed_at.is_none() => {
+                cli.cmd = Command::Setup(setup_wizard::SetupOptions {
+                    interval_secs: EVERY_SECS,
+                    ..setup_wizard::SetupOptions::default()
+                });
+            }
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(i32::from(code));
+                }
+                return;
+            }
+            Err(err) => {
+                map_anyhow_error(err).print_stderr(json_mode);
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Err(err) = Box::pin(run_cli(cli)).await {
         err.print_stderr(json_mode);
         std::process::exit(err.exit_code());
     }
@@ -1603,7 +1734,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
         parse_cli_harness_dirs(&cli.claude_dir, &cli.harness_dir).map_err(map_anyhow_error)?;
     let keeps_or_watches = matches!(
         cli.cmd,
-        Command::Init { .. }
+        Command::Setup(_)
+            | Command::Init { .. }
             | Command::Connect { .. }
             | Command::Watch { once: false, .. }
             | Command::Up { .. }
@@ -1678,6 +1810,21 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
     }
 
     match cmd {
+        Command::Setup(opts) => {
+            setup_wizard::run(setup_wizard::SetupContext {
+                opts,
+                cli_url: cli.url,
+                cli_token: cli.token,
+                cli_harness_dirs: &cli_harness_dirs,
+                json_mode,
+                config_dir: &config_dir,
+                state_dir: &state_dir,
+            })
+            .await
+        }
+
+        Command::Hello { .. } => Ok(()),
+
         Command::Discover { workspace } => {
             let saved = load_config(&config_dir).unwrap_or_default();
             let folders = build_discovery_config(
@@ -3118,6 +3265,23 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             Ok(())
         }
 
+        Command::Observability(command) => {
+            let http = build_pinned_client().map_err(map_anyhow_error)?;
+            let token = cli
+                .token
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty());
+            let (url, cfg) = resolve_remote_config(
+                &http,
+                &config_dir,
+                cli.url,
+                token.is_some() || command.read_override().is_some(),
+            )
+            .await?;
+            let api = v2_obs::Api::new(http, &url, cfg, token, command.read_override(), json_mode)?;
+            command.execute(&api, &config_dir, &state_dir).await
+        }
+
         Command::Stats => {
             let http = build_pinned_client().map_err(map_anyhow_error)?;
             let (url, tok) =
@@ -3311,7 +3475,9 @@ async fn run_legacy_commands(
         token: cli_token,
     };
     match cmd {
-        Command::Discover { .. }
+        Command::Setup(_)
+        | Command::Hello { .. }
+        | Command::Discover { .. }
         | Command::Audit { .. }
         | Command::Harnesses { .. }
         | Command::Amp { .. }
@@ -3327,6 +3493,7 @@ async fn run_legacy_commands(
         | Command::Search { .. }
         | Command::Show { .. }
         | Command::Failures { .. }
+        | Command::Observability(_)
         | Command::Stats
         | Command::Export { .. } => {}
 
@@ -3745,8 +3912,11 @@ async fn run_legacy_commands(
             let sign_in = SignIn {
                 user_name: &user_name,
                 typed: handle.as_deref(),
+                preset_password: None,
                 may_ask: !json_mode && has_answered && open::is_person_there(),
+                silent: false,
                 untold: json_mode.then_some(&untold),
+                generated: None,
             };
             let local_url = format!("http://127.0.0.1:{port}");
             let mut cfg = load_config(&config_dir)?;
@@ -4157,8 +4327,11 @@ async fn run_legacy_commands(
                     let sign_in = SignIn {
                         user_name: &user_name,
                         typed: None,
+                        preset_password: None,
                         may_ask: !json_mode && open::is_person_there(),
+                        silent: false,
                         untold: None,
+                        generated: None,
                     };
                     if create_local_archive(&daemon_bin, &db_path, &sign_in)?.is_some() {
                         println!("Run `{UP}` to collect your sessions into this archive.\n");
@@ -4443,6 +4616,28 @@ async fn run_legacy_commands(
                         "chats_not_sent": older_chats.count(),
                     }))?
                 );
+            } else if url.is_none()
+                && !cfg.capture_all_repos
+                && cfg.allowed_repos.is_empty()
+                && cfg.harness_dirs.is_empty()
+                && cfg.amp_chats.is_none()
+                && older.is_none()
+                && load_amp_status(&state_dir).is_none()
+                && queue.logs_read == 0
+                && queue.waiting_uploads == 0
+                && left_out.is_empty()
+                && without_folder.no_folder == 0
+                && without_folder.new_folder_not_named == 0
+                && closed.is_empty()
+                && older_chats.count() == 0
+                && stops.is_empty()
+                && poll_errors.is_empty()
+                && background::is_recording(&state_dir) != Some(true)
+            {
+                println!("Tapekeep is not set up yet.");
+                println!("  Run `tapekeep setup` to configure your archive and start recording.");
+                print_amp("Amp              : ", &cfg, &state_dir);
+                print_claude_folders(&not_read);
             } else {
                 println!(
                     "Server URL       : {}",
@@ -4811,14 +5006,25 @@ async fn resolve_remote_for_read(
     cli_url: Option<String>,
     cli_token: Option<String>,
 ) -> std::result::Result<(String, String), CliError> {
-    let mut cfg = load_config(config_dir).map_err(map_anyhow_error)?;
     let explicit = cli_token
-        .map(|t| t.trim().to_string())
+        .as_deref()
+        .map(str::trim)
         .filter(|t| !t.is_empty());
+    let (url, cfg) = resolve_remote_config(http, config_dir, cli_url, explicit.is_some()).await?;
+    Ok((url, read_token(&cfg, explicit)?.to_owned()))
+}
+
+async fn resolve_remote_config(
+    http: &Client,
+    config_dir: &Path,
+    cli_url: Option<String>,
+    has_new_token: bool,
+) -> std::result::Result<(String, ClientConfig), CliError> {
+    let mut cfg = load_config(config_dir).map_err(map_anyhow_error)?;
     if let Some(u) = cli_url {
-        cfg.move_to(&u, explicit.is_some())?;
+        cfg.move_to(&u, has_new_token)?;
     }
-    let url_raw = cfg.server_url.ok_or_else(|| {
+    let url_raw = cfg.server_url.as_deref().ok_or_else(|| {
         CliError::new(
             E_USAGE,
             "server URL not set: pass --url or run `tapekeep up` / `tapekeep connect`",
@@ -4827,13 +5033,20 @@ async fn resolve_remote_for_read(
             ),
         )
     })?;
-    let valid = validate_server_url(&url_raw).map_err(map_anyhow_error)?;
+    let valid = validate_server_url(url_raw).map_err(map_anyhow_error)?;
     let url = proven_url(http, valid.as_str(), cfg.local_archive.as_deref()).await?;
+    Ok((url, cfg))
+}
+
+fn read_token<'a>(
+    cfg: &'a ClientConfig,
+    explicit: Option<&'a str>,
+) -> std::result::Result<&'a str, CliError> {
     let tok = if let Some(t) = explicit {
         t
-    } else if let Some(rt) = cfg.read_token.filter(|t| !t.trim().is_empty()) {
+    } else if let Some(rt) = cfg.read_token.as_deref().filter(|t| !t.trim().is_empty()) {
         rt
-    } else if let Some(t) = cfg.token.filter(|t| !t.trim().is_empty()) {
+    } else if let Some(t) = cfg.token.as_deref().filter(|t| !t.trim().is_empty()) {
         if t.starts_with("tk_ing_") {
             return Err(CliError::new(
                 E_FORBIDDEN,
@@ -4849,7 +5062,7 @@ async fn resolve_remote_for_read(
             "For a local solo vault, re-run `tapekeep up --once` to mint a local read token automatically.",
         ));
     };
-    Ok((url, tok))
+    Ok(tok)
 }
 
 impl From<NotOurs> for CliError {
@@ -4940,12 +5153,23 @@ fn resolve_demo_port(requested: Option<u16>) -> (u16, bool) {
 }
 
 fn resolve_demo_port_for(requested: Option<u16>, default_port: u16) -> (u16, bool) {
+    resolve_demo_port_with(requested, default_port, |port| {
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    })
+}
+
+fn resolve_demo_port_with(
+    requested: Option<u16>,
+    default_port: u16,
+    can_bind: impl FnOnce(u16) -> bool,
+) -> (u16, bool) {
     if let Some(port) = requested {
         return (port, false);
     }
-    match std::net::TcpListener::bind(("127.0.0.1", default_port)) {
-        Ok(_) => (default_port, false),
-        Err(_) => (0, true),
+    if can_bind(default_port) {
+        (default_port, false)
+    } else {
+        (0, true)
     }
 }
 
@@ -6007,11 +6231,21 @@ fn handle_from_user_name(user_name: &str) -> String {
     handle
 }
 
-struct SignIn<'a> {
-    user_name: &'a str,
-    typed: Option<&'a str>,
-    may_ask: bool,
-    untold: Option<&'a UntoldSignIn>,
+#[derive(Debug, Clone)]
+pub(crate) struct GeneratedSignIn {
+    pub handle: String,
+    pub password: String,
+    pub reset_command: String,
+}
+
+pub(crate) struct SignIn<'a> {
+    pub user_name: &'a str,
+    pub typed: Option<&'a str>,
+    pub preset_password: Option<&'a str>,
+    pub may_ask: bool,
+    pub silent: bool,
+    pub untold: Option<&'a UntoldSignIn>,
+    pub generated: Option<&'a Mutex<Option<GeneratedSignIn>>>,
 }
 
 // why: nothing can show a new password again, so with `--json` it is printed even if `up` fails later
@@ -6082,11 +6316,14 @@ fn create_local_archive(
         || handle_from_user_name(sign_in.user_name),
         ToString::to_string,
     );
-    let choice = match sign_in.may_ask {
-        true => own_password::choose(&suggested, sign_in.typed.is_some())?,
-        false => Choice::NobodyThere,
+    let choice = if let Some(preset) = sign_in.preset_password {
+        Choice::Of(suggested.clone(), Some(preset.to_string()))
+    } else if sign_in.may_ask {
+        own_password::choose(&suggested, sign_in.typed.is_some())?
+    } else {
+        Choice::NobodyThere
     };
-    let was_asked = choice != Choice::NobodyThere;
+    let was_asked = choice != Choice::NobodyThere && sign_in.preset_password.is_none();
     let (handle, own) = match choice {
         Choice::Of(handle, own) => (handle, own),
         Choice::NobodyThere => (suggested, None),
@@ -6137,7 +6374,9 @@ fn create_local_archive(
     }
     // why: nothing can show this password again, so it comes before the archive counts as created
     if has_own {
-        println!("  Saved login for {handle}.\n");
+        if !sign_in.silent {
+            println!("  Saved login for {handle}.\n");
+        }
     } else {
         let reset = quoting::command(&[
             &daemon_bin.to_string_lossy(),
@@ -6149,13 +6388,19 @@ fn create_local_archive(
             "--password",
             quoting::NEW_PASSWORD,
         ]);
-        if let Some(untold) = sign_in.untold {
+        if let Some(out) = sign_in.generated {
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(GeneratedSignIn {
+                handle: handle.clone(),
+                password,
+                reset_command: reset,
+            });
+        } else if let Some(untold) = sign_in.untold {
             untold.keep(serde_json::json!({
                 "handle": handle,
                 "password": password,
                 "reset_command": reset,
             }));
-        } else {
+        } else if !sign_in.silent {
             println!("  Local dashboard login (shown once, save it now):");
             println!("    handle   : {handle}");
             println!("    password : {password}");
@@ -6163,7 +6408,7 @@ fn create_local_archive(
         }
     }
     fs::rename(&unfinished, db_path)?;
-    if sign_in.untold.is_none() && !was_asked && sign_in.typed.is_none() {
+    if !sign_in.silent && sign_in.untold.is_none() && !was_asked && sign_in.typed.is_none() {
         explain_handle(sign_in.user_name, &handle);
     }
     Ok(Some(handle))
@@ -6460,54 +6705,77 @@ mod tests {
     fn root_help_groups_every_visible_command_without_affecting_subcommands() {
         let mut cli = <Cli as clap::CommandFactory>::command();
         let rendered = cli.render_help().to_string();
-        for heading in [
-            "Quick Start:",
-            "Search & Export:",
-            "Collect & Connect:",
-            "Manage & Diagnostics:",
-        ] {
+        for heading in ["Get Started:", "Manage:", "tapekeep help --all"] {
             assert!(
                 rendered.contains(heading),
                 "missing {heading} in:\n{rendered}"
             );
         }
+        assert!(
+            rendered.lines().count() <= 18,
+            "main help should fit in an 18-line pane (got {} lines):\n{rendered}",
+            rendered.lines().count()
+        );
         let visible: BTreeSet<&str> = cli
             .get_subcommands()
             .filter(|c| !c.is_hide_set())
             .map(clap::Command::get_name)
             .collect();
-        let mut listed = BTreeSet::new();
-        let mut in_group = false;
-        for line in rendered.lines() {
-            if matches!(
-                line,
-                "Quick Start:"
-                    | "Search & Export:"
-                    | "Collect & Connect:"
-                    | "Manage & Diagnostics:"
-            ) {
-                in_group = true;
-                continue;
+
+        fn extract_listed(text: &str) -> BTreeSet<&str> {
+            let mut listed = BTreeSet::new();
+            let mut in_group = false;
+            for line in text.lines() {
+                if matches!(
+                    line,
+                    "Get Started:"
+                        | "Manage:"
+                        | "Start here:"
+                        | "Every day:"
+                        | "Connect & fix:"
+                        | "More commands:"
+                ) {
+                    in_group = true;
+                    continue;
+                }
+                if line.is_empty() || !line.starts_with("  ") {
+                    in_group = false;
+                    continue;
+                }
+                if in_group {
+                    let name = line.split_whitespace().next().unwrap();
+                    assert!(
+                        listed.insert(name),
+                        "duplicate command in root help: {name}"
+                    );
+                }
             }
-            if line.is_empty() || !line.starts_with("  ") {
-                in_group = false;
-                continue;
-            }
-            if in_group {
-                let name = line.split_whitespace().next().unwrap();
-                assert!(
-                    listed.insert(name),
-                    "duplicate command in root help: {name}"
-                );
-            }
+            listed
         }
+
+        let short_listed = extract_listed(&rendered);
         assert!(
-            listed.contains("help"),
-            "root help should list built-in help"
+            short_listed.is_subset(&visible),
+            "main help lists unknown command(s): {:?}",
+            short_listed.difference(&visible).collect::<Vec<_>>()
+        );
+        assert!(
+            short_listed.len() < visible.len(),
+            "main help should stay pruned relative to help --all"
+        );
+
+        let all_rendered = <Cli as clap::CommandFactory>::command()
+            .help_template(ROOT_ALL_HELP_TEMPLATE)
+            .render_help()
+            .to_string();
+        let all_listed = extract_listed(&all_rendered);
+        assert!(
+            all_listed.contains("help"),
+            "help --all should list built-in help"
         );
         assert_eq!(
-            listed, visible,
-            "grouped root help must stay in sync with Command"
+            all_listed, visible,
+            "help --all must stay in exact sync with Command"
         );
 
         let export_help = cli
@@ -6516,7 +6784,7 @@ mod tests {
             .render_help()
             .to_string();
         assert!(export_help.contains("--out"), "{export_help}");
-        assert!(!export_help.contains("Quick Start:"), "{export_help}");
+        assert!(!export_help.contains("Get Started:"), "{export_help}");
     }
 
     #[test]
@@ -6530,10 +6798,20 @@ mod tests {
         );
         drop(held);
 
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let free_port = probe.local_addr().unwrap().port();
-        drop(probe);
-        assert_eq!(resolve_demo_port_for(None, free_port), (free_port, false));
+        // why: port 0 always binds an open loopback port without racing parallel tests
+        assert_eq!(resolve_demo_port_for(None, 0), (0, false));
+        assert_eq!(
+            resolve_demo_port_with(None, DEFAULT_PORT, |_| true),
+            (DEFAULT_PORT, false)
+        );
+        assert_eq!(
+            resolve_demo_port_with(None, DEFAULT_PORT, |_| false),
+            (0, true)
+        );
+        assert_eq!(
+            resolve_demo_port_with(Some(8888), DEFAULT_PORT, |_| false),
+            (8888, false)
+        );
     }
 
     #[test]

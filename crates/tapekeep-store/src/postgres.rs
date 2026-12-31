@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use deadpool_postgres::{Config as PgPoolConfig, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use tapekeep_auth::{OperatorRole, TokenScope, validate_handle};
+use tapekeep_schema::observability::SqlQueryResponse;
 use tapekeep_schema::{
     BatchEnvelope, EventRecord, IngestAck, SessionLink, SessionUpsert, ToolCallRecord, Visibility,
     ZSTD_DICT_V1_ID, derive_tool_call_uid, new_ulid, sha256_bytes, zstd_compress_adaptive,
@@ -14,19 +15,24 @@ use tokio_postgres::types::Type;
 use crate::copies::{
     EventCopy, ToolState, count_markers, hides_cut_secret, merge, only_raw_differs,
 };
+use crate::db::{Db, PgDb, Work};
+use crate::observability::{Backend, Observer, TABLES_DDL, add_measures};
+use crate::signals::{after_upload, seed_built_ins};
+use crate::sql_guard::CheckedQuery;
+use crate::sql_run::run_on_postgres;
 use crate::{
     ArchiveStats, ArchiveStore, AuditEntry, CallerContext, CompactReport, CountRow, DisabledUser,
     EnabledUser, FAILED_STATUSES_SQL, FailureAggregate, Family, FamilySql, MAX_EVENTS_PER_PAGE,
     MAX_SESSIONS_PER_PAGE, NewAuditEntry, NewCopy, OperatorRecord, Owner, PageStart,
     RESULT_EVENT_SQL, SameCall, SessionCounts, SessionDetail, SessionFilter, SessionName,
-    SessionSummary, StorageDiagnostics, StoreError, StoredEvent, TeamRecord, TokenSummary,
-    UsageRecord, below_a_chat_sql, below_sql, call_id, chat_with_failed_sub_agent_sql,
-    count_increments, event_copy, is_result_event, markers_in_stored_raw, name_results_sql,
-    parent_joined, repair_tool_counts_sql, search_words, tool_counts_sql, tool_status,
-    unknown_start, usage_increase, usage_values,
+    SessionSummary, SpanNumbers, StorageDiagnostics, StoreError, StoredEvent, TeamRecord,
+    TokenSummary, UsageRecord, below_a_chat_sql, below_sql, call_id,
+    chat_with_failed_sub_agent_sql, count_increments, event_copy, is_result_event,
+    markers_in_stored_raw, name_results_sql, parent_joined, repair_tool_counts_sql, search_words,
+    tool_counts_sql, tool_status, unknown_start, usage_increase, usage_values,
 };
 
-pub const CURRENT_PG_SCHEMA_VERSION: i64 = 9;
+pub const CURRENT_PG_SCHEMA_VERSION: i64 = 10;
 
 const MIGRATION_LOCK: i64 = 0x7461_7065_6b65_6570;
 
@@ -85,6 +91,13 @@ pub const POSTGRES_V9_MIGRATION_DDL: &str = "
 ALTER TABLE ingest_batches ADD COLUMN IF NOT EXISTS content_sha256 BYTEA;
 ";
 
+pub const POSTGRES_V10_MIGRATION_DDL: &str = "
+ALTER TABLE events ADD COLUMN IF NOT EXISTS duration_ms BIGINT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS ttft_ms BIGINT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS span_kind TEXT;
+";
+
 pub const POSTGRES_MIGRATIONS: &[(i32, &str, &str)] = &[
     (1, "initial tapekeep archive schema", POSTGRES_SCHEMA_DDL),
     (
@@ -126,6 +139,11 @@ pub const POSTGRES_MIGRATIONS: &[(i32, &str, &str)] = &[
         9,
         "what each upload held, to tell a repeat from other content",
         POSTGRES_V9_MIGRATION_DDL,
+    ),
+    (
+        10,
+        "span timings and costs, scores, signals, datasets, eval runs and the views for SQL",
+        POSTGRES_V10_MIGRATION_DDL,
     ),
 ];
 
@@ -308,6 +326,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_audit_occurred ON audit_log(occurred_at DESC, 
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: Pool,
+    observer: Observer,
 }
 
 impl std::fmt::Debug for PostgresStore {
@@ -331,10 +350,13 @@ impl PostgresStore {
             .await
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
         apply_postgres_migrations(&mut client).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            observer: Observer::default(),
+        })
     }
 
-    async fn client(&self) -> Result<deadpool_postgres::Object, StoreError> {
+    pub(crate) async fn client(&self) -> Result<deadpool_postgres::Object, StoreError> {
         self.pool
             .get()
             .await
@@ -342,9 +364,56 @@ impl PostgresStore {
     }
 }
 
-fn pg_err(e: impl std::error::Error) -> StoreError {
+pub(crate) fn pg_err(e: impl std::error::Error) -> StoreError {
     let cause = e.source().map(|c| format!(": {c}")).unwrap_or_default();
     StoreError::Postgres(format!("{e}{cause}"))
+}
+
+#[async_trait]
+impl Backend for PostgresStore {
+    fn observer(&self) -> &Observer {
+        &self.observer
+    }
+
+    async fn change<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a dyn Db) -> Work<'a, T> + Send + 'static,
+    {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        let done = work(&PgDb(&tx)).await?;
+        tx.commit().await.map_err(pg_err)?;
+        Ok(done)
+    }
+
+    async fn look<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a dyn Db) -> Work<'a, T> + Send + 'static,
+    {
+        let mut client = self.client().await?;
+        let tx = client
+            .build_transaction()
+            .read_only(true)
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .start()
+            .await
+            .map_err(pg_err)?;
+        let done = work(&PgDb(&tx)).await?;
+        tx.commit().await.map_err(pg_err)?;
+        Ok(done)
+    }
+
+    async fn run_query(
+        &self,
+        caller: &CallerContext,
+        query: CheckedQuery,
+        limit: usize,
+    ) -> Result<SqlQueryResponse, StoreError> {
+        let mut client = self.client().await?;
+        run_on_postgres(&mut client, caller, &query, limit).await
+    }
 }
 
 async fn apply_postgres_migrations(
@@ -387,6 +456,15 @@ async fn apply_postgres_migrations(
                 tx.batch_execute(sql).await.map_err(pg_err)?;
             }
         }
+        if version == 10 {
+            for sql in [
+                TABLES_DDL,
+                crate::SPAN_INDEX_SQL,
+                &crate::sql_run::postgres_views_ddl(),
+            ] {
+                tx.batch_execute(sql).await.map_err(pg_err)?;
+            }
+        }
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO tapekeep_schema_migrations (version, applied_at, description)
@@ -406,6 +484,7 @@ async fn apply_postgres_migrations(
             .await
             .map_err(pg_err)?;
     }
+    seed_built_ins(&PgDb(&tx), None).await?;
     tx.commit().await.map_err(pg_err)?;
     client
         .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK])
@@ -473,6 +552,10 @@ fn session_summary(r: &tokio_postgres::Row) -> SessionSummary {
         reasoning_tokens: r.get(20),
         redactor_version: r.get(21),
         ruleset_sha256: r.get(22),
+        signals: Vec::new(),
+        avg_score: None,
+        duration_ms: None,
+        cost_usd: None,
     }
 }
 
@@ -687,7 +770,7 @@ impl ArchiveStore for PostgresStore {
         default_vis: Visibility,
     ) -> Result<TeamRecord, StoreError> {
         let slug = slug.trim().to_ascii_lowercase();
-        let client = self.client().await?;
+        let mut client = self.client().await?;
         if let Some(r) = client
             .query_opt(
                 "SELECT team_id, slug, display_name, default_vis, retention_days, created_at FROM teams WHERE slug = $1",
@@ -709,13 +792,15 @@ impl ArchiveStore for PostgresStore {
         let team_id = format!("tm_{}", new_ulid());
         let now = Utc::now().to_rfc3339();
         let vis_s = default_vis.as_str();
-        client
-            .execute(
-                "INSERT INTO teams (team_id, slug, display_name, default_vis, created_at) VALUES ($1,$2,$3,$4,$5)",
-                &[&team_id, &slug, &display_name, &vis_s, &now],
-            )
-            .await
-            .map_err(pg_err)?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        tx.execute(
+            "INSERT INTO teams (team_id, slug, display_name, default_vis, created_at) VALUES ($1,$2,$3,$4,$5)",
+            &[&team_id, &slug, &display_name, &vis_s, &now],
+        )
+        .await
+        .map_err(pg_err)?;
+        seed_built_ins(&PgDb(&tx), Some(&team_id)).await?;
+        tx.commit().await.map_err(pg_err)?;
         Ok(TeamRecord {
             team_id,
             slug,
@@ -1771,6 +1856,7 @@ impl ArchiveStore for PostgresStore {
                 other => other.clone(),
             };
 
+            let span = SpanNumbers::of(ev);
             let mut stored_event = None;
             for uid in owner.event_ids_to_try(&ev.event_uid, moved) {
                 let ins = tx
@@ -1778,8 +1864,10 @@ impl ArchiveStore for PostgresStore {
                         "INSERT INTO events
                      (event_uid, session_uid, team_id, seq_num, parent_event_uid, event_kind,
                       role, model, occurred_at, ingested_at, text_body, raw_zstd, raw_sha256,
-                      raw_bytes_uncomp, zstd_dict_id, redaction_count, batch_key)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+                      raw_bytes_uncomp, zstd_dict_id, redaction_count, batch_key,
+                      duration_ms, ttft_ms, cost_usd, span_kind)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
+                             $18,$19,$20,$21)
                      ON CONFLICT(event_uid) DO NOTHING",
                         &[
                             &uid,
@@ -1799,6 +1887,10 @@ impl ArchiveStore for PostgresStore {
                             &dict_id,
                             &red_cnt,
                             &stored_key,
+                            &span.duration_ms,
+                            &span.ttft_ms,
+                            &span.cost_usd,
+                            &span.span_kind,
                         ],
                     )
                     .await
@@ -1876,6 +1968,20 @@ impl ArchiveStore for PostgresStore {
                 };
                 occ = first_seen;
                 usage_key = usage_key_of_event(&tx, &event_uid).await?;
+                if !span.is_empty() {
+                    tx.execute(
+                        crate::RAISE_SPAN_SQL,
+                        &[
+                            &event_uid,
+                            &span.duration_ms,
+                            &span.ttft_ms,
+                            &span.cost_usd,
+                            &span.span_kind,
+                        ],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                }
             }
 
             let (mut tc_inc, mut err_inc) = (0i64, 0i64);
@@ -2059,7 +2165,17 @@ impl ArchiveStore for PostgresStore {
             &now,
         )
         .await?;
+        let feed = &self.observer.feed;
+        let seen = after_upload(
+            &PgDb(&tx),
+            &owner.team_id,
+            &batch,
+            &stored_sessions,
+            accepted > 0 && feed.is_watched(),
+        )
+        .await?;
         tx.commit().await.map_err(pg_err)?;
+        feed.publish(seen);
         note_token_use(&client, &token_id, Utc::now()).await;
 
         Ok(IngestAck {
@@ -2108,6 +2224,7 @@ impl ArchiveStore for PostgresStore {
         } else {
             "$15::TEXT IS NULL".into()
         };
+        let has_signal = crate::has_signal_sql("$18");
         let page = format!(
             "SELECT s.* FROM sessions s
                  WHERE s.team_id = ANY($1)
@@ -2123,6 +2240,7 @@ impl ArchiveStore for PostgresStore {
                    AND ($4::TEXT[] IS NULL OR s.repo_slug = ANY($4))
                    AND {under}
                    AND {forks}
+                   AND ($18::TEXT IS NULL OR {has_signal})
                    {kind}
                  ORDER BY s.started_at DESC, s.session_uid DESC
                  LIMIT $16 OFFSET $17"
@@ -2148,6 +2266,7 @@ impl ArchiveStore for PostgresStore {
                     &filter.forks_of,
                     &limit,
                     &offset,
+                    &filter.signal,
                 ],
             )
             .await
@@ -2158,7 +2277,14 @@ impl ArchiveStore for PostgresStore {
         if let Some(entry) = crate::private_search_audit(caller, filter, &found) {
             self.append_audit(entry).await?;
         }
-        Ok(found)
+        self.look(move |db| {
+            Box::pin(async move {
+                let mut found = found;
+                add_measures(db, &mut found).await?;
+                Ok(found)
+            })
+        })
+        .await
     }
 
     async fn get_session_page(
@@ -2231,7 +2357,8 @@ impl ArchiveStore for PostgresStore {
                 "SELECT e.event_uid, e.session_uid, e.seq_num, e.parent_event_uid, e.event_kind,
                         e.role, e.model, e.occurred_at, e.text_body, e.redaction_count, e.raw_zstd,
                         e.zstd_dict_id, tc.tool_name, tc.status, tc.error_summary, tc.call_id,
-                        e.raw_bytes_uncomp, e.raw_sha256
+                        e.raw_bytes_uncomp, e.raw_sha256,
+                        COALESCE(e.duration_ms, tc.duration_ms), e.ttft_ms, e.cost_usd, e.span_kind
                  FROM events e
                  LEFT JOIN tool_calls tc ON tc.event_uid = e.event_uid
                  WHERE e.session_uid = $1 AND e.seq_num >= $4
@@ -2281,6 +2408,10 @@ impl ArchiveStore for PostgresStore {
                     tool_status: r.get(13),
                     error_summary: r.get(14),
                     started_session_uid: None,
+                    duration_ms: r.get(18),
+                    ttft_ms: r.get(19),
+                    cost_usd: r.get(20),
+                    span_kind: r.get(21),
                 }
             })
             .collect();
@@ -2310,12 +2441,20 @@ impl ArchiveStore for PostgresStore {
             .await
             .map_err(pg_err)?;
         let files_touched = frows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
+        drop(client);
 
-        Ok(SessionDetail {
+        let mut detail = SessionDetail {
             session: ses,
             events,
             files_touched,
+        };
+        self.look(move |db| {
+            Box::pin(async move {
+                add_measures(db, std::slice::from_mut(&mut detail.session)).await?;
+                Ok(detail)
+            })
         })
+        .await
     }
 
     async fn top_failures(

@@ -1,5 +1,6 @@
 pub mod console;
 pub mod mcp_oauth;
+mod observability;
 pub mod own_server;
 pub mod tokens_css;
 
@@ -182,6 +183,9 @@ fn routes() -> Router<AppState> {
         .route("/sessions", get(console_protected_spa))
         .route("/session/{uid}", get(console_protected_spa))
         .route("/failures", get(console_protected_spa))
+        .route("/signals", get(console_protected_spa))
+        .route("/evals", get(console_protected_spa))
+        .route("/sql", get(console_protected_spa))
         .route("/settings/admin", get(console_admin_spa))
         .route("/v1/openapi.json", get(api_openapi))
         .route("/v1/me", get(api_me))
@@ -197,6 +201,7 @@ fn routes() -> Router<AppState> {
         .route("/v1/export", get(api_export))
         .route("/v1/admin/tokens/{id}/revoke", post(api_revoke_token))
         .route("/mcp", post(mcp_endpoint))
+        .merge(observability::routes())
         .merge(mcp_oauth::routes())
         .fallback(unknown_path)
         .method_not_allowed_fallback(wrong_method)
@@ -360,7 +365,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
     let servers = public_url
         .map(|u| json!([{ "url": u }]))
         .unwrap_or_else(|| json!([]));
-    json!({
+    let mut spec = json!({
         "openapi": "3.1.0",
         "info": {
             "title": "Tapekeep Archive API",
@@ -375,7 +380,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/openapi.json": { "get": { "summary": "This list of paths, as OpenAPI 3.1" } },
             "/v1/me": { "get": { "summary": "Who the token or the signed-in browser belongs to, and what it may do" } },
             "/v1/ingest/batches": { "post": { "summary": "Idempotently ingest a zstd-compressed redacted batch" } },
-            "/v1/sessions": { "get": { "summary": "Search and list archived sessions; `kind` keeps main sessions or sub-agents, `family=true` adds how many sub-agents each has and the chats it belongs to" } },
+            "/v1/sessions": { "get": { "summary": "Search and list archived sessions, each with its signals, average score, duration and cost; `kind` keeps main sessions or sub-agents, `signal` keeps those that a rule matched, by its name or id, `family=true` adds how many sub-agents each has and the chats it belongs to" } },
             "/v1/sessions/{uid}": { "get": { "summary": "Inspect one archived session turn by turn" } },
             "/v1/failures": { "get": { "summary": "Aggregate top recurring tool errors" } },
             "/v1/stats": { "get": { "summary": "Aggregate archive session, token, and storage stats" } },
@@ -385,7 +390,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/admin/overview": { "get": { "summary": "People, tokens and the audit log. Needs an owner or admin" } },
             "/v1/admin/tokens": { "post": { "summary": "Make a token for `actor_handle` with one `scope`: ingest, read, mcp_read, export or admin. read, mcp_read and export allow the same reading. The answer shows it once" } },
             "/v1/admin/tokens/{id}/revoke": { "post": { "summary": "Atomically revoke a scoped bearer token" } },
-            "/mcp": { "post": { "summary": "Read-only 5-tool Streamable HTTP MCP endpoint. A 401 names where to sign in, so MCP clients can open the browser" } },
+            "/mcp": { "post": { "summary": "Read-only Streamable HTTP MCP endpoint. A 401 names where to sign in, so MCP clients can open the browser" } },
             "/.well-known/oauth-protected-resource": { "get": { "summary": "Where MCP clients sign in for /mcp (RFC 9728)" } },
             "/.well-known/oauth-protected-resource/mcp": { "get": { "summary": "The same, at the address RFC 9728 gives for /mcp" } },
             "/.well-known/oauth-authorization-server": { "get": { "summary": "OAuth endpoints and what they support (RFC 8414)" } },
@@ -396,7 +401,13 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             },
             "/oauth/token": { "post": { "summary": "Exchange the one-time code for an `mcp_read` token" } }
         }
-    })
+    });
+    if let (Some(paths), serde_json::Value::Object(more)) =
+        (spec["paths"].as_object_mut(), observability::describe())
+    {
+        paths.extend(more);
+    }
+    spec
 }
 
 async fn healthz(State(state): State<AppState>, proof: own_server::Proof) -> Response {
@@ -2131,6 +2142,10 @@ fn parse_filter(q: &HashMap<String, String>) -> Result<SessionFilter, Box<Respon
         model: q.get("model").filter(|s| !s.trim().is_empty()).cloned(),
         has_error: parse_has_error(q)?,
         chat_fails_with_sub_agent: with_family(q),
+        signal: q
+            .get("signal")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         since: parse_time(q, "since", NaiveTime::MIN)?,
         until: parse_time(q, "until", end_of_day)?,
         limit: parse_limit(q)?.unwrap_or(50),
@@ -2267,6 +2282,10 @@ pub async fn seed_demo_archive(
                 }],
                 redaction_count: 1,
                 raw_verbatim_json: r#"{"role":"user","duration_ms":220,"text":"Reproduce WAL contention against [REDACTED:url_credentials:4c18a90e] and ensure Cursor reads stay under 15 ms."}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "2"),
@@ -2292,6 +2311,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"read","path":"crates/tapekeep-harnesses/src/cursor.rs","duration_ms":14,"bytes":4210}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "3"),
@@ -2317,6 +2340,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"grep","pattern":"PRAGMA busy_timeout","duration_ms":9,"matches":3}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "4"),
@@ -2333,6 +2360,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"type":"thinking","duration_ms":3300,"tokens":412}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "5"),
@@ -2361,6 +2392,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"bash","cmd":"cargo test -p tapekeep-harnesses cursor_wal_contention","exit_code":101,"duration_ms":2810,"stderr":"SQLITE_BUSY: database is locked under concurrent writer"}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "6"),
@@ -2389,6 +2424,10 @@ pub async fn seed_demo_archive(
                 }],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"read","path":"crates/tapekeep-spool/src/lib.rs","duration_ms":11}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "7"),
@@ -2417,6 +2456,10 @@ pub async fn seed_demo_archive(
                 }],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"edit","path":"crates/tapekeep-harnesses/src/cursor.rs","duration_ms":4500,"added":34,"removed":18}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "8"),
@@ -2442,6 +2485,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 1,
                 raw_verbatim_json: r#"{"tool":"bash","cmd":"ANTHROPIC_API_KEY=[REDACTED:anthropic_key:4f9a10c2] cargo test cursor_wal","exit_code":0,"duration_ms":1920}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "9"),
@@ -2470,6 +2517,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"bash","cmd":"cargo test cursor_vacuum_recovery","exit_code":101,"duration_ms":1430}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "10"),
@@ -2486,6 +2537,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"type":"thinking","duration_ms":4100,"tokens":318}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "11"),
@@ -2511,6 +2566,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"edit","path":"crates/tapekeep-harnesses/src/cursor.rs","duration_ms":3200,"added":21,"removed":4}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "12"),
@@ -2539,6 +2598,10 @@ pub async fn seed_demo_archive(
                 }],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"edit","path":"crates/tapekeep-harnesses/tests/recovery_test.rs","duration_ms":2800,"added":58}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "13"),
@@ -2564,6 +2627,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"tool":"bash","cmd":"cargo test -p tapekeep-harnesses","exit_code":0,"duration_ms":3120,"passed":18}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
             EventRecord {
                 event_uid: derive_event_uid(&s1, "14"),
@@ -2587,6 +2654,10 @@ pub async fn seed_demo_archive(
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: r#"{"role":"assistant","duration_ms":4200,"status":"ok"}"#.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             },
         ],
     };
@@ -2647,6 +2718,10 @@ pub async fn seed_demo_archive(
             redaction_count: 1,
             raw_verbatim_json: r#"{"role":"user","text":"[REDACTED:anthropic_key:9f12a40b]"}"#
                 .into(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         }],
     };
 
@@ -2698,6 +2773,10 @@ pub async fn seed_demo_archive(
             files_touched: vec![],
             redaction_count: 0,
             raw_verbatim_json: r#"{"role":"assistant"}"#.into(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         }],
     };
 
@@ -2728,23 +2807,27 @@ mod tests {
     #[test]
     fn the_api_description_names_every_route() {
         let described = api_description(None);
-        let source = include_str!("lib.rs");
-        let start = source.find("fn routes()").unwrap();
-        let end = start + source[start..].find("\n}\n").unwrap();
         let mut seen = 0;
-        for route in source[start..end].split(".route(").skip(1) {
-            let path = route.split('"').nth(1).unwrap();
-            if !path.starts_with("/v1/") && path != "/mcp" {
-                continue;
-            }
-            seen += 1;
-            for method in ["get", "post"] {
-                let is_there = route.contains(&format!("{method}("));
-                let is_named = described["paths"][path][method]["summary"].is_string();
-                assert_eq!(is_there, is_named, "{method} {path}");
+        for source in [include_str!("lib.rs"), include_str!("observability.rs")] {
+            let start = source.find("fn routes()").unwrap();
+            let end = start + source[start..].find("\n}\n").unwrap();
+            for route in source[start..end].split(".route(").skip(1) {
+                let path = route.split('"').nth(1).unwrap();
+                if !path.starts_with("/v1/") && path != "/mcp" {
+                    continue;
+                }
+                seen += 1;
+                for method in ["get", "post", "patch", "delete"] {
+                    let is_there = route.contains(&format!("{method}("));
+                    let is_named = described["paths"][path][method]["summary"].is_string();
+                    assert_eq!(is_there, is_named, "{method} {path}");
+                }
             }
         }
-        assert!(seen > 10, "only {seen} routes found");
+        let paths = described["paths"].as_object().unwrap().keys();
+        let named = paths.filter(|p| p.starts_with("/v1/") || *p == "/mcp");
+        assert_eq!(named.count(), seen, "a path is described that is not there");
+        assert!(seen > 25, "only {seen} routes found");
     }
 
     #[tokio::test]

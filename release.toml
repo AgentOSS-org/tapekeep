@@ -21,7 +21,10 @@ linux_bins = ["tapekeep", "tapekeepd"]
 macos_bins = ["tapekeep", "tapekeepd"]
 windows_bins = ["tapekeep.exe", "tapekeepd.exe"]
 cargo_packages = ["tapekeep-cli", "tapekeep-server"]
-font_licenses = ["crates/tapekeep-server/assets/fonts/IBM-PLEX-OFL.txt"]
+font_licenses = [
+    "crates/tapekeep-server/assets/fonts/IBM-PLEX-OFL.txt",
+    "crates/tapekeep-cli/assets/OFL-MartianMono.txt",
+]
 demo_cmd = "tapekeep demo"
 
 [channels]

@@ -6,6 +6,24 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-31
+
+### Added
+
+- **Guided setup.** The installer now opens a short interactive setup (`tapekeep setup`) that finds your AI coding sessions, sets up a local archive or team server, starts recording in the background, and lets you connect AI coding tools via MCP. Run `tapekeep setup` again at any time to change settings.
+- **Signals, scores, evals, and read-only SQL.** Tapekeep automatically flags common agent issues (`retry-loop`, `cache-thrash`, `secret-in-prompt`, `scope-drift`, `latency-spike`), lets you score sessions and spans, compare eval runs from the CLI (`tapekeep eval`) or console, and query your archive with read-only SQL (`tapekeep sql` and MCP).
+- **Live observability views and tracing SDKs.** The web console streams new traces live, shows nested span waterfalls with time-to-first-token markers, and adds Signals, Evals & Datasets, and SQL & Dashboards views. Zero-dependency Python and TypeScript SDKs can send OpenTelemetry spans directly to Tapekeep.
+- **Server self-update.** Operators can check for and install signed updates directly with `tapekeepd update`.
+
+### Changed
+
+- **Faster signed install.** `install.sh` reuses connections and prefers `.tar.xz` archives when published, finishing verification and opening `tapekeep setup` in under 15 seconds on a 10 Mbit/s connection.
+- **Shorter help.** `tapekeep --help` now fits in an 18-line pane with everyday commands grouped under `Get Started` and `Manage` (run `tapekeep help --all` for every subcommand), and `tapekeepd --help` groups server commands onto one screen.
+
+### Fixed
+
+- Fixed a race where two concurrent `tapekeep up` runs could leave a second background watcher waiting on `watcher.lock` and taking over after `tapekeep down`.
+
 ## [1.0.8] - 2026-12-30
 
 ### Changed

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use tapekeep_harnesses::json_lines::{HasLog, JsonLines};
 use tapekeep_harnesses::{DiscoveryConfig, has_session_log};
 use tapekeep_redact::Redactor;
-use tapekeep_schema::{E_INTERNAL, E_USAGE, HarnessKind, derive_session_uid};
+use tapekeep_schema::{
+    E_INTERNAL, E_USAGE, EventKind, EventRecord, HarnessKind, derive_event_uid, derive_session_uid,
+};
 use tapekeep_spool::Queue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,7 +21,8 @@ use tokio::sync::Semaphore;
 use crate::json_import::{ImportReport, ImportTarget, import_lines};
 use crate::older_chats::OlderChats;
 use crate::onboarding::CliError;
-use crate::otlp_wire::{self, Chunks, Unreadable, gunzip};
+use crate::otlp_wire::{self, Chunks, GenAiSpan, Unreadable, gunzip};
+use crate::prices;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -289,9 +292,12 @@ fn respond(receiver: &OtlpReceiver, request: &Request) -> (u16, Vec<u8>) {
         Err(answer) => return answer,
     };
     let result = match document {
-        Some(document) => receiver
-            .store(&document)
-            .map(|outcome| (200, outcome.otlp(is_protobuf, rejected_name))),
+        Some(mut document) => {
+            otlp_wire::normalize_operations(&mut document);
+            receiver
+                .store(&document)
+                .map(|outcome| (200, outcome.otlp(is_protobuf, rejected_name)))
+        }
         None if body == b"{}" && path != "/v1/events" => return (200, b"{}".to_vec()),
         None => match receiver.store_lines(body) {
             Ok(Err(reason)) => return failed(400, &format!("nothing saved: {reason}")),
@@ -328,7 +334,7 @@ impl OtlpReceiver {
         if goes_elsewhere
             && memory.lines.is_waiting(Duration::ZERO)
             && let Err(e) =
-                self.store_what_locked(&mut memory, |lines| lines.add_waiting(Duration::ZERO))
+                self.store_what_locked(&mut memory, &[], |lines| lines.add_waiting(Duration::ZERO))
         {
             eprintln!("tapekeep: the last telemetry messages could not be stored: {e:#}");
         }
@@ -357,7 +363,20 @@ impl OtlpReceiver {
     }
 
     fn store(&self, document: &Value) -> Result<Outcome> {
-        self.store_what(|lines| lines.add_value(document, ""))
+        let spans = otlp_wire::gen_ai_spans(document);
+        let metadata = spans
+            .iter()
+            .filter_map(|s| s.metadata.as_ref())
+            .collect::<Vec<_>>();
+        let mut memory = locked(&self.memory);
+        self.store_what_locked(&mut memory, &spans, |lines| {
+            lines.add_value(document, "");
+            if !metadata.is_empty() {
+                lines.not_messages = lines.not_messages.saturating_sub(metadata.len());
+                let logs = json!({"resourceLogs":[{"scopeLogs":[{"logRecords":metadata}]}]});
+                lines.add_value(&logs, "");
+            }
+        })
     }
 
     pub fn store_the_rest(&self) {
@@ -369,19 +388,15 @@ impl OtlpReceiver {
     pub fn store_waiting(&self, age: Duration) -> Result<()> {
         let mut memory = locked(&self.memory);
         if memory.lines.is_waiting(age) {
-            self.store_what_locked(&mut memory, |lines| lines.add_waiting(age))?;
+            self.store_what_locked(&mut memory, &[], |lines| lines.add_waiting(age))?;
         }
         Ok(())
-    }
-
-    fn store_what(&self, add: impl FnOnce(&mut JsonLines)) -> Result<Outcome> {
-        let mut memory = locked(&self.memory);
-        self.store_what_locked(&mut memory, add)
     }
 
     fn store_what_locked(
         &self,
         memory: &mut Memory,
+        spans: &[GenAiSpan<'_>],
         add: impl FnOnce(&mut JsonLines),
     ) -> Result<Outcome> {
         let logged = Arc::clone(&memory.logged);
@@ -396,10 +411,11 @@ impl OtlpReceiver {
         let waiting = lines.otlp.waiting.clone();
         add(&mut lines);
         let (sessions, mut events) = lines.take();
+        let enriched = enrich(&mut events, spans);
         events.retain(|e| !memory.saved.contains(&e.event_uid));
         let ids: Vec<_> = events.iter().map(|e| e.event_uid.clone()).collect();
         let total = events.len();
-        let new = target.queue(sessions, events, &mut lines.otlp);
+        let new = enriched.and_then(|()| target.queue(sessions, events, &mut lines.otlp));
         memory.lines = std::mem::take(&mut lines.otlp);
         if new.is_err() {
             memory.lines.waiting = waiting;
@@ -477,6 +493,135 @@ impl OtlpReceiver {
             }
         })
     }
+}
+
+fn estimate(event: &EventRecord) -> Option<f64> {
+    let used = event.usage.as_ref()?;
+    let request = prices::Request {
+        at: event.occurred_at,
+        input: used.input_tokens,
+        output: used.output_tokens,
+        cache_read: used.cache_read_tokens,
+        write_unknown: used.cache_write_tokens,
+        ..prices::Request::default()
+    };
+    prices::cost_of(event.model.as_deref()?, &request)
+        .ok()
+        .map(|cost| cost.usd)
+}
+
+// The importer turns a single GenAI span into several deduplicated messages.
+// Charge exactly one event, preferring the identifiable usage record. A span
+// with no messages has the same stable ID as a usage row for that span, so a
+// parent can arrive in a later batch.
+fn span_uid(session: &str, trace: &str, id: &str) -> String {
+    derive_event_uid(session, &format!("gen-id:usage:{trace}:{id}:0"))
+}
+
+fn enrich(events: &mut [EventRecord], spans: &[GenAiSpan<'_>]) -> Result<()> {
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let mut by_id = HashMap::new();
+    let mut by_time = HashMap::new();
+    for (n, s) in spans.iter().enumerate() {
+        for prefix in ["usage", "failed"] {
+            by_id.insert(format!("{prefix}:{}:{}", s.trace, s.id), n);
+        }
+        let at = if s.kind == "tool" || s.metadata.is_some() {
+            s.start.or(s.end)
+        } else {
+            s.end.or(s.start)
+        };
+        if let Some(t) = at {
+            by_time
+                .entry((s.session, t))
+                .or_insert_with(Vec::new)
+                .push(n);
+        }
+    }
+    let mut selected = vec![None; spans.len()];
+    for (index, event) in events.iter().enumerate() {
+        let raw: Value = serde_json::from_str(&event.raw_verbatim_json)?;
+        if let Some(n) = raw["id"].as_str().and_then(|key| by_id.get(key)) {
+            if event.usage.is_some() || selected[*n].is_none() {
+                selected[*n] = Some(index);
+            }
+            continue;
+        }
+        let Some(time) = raw["timestamp"]
+            .as_str()
+            .and_then(|t| t.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(session) = raw["session_id"].as_str() else {
+            continue;
+        };
+        let Some(candidates) = by_time.get(&(session, time)) else {
+            continue;
+        };
+        for &n in candidates {
+            let span = &spans[n];
+            let matches = if let Some(note) = &span.metadata {
+                note["body"]["stringValue"] == event.text_body
+                    && event.role.as_deref() == Some("system")
+            } else if span.kind == "tool" {
+                event.event_kind == EventKind::ToolCall
+                    && event
+                        .tool_call
+                        .as_ref()
+                        .and_then(|call| call.call_id.as_deref())
+                        .is_none_or(|id| id == span.tool_id)
+            } else {
+                event.usage.is_none() && event.role.as_deref() == Some("assistant")
+            };
+            if matches && selected[n].is_none() {
+                selected[n] = Some(index);
+                break;
+            }
+        }
+    }
+    let mut ids = HashMap::new();
+    for (span, index) in spans.iter().zip(&selected) {
+        let Some(index) = index else { continue };
+        let event = &mut events[*index];
+        if span.metadata.is_some() {
+            event.event_kind = EventKind::Meta;
+            event.role = None;
+            event.event_uid = span_uid(&event.session_uid, span.trace, span.id);
+        }
+        ids.insert((span.trace, span.id), event.event_uid.clone());
+    }
+    for (span, index) in spans.iter().zip(selected) {
+        let Some(index) = index else { continue };
+        let event = &mut events[index];
+        event.parent_event_uid = span.parent.map(|parent| {
+            ids.get(&(span.trace, parent))
+                .cloned()
+                .unwrap_or_else(|| span_uid(&event.session_uid, span.trace, parent))
+        });
+        let metrics = json!({
+            "duration_ms":span.duration_ms(), "ttft_ms":span.ttft_ms,
+            "span_kind":span.kind, "cost_usd":span.cost.or_else(||estimate(event)),
+        });
+        // The v1 event type ignores additive fields, so also retain the
+        // measurements in the redacted raw record when reading a v1 spool.
+        let mut raw: Value = serde_json::from_str(&event.raw_verbatim_json)?;
+        raw["trace_id"] = span.trace.into();
+        raw["span_id"] = span.id.into();
+        raw["parent_span_id"] = span.parent.into();
+        let mut enriched = serde_json::to_value(&*event)?;
+        if let Value::Object(fields) = metrics {
+            for (key, value) in fields {
+                raw[&key] = value.clone();
+                enriched[key] = value;
+            }
+        }
+        enriched["raw_verbatim_json"] = raw.to_string().into();
+        *event = serde_json::from_value(enriched)?;
+    }
+    Ok(())
 }
 
 impl CaptureSettings {

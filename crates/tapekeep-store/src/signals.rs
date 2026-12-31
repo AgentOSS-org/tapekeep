@@ -1,0 +1,1249 @@
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::{DateTime, Utc};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tapekeep_schema::observability::{
+    MAX_DRY_RUN_SESSIONS, NewSignalRule, SIGNAL_SEVERITIES, SessionSignalBadge, SignalHit,
+    SignalHitNotice, SignalMode, SignalRule, SignalRulePatch, SignalRuleWithStats, SignalTestMatch,
+    SignalTestResult, TraceIngested,
+};
+use tapekeep_schema::{BatchEnvelope, ToolStatus, new_ulid, sha256_bytes};
+
+use crate::db::{Arg, Db, Row, args, caller_args, one_row};
+use crate::live::{LiveBody, LiveEvent, SessionOwner};
+use crate::observability::{
+    MAX_LISTED, SignalHitFilter, audit, bad_input, no_secrets_in, optional_text, short, team_of,
+};
+use crate::{CallerContext, FAILED_STATUSES_SQL, StoreError, is_failed, tool_status};
+
+const MAX_LOOPS_OF_A_SESSION: usize = 50;
+const MAX_PATHS_IN_A_HIT: usize = 20;
+const MAX_REGEX_CHARS: usize = 1000;
+const MAX_REGEX_BYTES: usize = 1 << 20;
+const DAYS: usize = 7;
+
+struct BuiltIn {
+    name: &'static str,
+    severity: &'static str,
+    description: &'static str,
+    rule_json: &'static str,
+}
+
+const BUILT_INS: [BuiltIn; 5] = [
+    BuiltIn {
+        name: "retry-loop",
+        severity: "high",
+        description: "A tool failed with the same error 3 or more times in a row.",
+        rule_json: r#"{"kind":"retry_loop","min_consecutive":3}"#,
+    },
+    BuiltIn {
+        name: "cache-thrash",
+        severity: "medium",
+        description: "A session read over 80,000 input tokens and less than 25% of them from the cache.",
+        rule_json: r#"{"kind":"cache_thrash","min_input_tokens":80000,"max_cache_ratio":0.25}"#,
+    },
+    BuiltIn {
+        name: "secret-in-prompt",
+        severity: "info",
+        description: "Secrets were found in a session and hidden before it was stored.",
+        rule_json: r#"{"kind":"secret_in_prompt","min_redactions":1}"#,
+    },
+    BuiltIn {
+        name: "scope-drift",
+        severity: "medium",
+        description: "A session touched files under a sensitive path.",
+        rule_json: r#"{"kind":"scope_drift","paths":"migrations/|auth/|security/"}"#,
+    },
+    BuiltIn {
+        name: "latency-spike",
+        severity: "medium",
+        description: "A step took over 60 seconds, or its first token over 5 seconds.",
+        rule_json: r#"{"kind":"latency_spike","max_ttft_ms":5000,"max_duration_ms":60000}"#,
+    },
+];
+
+const VALID_KINDS: &str = "retry_loop, cache_thrash, secret_in_prompt, scope_drift, latency_spike";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Check {
+    RetryLoop {
+        #[serde(default = "three")]
+        min_consecutive: usize,
+    },
+    CacheThrash {
+        #[serde(default = "eighty_thousand")]
+        min_input_tokens: i64,
+        #[serde(default = "a_quarter")]
+        max_cache_ratio: f64,
+    },
+    SecretInPrompt {
+        #[serde(default = "one")]
+        min_redactions: i64,
+    },
+    ScopeDrift {
+        paths: String,
+    },
+    LatencySpike {
+        #[serde(default)]
+        max_ttft_ms: Option<i64>,
+        #[serde(default)]
+        max_duration_ms: Option<i64>,
+    },
+}
+
+fn three() -> usize {
+    3
+}
+
+fn eighty_thousand() -> i64 {
+    80_000
+}
+
+fn a_quarter() -> f64 {
+    0.25
+}
+
+fn one() -> i64 {
+    1
+}
+
+fn path_pattern(pattern: &str) -> Result<Regex, StoreError> {
+    if pattern.is_empty() || pattern.chars().count() > MAX_REGEX_CHARS {
+        return Err(bad_input(format!(
+            "paths must be a regular expression of 1 to {MAX_REGEX_CHARS} characters"
+        )));
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_BYTES)
+        .build()
+        .map_err(|e| bad_input(format!("paths is not a valid regular expression: {e}")))
+}
+
+impl Check {
+    fn parse(rule: &Value) -> Result<Self, StoreError> {
+        let check: Self = serde_json::from_value(rule.clone()).map_err(|e| {
+            bad_input(format!(
+                "rule_json does not describe a check: {e}. Give it a \"kind\": {VALID_KINDS}"
+            ))
+        })?;
+        let is_ok = match &check {
+            Self::RetryLoop { min_consecutive } => (2..=1000).contains(min_consecutive),
+            Self::CacheThrash {
+                min_input_tokens,
+                max_cache_ratio,
+            } => *min_input_tokens >= 0 && (0.0..=1.0).contains(max_cache_ratio),
+            Self::SecretInPrompt { min_redactions } => *min_redactions >= 1,
+            Self::ScopeDrift { paths } => path_pattern(paths).map(|_| true)?,
+            Self::LatencySpike {
+                max_ttft_ms,
+                max_duration_ms,
+            } => {
+                let limits = [max_ttft_ms, max_duration_ms];
+                limits.iter().any(|l| l.is_some())
+                    && limits.iter().all(|l| l.is_none_or(|v| v >= 0))
+            }
+        };
+        if is_ok {
+            return Ok(check);
+        }
+        Err(bad_input(match check {
+            Self::RetryLoop { .. } => "min_consecutive must be from 2 to 1000",
+            Self::CacheThrash { .. } => {
+                "min_input_tokens must not be negative, and max_cache_ratio must be from 0 to 1"
+            }
+            Self::SecretInPrompt { .. } => "min_redactions must be 1 or more",
+            Self::ScopeDrift { .. } => "paths must be a regular expression",
+            Self::LatencySpike { .. } => {
+                "latency_spike needs max_ttft_ms, max_duration_ms, or both, and none may be negative"
+            }
+        }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Finding {
+    anchor: String,
+    event_uid: Option<String>,
+    reason: String,
+    detail: Value,
+    happened_at: String,
+}
+
+impl Finding {
+    fn of_session(reason: String, detail: Value, happened_at: String) -> Self {
+        Self {
+            anchor: String::new(),
+            event_uid: None,
+            reason,
+            detail,
+            happened_at,
+        }
+    }
+}
+
+// why: what one upload holds for one session, so that a rule only reads a session again when something can have changed
+#[derive(Debug, Default, Clone)]
+struct Touched {
+    has_calls: bool,
+    has_usage: bool,
+    has_redactions: bool,
+    paths: Vec<String>,
+    slowest_ms: i64,
+    slowest_ttft_ms: i64,
+}
+
+fn touched_by<'a>(
+    batch: &BatchEnvelope,
+    stored_sessions: &'a HashMap<&str, String>,
+) -> BTreeMap<&'a str, Touched> {
+    let mut touched: BTreeMap<&str, Touched> = BTreeMap::new();
+    for ev in &batch.events {
+        let Some(uid) = stored_sessions.get(ev.session_uid.as_str()) else {
+            continue;
+        };
+        let now = touched.entry(uid).or_default();
+        now.has_calls |= ev.tool_call.is_some();
+        now.has_usage |= ev.usage.is_some();
+        now.has_redactions |= ev.redaction_count > 0;
+        now.paths
+            .extend(ev.files_touched.iter().map(|f| f.path_rel.clone()));
+        let lasted = ev
+            .duration_ms
+            .or_else(|| ev.tool_call.as_ref().and_then(|tc| tc.duration_ms));
+        now.slowest_ms = now.slowest_ms.max(lasted.unwrap_or(0));
+        now.slowest_ttft_ms = now.slowest_ttft_ms.max(ev.ttft_ms.unwrap_or(0));
+    }
+    touched
+}
+
+impl Check {
+    fn can_have_changed(&self, now: &Touched) -> bool {
+        match self {
+            Self::RetryLoop { .. } => now.has_calls,
+            Self::CacheThrash { .. } => now.has_usage,
+            Self::SecretInPrompt { .. } => now.has_redactions,
+            Self::ScopeDrift { paths } => {
+                path_pattern(paths).is_ok_and(|p| now.paths.iter().any(|path| p.is_match(path)))
+            }
+            Self::LatencySpike {
+                max_ttft_ms,
+                max_duration_ms,
+            } => {
+                max_ttft_ms.is_some_and(|most| now.slowest_ttft_ms > most)
+                    || max_duration_ms.is_some_and(|most| now.slowest_ms > most)
+            }
+        }
+    }
+
+    async fn findings(&self, db: &dyn Db, session_uid: &str) -> Result<Vec<Finding>, StoreError> {
+        match self {
+            Self::RetryLoop { min_consecutive } => {
+                retry_loops(db, session_uid, *min_consecutive).await
+            }
+            Self::CacheThrash {
+                min_input_tokens,
+                max_cache_ratio,
+            } => cache_thrash(db, session_uid, *min_input_tokens, *max_cache_ratio).await,
+            Self::SecretInPrompt { min_redactions } => {
+                hidden_secrets(db, session_uid, *min_redactions).await
+            }
+            Self::ScopeDrift { paths } => scope_drift(db, session_uid, &path_pattern(paths)?).await,
+            Self::LatencySpike {
+                max_ttft_ms,
+                max_duration_ms,
+            } => latency_spike(db, session_uid, *max_ttft_ms, *max_duration_ms).await,
+        }
+    }
+}
+
+struct Attempt {
+    tool: String,
+    event_uid: String,
+    occurred_at: String,
+    has_outcome: bool,
+    failure: Option<(String, String)>,
+}
+
+struct Streak {
+    fingerprint: String,
+    summary: String,
+    attempts: Vec<(String, String)>,
+}
+
+async fn retry_loops(
+    db: &dyn Db,
+    session_uid: &str,
+    least: usize,
+) -> Result<Vec<Finding>, StoreError> {
+    let failed = one_row(
+        db,
+        &format!(
+            "SELECT COUNT(*) FROM tool_calls
+             WHERE session_uid = $1 AND status IN {FAILED_STATUSES_SQL}"
+        ),
+        &args![session_uid],
+    )
+    .await?
+    .map_or(0, |row| row.int(0));
+    if usize::try_from(failed).unwrap_or(0) < least {
+        return Ok(Vec::new());
+    }
+    let rows = db
+        .rows(
+            "SELECT tc.call_id, tc.tool_name, tc.status, tc.error_fingerprint, tc.error_summary,
+                    e.event_uid, e.occurred_at
+             FROM tool_calls tc JOIN events e ON e.event_uid = tc.event_uid
+             WHERE tc.session_uid = $1
+             ORDER BY e.seq_num, e.occurred_at, e.event_uid",
+            &args![session_uid],
+        )
+        .await?;
+    Ok(streaks(attempts(&rows), least))
+}
+
+// why: a call and its result are two rows, and only one of the two may say that the call failed
+fn attempts(rows: &[Row]) -> Vec<Attempt> {
+    let mut found: Vec<Attempt> = Vec::new();
+    let mut by_call: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        let status = tool_status(&row.text(2));
+        let has_outcome = status != ToolStatus::Unknown;
+        let summary = row.text(4);
+        let failure = is_failed(status).then(|| {
+            let fingerprint = row
+                .opt_text(3)
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| summary.clone());
+            (fingerprint, summary)
+        });
+        let call_id = row.opt_text(0).filter(|id| !id.is_empty());
+        if let Some(same) = call_id
+            .as_ref()
+            .and_then(|id| by_call.get(id))
+            .and_then(|&at| found.get_mut(at))
+        {
+            same.has_outcome |= has_outcome;
+            if same.failure.is_none() {
+                same.failure = failure;
+            }
+            continue;
+        }
+        if let Some(id) = call_id {
+            by_call.insert(id, found.len());
+        }
+        found.push(Attempt {
+            tool: row.text(1),
+            event_uid: row.text(5),
+            occurred_at: row.text(6),
+            has_outcome,
+            failure,
+        });
+    }
+    found.retain(|attempt| attempt.has_outcome);
+    found
+}
+
+fn streaks(attempts: Vec<Attempt>, least: usize) -> Vec<Finding> {
+    let mut found = Vec::new();
+    let mut open: BTreeMap<String, Streak> = BTreeMap::new();
+    let mut end = |tool: &str, streak: Streak| {
+        let count = streak.attempts.len();
+        let (Some((first, _)), Some((_, reached_at))) =
+            (streak.attempts.first(), streak.attempts.get(least - 1))
+        else {
+            return;
+        };
+        let what = match short(streak.summary.lines().next().unwrap_or(""), 160) {
+            summary if summary.is_empty() => String::new(),
+            summary => format!(": {summary}"),
+        };
+        found.push(Finding {
+            anchor: first.clone(),
+            event_uid: Some(first.clone()),
+            reason: format!("{tool} failed {count} times in a row with the same error{what}"),
+            detail: json!({
+                "tool_name": tool,
+                "consecutive_errors": count,
+                "error_fingerprint": short(&streak.fingerprint, 200),
+                "last_event_uid": streak.attempts.last().map(|(uid, _)| uid),
+            }),
+            happened_at: reached_at.clone(),
+        });
+    };
+    for attempt in attempts {
+        let Some((fingerprint, summary)) = attempt.failure else {
+            if let Some(streak) = open.remove(&attempt.tool) {
+                end(&attempt.tool, streak);
+            }
+            continue;
+        };
+        let this = (attempt.event_uid, attempt.occurred_at);
+        match open.get_mut(&attempt.tool) {
+            Some(streak) if streak.fingerprint == fingerprint => streak.attempts.push(this),
+            _ => {
+                let new = Streak {
+                    fingerprint,
+                    summary,
+                    attempts: vec![this],
+                };
+                if let Some(streak) = open.insert(attempt.tool.clone(), new) {
+                    end(&attempt.tool, streak);
+                }
+            }
+        }
+    }
+    for (tool, streak) in open {
+        end(&tool, streak);
+    }
+    found.truncate(MAX_LOOPS_OF_A_SESSION);
+    found
+}
+
+#[allow(clippy::cast_precision_loss)]
+async fn cache_thrash(
+    db: &dyn Db,
+    session_uid: &str,
+    least_tokens: i64,
+    most_cached: f64,
+) -> Result<Vec<Finding>, StoreError> {
+    let sql = "SELECT input_tokens, cache_read_tokens, ended_at FROM sessions
+               WHERE session_uid = $1";
+    let Some(row) = one_row(db, sql, &args![session_uid]).await? else {
+        return Ok(Vec::new());
+    };
+    let (fresh, cached) = (row.int(0).max(0), row.int(1).max(0));
+    let total = fresh.saturating_add(cached);
+    if total <= least_tokens || total == 0 {
+        return Ok(Vec::new());
+    }
+    let ratio = cached as f64 / total as f64;
+    if ratio >= most_cached {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Finding::of_session(
+        format!(
+            "{total} input tokens, and only {:.1}% of them came from the cache",
+            ratio * 100.0
+        ),
+        json!({
+            "input_tokens": fresh,
+            "cache_read_tokens": cached,
+            "cache_hit_ratio": (ratio * 10_000.0).round() / 10_000.0,
+        }),
+        row.text(2),
+    )])
+}
+
+async fn hidden_secrets(
+    db: &dyn Db,
+    session_uid: &str,
+    least: i64,
+) -> Result<Vec<Finding>, StoreError> {
+    let sql = "SELECT CAST(COALESCE(SUM(redaction_count), 0) AS BIGINT), COUNT(*), MIN(occurred_at)
+               FROM events WHERE session_uid = $1 AND redaction_count > 0";
+    let Some(row) = one_row(db, sql, &args![session_uid]).await? else {
+        return Ok(Vec::new());
+    };
+    let (hidden, entries) = (row.int(0), row.int(1));
+    if hidden < least {
+        return Ok(Vec::new());
+    }
+    let (secrets, places) = (plural(hidden, "secret"), plural(entries, "entry"));
+    Ok(vec![Finding::of_session(
+        format!("{secrets} hidden in {places}"),
+        json!({ "redaction_count": hidden, "events": entries }),
+        row.text(2),
+    )])
+}
+
+fn plural(count: i64, one: &str) -> String {
+    match (count, one.strip_suffix('y')) {
+        (1, _) => format!("1 {one}"),
+        (_, Some(stem)) => format!("{count} {stem}ies"),
+        (_, None) => format!("{count} {one}s"),
+    }
+}
+
+async fn scope_drift(
+    db: &dyn Db,
+    session_uid: &str,
+    pattern: &Regex,
+) -> Result<Vec<Finding>, StoreError> {
+    let rows = db
+        .rows(
+            "SELECT path_rel, MIN(occurred_at) FROM files_touched
+             WHERE session_uid = $1 GROUP BY path_rel ORDER BY path_rel",
+            &args![session_uid],
+        )
+        .await?;
+    let matching: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| (row.text(0), row.text(1)))
+        .filter(|(path, _)| pattern.is_match(path))
+        .collect();
+    let Some(first_at) = matching.iter().map(|(_, at)| at).min() else {
+        return Ok(Vec::new());
+    };
+    let paths: Vec<String> = matching
+        .iter()
+        .take(MAX_PATHS_IN_A_HIT)
+        .map(|(path, _)| short(path, 300))
+        .collect();
+    let count = matching.len();
+    let named = paths.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let more = match count.saturating_sub(3) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Ok(vec![Finding::of_session(
+        format!("Touched {named}{more}"),
+        json!({ "paths": paths, "count": count }),
+        first_at.clone(),
+    )])
+}
+
+async fn latency_spike(
+    db: &dyn Db,
+    session_uid: &str,
+    most_ttft: Option<i64>,
+    most_duration: Option<i64>,
+) -> Result<Vec<Finding>, StoreError> {
+    let rows = db
+        .rows(
+            "SELECT e.event_uid, e.occurred_at, e.ttft_ms, COALESCE(e.duration_ms, tc.duration_ms),
+                    tc.tool_name
+             FROM events e LEFT JOIN tool_calls tc ON tc.event_uid = e.event_uid
+             WHERE e.session_uid = $1
+               AND (e.ttft_ms > $2 OR COALESCE(e.duration_ms, tc.duration_ms) > $3)
+             ORDER BY e.event_uid",
+            &args![
+                session_uid,
+                most_ttft.unwrap_or(i64::MAX),
+                most_duration.unwrap_or(i64::MAX),
+            ],
+        )
+        .await?;
+    let over = |value: Option<i64>, most: Option<i64>| value.zip(most).filter(|(v, m)| v > m);
+    let slowness = |row: &Row| {
+        let ttft = over(row.opt_int(2), most_ttft).map(|(v, m)| v - m);
+        let lasted = over(row.opt_int(3), most_duration).map(|(v, m)| v - m);
+        ttft.max(lasted)
+    };
+    let Some(worst) = rows.iter().max_by_key(|row| slowness(row)) else {
+        return Ok(Vec::new());
+    };
+    let (ttft, lasted) = (worst.opt_int(2), worst.opt_int(3));
+    let tool = worst.opt_text(4);
+    let step = tool.as_deref().unwrap_or("A step");
+    let mut said = Vec::new();
+    if let Some((ms, _)) = over(lasted, most_duration) {
+        said.push(format!("{step} took {}", seconds(ms)));
+    }
+    if let Some((ms, _)) = over(ttft, most_ttft) {
+        said.push(format!("the first token took {}", seconds(ms)));
+    }
+    let mut reason = said.join(", and ");
+    if let Some(first) = reason.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    if rows.len() > 1 {
+        reason.push_str(&format!(" ({} slow steps in all)", rows.len()));
+    }
+    let event_uid = worst.text(0);
+    Ok(vec![Finding {
+        anchor: String::new(),
+        reason,
+        detail: json!({
+            "duration_ms": lasted,
+            "ttft_ms": ttft,
+            "tool_name": tool,
+            "slow_events": rows.len(),
+        }),
+        happened_at: worst.text(1),
+        event_uid: Some(event_uid),
+    }])
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn seconds(ms: i64) -> String {
+    format!("{:.1} s", ms as f64 / 1000.0)
+}
+
+struct StoredRule {
+    rule: SignalRule,
+    is_builtin: bool,
+}
+
+const RULE_COLUMNS: &str = "r.signal_id, r.name, r.description, r.mode, r.rule_json, r.severity,
+    r.enabled, r.webhook_url, r.created_at, r.updated_at, r.is_builtin";
+
+fn rule_from_row(row: &Row) -> StoredRule {
+    StoredRule {
+        rule: SignalRule {
+            signal_id: row.text(0),
+            name: row.text(1),
+            description: row.text(2),
+            mode: SignalMode::parse_str(&row.text(3)).unwrap_or_default(),
+            rule_json: serde_json::from_str(&row.text(4)).unwrap_or(Value::Null),
+            severity: row.text(5),
+            enabled: row.flag(6),
+            webhook_url: row.opt_text(7),
+            created_at: row.text(8),
+            updated_at: row.text(9),
+        },
+        is_builtin: row.flag(10),
+    }
+}
+
+fn builtin_id(team_id: &str, name: &str) -> String {
+    let digest = sha256_bytes(format!("{team_id}\0{name}").as_bytes());
+    let hex: String = digest[..13].iter().map(|b| format!("{b:02x}")).collect();
+    format!("sig_{hex}")
+}
+
+// why: every team gets rules of its own, so an admin who changes one changes nothing for another team
+pub(crate) async fn seed_built_ins(db: &dyn Db, only_team: Option<&str>) -> Result<(), StoreError> {
+    let teams = match only_team {
+        Some(team) => vec![team.to_string()],
+        None => {
+            let sql = "SELECT t.team_id FROM teams t
+                       WHERE (SELECT COUNT(*) FROM signal_rules r
+                              WHERE r.team_id = t.team_id AND r.is_builtin) < $1";
+            let all = i64::try_from(BUILT_INS.len()).unwrap_or(i64::MAX);
+            let rows = db.rows(sql, &args![all]).await?;
+            rows.iter().map(|row| row.text(0)).collect()
+        }
+    };
+    let now = Utc::now().to_rfc3339();
+    for team in &teams {
+        for rule in &BUILT_INS {
+            db.run(
+                "INSERT INTO signal_rules
+                 (signal_id, team_id, name, description, mode, rule_json, severity, enabled,
+                  is_builtin, webhook_url, created_at, updated_at)
+                 VALUES ($1,$2,$3,$4,'deterministic',$5,$6,$7,$7,NULL,$8,$8)
+                 ON CONFLICT DO NOTHING",
+                &args![
+                    builtin_id(team, rule.name),
+                    team,
+                    rule.name,
+                    rule.description,
+                    rule.rule_json,
+                    rule.severity,
+                    true,
+                    &now,
+                ],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+// why: runs in the transaction of the upload, so a session is never stored without its hits
+pub(crate) async fn after_upload(
+    db: &dyn Db,
+    team_id: &str,
+    batch: &BatchEnvelope,
+    stored_sessions: &HashMap<&str, String>,
+    is_watched: bool,
+) -> Result<Vec<LiveEvent>, StoreError> {
+    let touched = touched_by(batch, stored_sessions);
+    let rows = db
+        .rows(
+            &format!(
+                "SELECT {RULE_COLUMNS} FROM signal_rules r
+                 WHERE r.team_id = $1 AND r.enabled AND r.mode = 'deterministic'
+                 ORDER BY r.signal_id"
+            ),
+            &args![team_id],
+        )
+        .await?;
+    let rules: Vec<(SignalRule, Check)> = rows
+        .iter()
+        .map(|row| rule_from_row(row).rule)
+        .filter_map(|rule| {
+            Check::parse(&rule.rule_json)
+                .ok()
+                .map(|check| (rule, check))
+        })
+        .collect();
+    let mut notices = Vec::new();
+    for (&session_uid, now) in &touched {
+        let mut hits = Vec::new();
+        for (rule, check) in &rules {
+            if check.can_have_changed(now) {
+                let found = check.findings(db, session_uid).await?;
+                hits.extend(settle(db, team_id, session_uid, rule, found).await?);
+            }
+        }
+        if is_watched {
+            notices.extend(what_happened(db, session_uid, hits).await?);
+        }
+    }
+    Ok(notices)
+}
+
+// why: entries can arrive in any order and any number of times, and the stored hits must come out the same
+async fn settle(
+    db: &dyn Db,
+    team_id: &str,
+    session_uid: &str,
+    rule: &SignalRule,
+    found: Vec<Finding>,
+) -> Result<Vec<SignalHitNotice>, StoreError> {
+    let stored = db
+        .rows(
+            "SELECT hit_uid, anchor, event_uid, reason, detail_json FROM signal_hits
+             WHERE signal_id = $1 AND session_uid = $2",
+            &args![&rule.signal_id, session_uid],
+        )
+        .await?;
+    let mut stored: HashMap<String, Row> =
+        stored.into_iter().map(|row| (row.text(1), row)).collect();
+    let now = Utc::now();
+    let mut new = Vec::new();
+    for finding in found {
+        let detail = finding.detail.to_string();
+        if let Some(old) = stored.remove(&finding.anchor) {
+            let is_same = old.opt_text(2) == finding.event_uid
+                && old.text(3) == finding.reason
+                && old.text(4) == detail;
+            if !is_same {
+                db.run(
+                    "UPDATE signal_hits SET event_uid = $2, reason = $3, detail_json = $4
+                     WHERE hit_uid = $1",
+                    &args![old.text(0), &finding.event_uid, &finding.reason, detail],
+                )
+                .await?;
+            }
+            continue;
+        }
+        let hit = SignalHitNotice {
+            hit_uid: format!("hit_{}", new_ulid()),
+            signal_id: rule.signal_id.clone(),
+            signal_name: rule.name.clone(),
+            severity: rule.severity.clone(),
+            session_uid: session_uid.to_string(),
+            reason: finding.reason,
+            created_at: not_later_than(&finding.happened_at, now),
+        };
+        let written = db
+            .run(
+                "INSERT INTO signal_hits
+                 (hit_uid, signal_id, session_uid, team_id, anchor, event_uid, reason,
+                  detail_json, created_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING",
+                &args![
+                    &hit.hit_uid,
+                    &hit.signal_id,
+                    session_uid,
+                    team_id,
+                    &finding.anchor,
+                    &finding.event_uid,
+                    &hit.reason,
+                    detail,
+                    &hit.created_at,
+                ],
+            )
+            .await?;
+        if written > 0 {
+            new.push(hit);
+        }
+    }
+    for gone in stored.values() {
+        db.run(
+            "DELETE FROM signal_hits WHERE hit_uid = $1",
+            &args![gone.text(0)],
+        )
+        .await?;
+    }
+    Ok(new)
+}
+
+// why: a hit carries the time at which it happened, so a first import of old sessions does not look like a bad day today
+fn not_later_than(happened_at: &str, now: DateTime<Utc>) -> String {
+    DateTime::parse_from_rfc3339(happened_at)
+        .map_or(now, |at| at.with_timezone(&Utc).min(now))
+        .to_rfc3339()
+}
+
+async fn what_happened(
+    db: &dyn Db,
+    session_uid: &str,
+    hits: Vec<SignalHitNotice>,
+) -> Result<Vec<LiveEvent>, StoreError> {
+    let sql = "SELECT team_id, actor_handle, visibility, repo_slug, title, harness, error_count,
+                      started_at
+               FROM sessions WHERE session_uid = $1";
+    let args = args![session_uid];
+    let Some(row) = one_row(db, sql, &args).await? else {
+        return Ok(Vec::new());
+    };
+    let owner = SessionOwner::from_row(&row, 0);
+    let signals = badges(db, "= $1", &args)
+        .await?
+        .remove(session_uid)
+        .unwrap_or_default();
+    let ingested = LiveBody::TraceIngested(TraceIngested {
+        session_uid: session_uid.to_string(),
+        title: row.text(4),
+        harness: row.text(5),
+        repo_slug: owner.repo_slug.clone(),
+        error_count: row.int(6),
+        started_at: row.text(7),
+        signals,
+    });
+    Ok(std::iter::once(ingested)
+        .chain(hits.into_iter().map(LiveBody::SignalHit))
+        .map(|body| LiveEvent {
+            owner: owner.clone(),
+            body,
+        })
+        .collect())
+}
+
+pub(crate) async fn badges(
+    db: &dyn Db,
+    of_sessions: &str,
+    args: &[Arg],
+) -> Result<HashMap<String, Vec<SessionSignalBadge>>, StoreError> {
+    let rows = db
+        .rows(
+            &format!(
+                "SELECT h.session_uid, r.signal_id, r.name, r.severity, COUNT(*)
+                 FROM signal_hits h JOIN signal_rules r ON r.signal_id = h.signal_id
+                 WHERE h.session_uid {of_sessions}
+                 GROUP BY h.session_uid, r.signal_id, r.name, r.severity
+                 ORDER BY CASE r.severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+                          r.name"
+            ),
+            args,
+        )
+        .await?;
+    let mut found: HashMap<String, Vec<SessionSignalBadge>> = HashMap::new();
+    for row in rows {
+        found
+            .entry(row.text(0))
+            .or_default()
+            .push(SessionSignalBadge {
+                signal_id: row.text(1),
+                name: row.text(2),
+                severity: row.text(3),
+                count: row.int(4),
+            });
+    }
+    Ok(found)
+}
+
+fn may_manage(caller: &CallerContext) -> bool {
+    caller.role.can_manage_box() && caller.allowed_repos.is_none()
+}
+
+fn only_managers(caller: &CallerContext) -> Result<(), StoreError> {
+    if may_manage(caller) {
+        return Ok(());
+    }
+    Err(StoreError::Forbidden(
+        "only an owner or an admin can change signal rules, and not with a token limited to some repositories".into(),
+    ))
+}
+
+pub(crate) async fn list(
+    db: &dyn Db,
+    caller: &CallerContext,
+    only: Option<&str>,
+) -> Result<Vec<SignalRuleWithStats>, StoreError> {
+    let who = db.who();
+    let mut args = caller_args(caller).to_vec();
+    let now = Utc::now();
+    args.push(
+        (now - chrono::Duration::days(DAYS as i64))
+            .to_rfc3339()
+            .into(),
+    );
+    args.push(only.into());
+    let by_time = who.by_bytes;
+    let hits = db
+        .rows(
+            &format!(
+                "SELECT h.signal_id, h.created_at FROM signal_hits h
+                 JOIN sessions s ON s.session_uid = h.session_uid
+                 WHERE h.team_id {} AND h.created_at {by_time} > $5 AND {}
+                   AND (CAST($6 AS TEXT) IS NULL OR h.signal_id = $6)",
+                who.in_teams,
+                who.session("s")
+            ),
+            &args,
+        )
+        .await?;
+    let mut per_day: HashMap<String, [i64; DAYS]> = HashMap::new();
+    for hit in &hits {
+        let Ok(at) = DateTime::parse_from_rfc3339(&hit.text(1)) else {
+            continue;
+        };
+        let days_ago = usize::try_from((now - at.with_timezone(&Utc)).num_days()).unwrap_or(0);
+        if let Some(day) = per_day
+            .entry(hit.text(0))
+            .or_default()
+            .iter_mut()
+            .rev()
+            .nth(days_ago)
+        {
+            *day += 1;
+        }
+    }
+    let rows = db
+        .rows(
+            &format!(
+                "SELECT {RULE_COLUMNS} FROM signal_rules r
+                 WHERE r.team_id {} AND (CAST($2 AS TEXT) IS NULL OR r.signal_id = $2)
+                 ORDER BY r.is_builtin DESC, r.created_at {by_time}, r.name",
+                who.in_teams
+            ),
+            &args![caller.team_ids.clone(), only],
+        )
+        .await?;
+    let shows_webhooks = may_manage(caller);
+    let mut rules: Vec<(bool, SignalRuleWithStats)> = rows
+        .iter()
+        .map(|row| {
+            let StoredRule {
+                mut rule,
+                is_builtin,
+            } = rule_from_row(row);
+            // why: whoever knows the address of a webhook can post to it
+            if !shows_webhooks {
+                rule.webhook_url = None;
+            }
+            let daily = per_day.get(&rule.signal_id).copied().unwrap_or_default();
+            let stats = SignalRuleWithStats {
+                rule,
+                hits_24h: daily[DAYS - 1],
+                hits_7d: daily.iter().sum(),
+                daily_7d: daily.to_vec(),
+            };
+            (is_builtin, stats)
+        })
+        .collect();
+    let place = |name: &str| BUILT_INS.iter().position(|b| b.name == name);
+    rules.sort_by_key(|(is_builtin, r)| {
+        (
+            !is_builtin,
+            is_builtin.then(|| place(&r.rule.name)).flatten(),
+        )
+    });
+    Ok(rules.into_iter().map(|(_, rule)| rule).collect())
+}
+
+async fn find(
+    db: &dyn Db,
+    caller: &CallerContext,
+    id_or_name: &str,
+) -> Result<StoredRule, StoreError> {
+    let sql = format!(
+        "SELECT {RULE_COLUMNS} FROM signal_rules r
+         WHERE r.team_id {} AND (r.signal_id = $2 OR r.name = $2)",
+        db.who().in_teams
+    );
+    one_row(db, &sql, &args![caller.team_ids.clone(), id_or_name])
+        .await?
+        .map(|row| rule_from_row(&row))
+        .ok_or_else(|| StoreError::NotFound(format!("signal rule '{id_or_name}'")))
+}
+
+async fn one_with_stats(
+    db: &dyn Db,
+    caller: &CallerContext,
+    signal_id: &str,
+) -> Result<SignalRuleWithStats, StoreError> {
+    list(db, caller, Some(signal_id))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| StoreError::NotFound(format!("signal rule '{signal_id}'")))
+}
+
+fn rule_name(name: &str) -> Result<String, StoreError> {
+    let name = name.trim();
+    let is_ok = (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric());
+    if is_ok {
+        return Ok(name.to_string());
+    }
+    Err(bad_input(
+        "name must have 1 to 64 lowercase letters, digits, dashes or dots, like slow-tests",
+    ))
+}
+
+fn severity(told: Option<&str>) -> Result<&'static str, StoreError> {
+    let told = told.unwrap_or("medium");
+    SIGNAL_SEVERITIES
+        .into_iter()
+        .find(|s| *s == told)
+        .ok_or_else(|| bad_input("severity must be high, medium or info"))
+}
+
+fn webhook(url: Option<String>) -> Result<Option<String>, StoreError> {
+    let url = optional_text("webhook_url", url, 2000)?;
+    match &url {
+        Some(u) if !u.starts_with("https://") && !u.starts_with("http://") => {
+            Err(bad_input("webhook_url must start with https:// or http://"))
+        }
+        _ => Ok(url),
+    }
+}
+
+fn rule_text(mode: SignalMode, rule: &Value) -> Result<String, StoreError> {
+    let text = match mode {
+        SignalMode::Deterministic => serde_json::to_string(&Check::parse(rule)?),
+        SignalMode::Llm if rule.is_object() => serde_json::to_string(rule),
+        SignalMode::Llm => {
+            return Err(bad_input(
+                "rule_json of an llm rule must be an object, like {\"prompt\": \"...\"}",
+            ));
+        }
+    }
+    .map_err(|e| bad_input(e.to_string()))?;
+    if text.len() > 20_000 {
+        return Err(bad_input("rule_json may have at most 20000 bytes"));
+    }
+    no_secrets_in([text.as_str()])?;
+    Ok(text)
+}
+
+const LLM_STAYS_OFF: &str =
+    "llm rules are stored but no part of Tapekeep runs them yet, so they stay disabled";
+
+pub(crate) async fn create(
+    db: &dyn Db,
+    caller: &CallerContext,
+    new: NewSignalRule,
+) -> Result<SignalRuleWithStats, StoreError> {
+    only_managers(caller)?;
+    let team = team_of(caller)?;
+    let name = rule_name(&new.name)?;
+    let rule_json = rule_text(new.mode, &new.rule_json)?;
+    let is_enabled = new.mode == SignalMode::Deterministic && new.enabled.unwrap_or(true);
+    let description =
+        optional_text("description", Some(new.description), 1000)?.unwrap_or_default();
+    no_secrets_in([description.as_str()])?;
+    let signal_id = format!("sig_{}", new_ulid());
+    let now = Utc::now().to_rfc3339();
+    let written = db
+        .run(
+            "INSERT INTO signal_rules
+             (signal_id, team_id, name, description, mode, rule_json, severity, enabled,
+              is_builtin, webhook_url, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11) ON CONFLICT DO NOTHING",
+            &args![
+                &signal_id,
+                team,
+                &name,
+                description,
+                new.mode.as_str(),
+                &rule_json,
+                severity(new.severity.as_deref())?,
+                is_enabled,
+                false,
+                webhook(new.webhook_url)?,
+                now,
+            ],
+        )
+        .await?;
+    if written == 0 {
+        return Err(StoreError::Conflict(format!(
+            "a signal rule named '{name}' already exists"
+        )));
+    }
+    audit(
+        db,
+        caller,
+        "signal.create",
+        ("signal", &signal_id),
+        &json!({ "name": name, "mode": new.mode, "rule_json": rule_json }),
+    )
+    .await?;
+    one_with_stats(db, caller, &signal_id).await
+}
+
+pub(crate) async fn update(
+    db: &dyn Db,
+    caller: &CallerContext,
+    id_or_name: &str,
+    patch: SignalRulePatch,
+) -> Result<SignalRuleWithStats, StoreError> {
+    only_managers(caller)?;
+    let old = find(db, caller, id_or_name).await?.rule;
+    if patch == SignalRulePatch::default() {
+        return Err(bad_input(
+            "nothing to change: send enabled, description, severity, rule_json or webhook_url",
+        ));
+    }
+    if old.mode == SignalMode::Llm && patch.enabled == Some(true) {
+        return Err(bad_input(LLM_STAYS_OFF));
+    }
+    let rule_json = match &patch.rule_json {
+        Some(rule) => rule_text(old.mode, rule)?,
+        None => old.rule_json.to_string(),
+    };
+    let description = match patch.description {
+        Some(text) => optional_text("description", Some(text), 1000)?.unwrap_or_default(),
+        None => old.description,
+    };
+    no_secrets_in([description.as_str()])?;
+    let new_severity = severity(Some(patch.severity.as_deref().unwrap_or(&old.severity)))?;
+    let is_enabled = patch.enabled.unwrap_or(old.enabled);
+    let changes_webhook = patch.webhook_url.is_some();
+    let webhook_url = match patch.webhook_url {
+        Some(url) => webhook(url)?,
+        None => old.webhook_url,
+    };
+    db.run(
+        "UPDATE signal_rules SET enabled = $2, description = $3, severity = $4, rule_json = $5,
+                webhook_url = $6, updated_at = $7
+         WHERE signal_id = $1",
+        &args![
+            &old.signal_id,
+            is_enabled,
+            description,
+            new_severity,
+            &rule_json,
+            webhook_url,
+            Utc::now().to_rfc3339(),
+        ],
+    )
+    .await?;
+    audit(
+        db,
+        caller,
+        "signal.update",
+        ("signal", &old.signal_id),
+        &json!({
+            "name": old.name,
+            "enabled": is_enabled,
+            "severity": new_severity,
+            "rule_json": rule_json,
+            "webhook_changed": changes_webhook,
+        }),
+    )
+    .await?;
+    one_with_stats(db, caller, &old.signal_id).await
+}
+
+pub(crate) async fn delete(
+    db: &dyn Db,
+    caller: &CallerContext,
+    id_or_name: &str,
+) -> Result<String, StoreError> {
+    only_managers(caller)?;
+    let old = find(db, caller, id_or_name).await?;
+    let (id, name) = (old.rule.signal_id, old.rule.name);
+    if old.is_builtin {
+        return Err(StoreError::Conflict(format!(
+            "'{name}' is built in and cannot be deleted. Disable it instead"
+        )));
+    }
+    let hits = db
+        .run("DELETE FROM signal_hits WHERE signal_id = $1", &args![&id])
+        .await?;
+    db.run("DELETE FROM signal_rules WHERE signal_id = $1", &args![&id])
+        .await?;
+    audit(
+        db,
+        caller,
+        "signal.delete",
+        ("signal", &id),
+        &json!({ "name": name, "hits_deleted": hits }),
+    )
+    .await?;
+    Ok(id)
+}
+
+pub(crate) async fn hits(
+    db: &dyn Db,
+    caller: &CallerContext,
+    filter: &SignalHitFilter,
+) -> Result<Vec<SignalHit>, StoreError> {
+    let who = db.who();
+    let by_time = who.by_bytes;
+    let sql = format!(
+        "SELECT h.hit_uid, h.signal_id, r.name, r.severity, h.session_uid, h.event_uid, h.reason,
+                h.detail_json, h.created_at
+         FROM signal_hits h
+         JOIN signal_rules r ON r.signal_id = h.signal_id
+         JOIN sessions s ON s.session_uid = h.session_uid
+         WHERE h.team_id {} AND {}
+           AND (CAST($5 AS TEXT) IS NULL OR r.name = $5 OR r.signal_id = $5)
+           AND (CAST($6 AS TEXT) IS NULL OR h.session_uid = $6)
+         ORDER BY h.created_at {by_time} DESC, h.hit_uid DESC
+         LIMIT $7",
+        who.in_teams,
+        who.session("s")
+    );
+    let mut args = caller_args(caller).to_vec();
+    args.push((&filter.signal).into());
+    args.push((&filter.session_uid).into());
+    args.push(i64::from(filter.limit.clamp(1, MAX_LISTED)).into());
+    let rows = db.rows(&sql, &args).await?;
+    Ok(rows
+        .iter()
+        .map(|row| SignalHit {
+            hit_uid: row.text(0),
+            signal_id: row.text(1),
+            signal_name: row.text(2),
+            severity: row.text(3),
+            session_uid: row.text(4),
+            event_uid: row.opt_text(5),
+            reason: row.text(6),
+            detail_json: serde_json::from_str(&row.text(7)).unwrap_or(Value::Null),
+            created_at: row.text(8),
+        })
+        .collect())
+}
+
+pub(crate) async fn dry_run(
+    db: &dyn Db,
+    caller: &CallerContext,
+    id_or_name: &str,
+) -> Result<SignalTestResult, StoreError> {
+    let rule = find(db, caller, id_or_name).await?.rule;
+    if rule.mode == SignalMode::Llm {
+        return Err(bad_input(LLM_STAYS_OFF));
+    }
+    let check = Check::parse(&rule.rule_json)?;
+    let who = db.who();
+    let sql = format!(
+        "SELECT s.session_uid, s.title FROM sessions s WHERE {}
+         ORDER BY s.started_at {} DESC, s.session_uid DESC LIMIT $5",
+        who.session("s"),
+        who.by_bytes
+    );
+    let mut args = caller_args(caller).to_vec();
+    args.push(i64::from(MAX_DRY_RUN_SESSIONS).into());
+    let recent = db.rows(&sql, &args).await?;
+    let mut matches = Vec::new();
+    for ses in &recent {
+        let found = check.findings(db, &ses.text(0)).await?;
+        if let Some(first) = found.first() {
+            matches.push(SignalTestMatch {
+                session_uid: ses.text(0),
+                title: ses.text(1),
+                reason: first.reason.clone(),
+            });
+        }
+    }
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    Ok(SignalTestResult {
+        signal_id: rule.signal_id,
+        sessions_scanned: count(recent.len()),
+        matched_count: count(matches.len()),
+        matches,
+    })
+}

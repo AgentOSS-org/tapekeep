@@ -11,9 +11,12 @@ mod own_server {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use tapekeep_schema::own_server::{ServerFile, lock};
+    use tapekeep_server::seed_demo_archive;
+    use tapekeep_store::{ArchiveStore, SqliteStore};
 
     fn tapekeepd(db: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tapekeepd"));
@@ -96,6 +99,28 @@ mod own_server {
         assert!(next.is_proven_by(&given, "abc") && !file.is_proven_by(&given, "abc"));
         end(child.unwrap(), "-TERM");
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn an_open_live_stream_does_not_keep_the_server_from_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("archive.db");
+        let store: Arc<dyn ArchiveStore> = Arc::new(SqliteStore::open(&db).unwrap());
+        let demo_pw = format!("demo-{}", tapekeep_schema::new_ulid());
+        let token = seed_demo_archive(&store, "demo", &demo_pw).await.unwrap();
+        drop(store);
+        let (port, _held) = super::ports::reserve();
+        let listen = format!("127.0.0.1:{port}");
+        let (mut server, _) = serve(&db, &listen);
+        let open = reqwest::Client::new().get(format!("http://{listen}/v1/stream"));
+        let mut stream = open.bearer_auth(token).send().await.unwrap();
+        assert_eq!(stream.status(), 200);
+        assert!(stream.chunk().await.unwrap().is_some());
+        let pid = server.id().to_string();
+        Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        let stopped = tokio::task::spawn_blocking(move || wait_for(|| server.try_wait().unwrap()));
+        assert!(stopped.await.unwrap().success());
+        while let Ok(Some(_)) = stream.chunk().await {}
     }
 
     #[test]

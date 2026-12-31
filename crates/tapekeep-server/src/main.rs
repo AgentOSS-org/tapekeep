@@ -22,11 +22,39 @@ use tapekeep_store::{
 };
 use tokio::net::TcpListener;
 
+const SERVER_HELP_TEMPLATE: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Run:
+  serve           Start the archive HTTP server, web console, and /mcp endpoint
+  init            Initialize the archive database with the first owner and team
+  demo            Run an ephemeral seeded demo archive on loopback
+
+Users & Tokens:
+  user            Add, disable, or enable console operators
+  token           Mint, list, or revoke least-privilege bearer tokens
+  reset-password  Reset an operator password and revoke active browser sessions
+
+Maintenance:
+  check           Verify database schema and connectivity
+  doctor          Print secret-redacted server and storage diagnostics
+  backup          Create a WAL-consistent mode-0600 SQLite backup
+  restore         Verify and atomically restore a SQLite backup
+  compact         Re-compress raw trace blobs and vacuum storage
+  update          Install the newest signed Tapekeep release
+  help            Print this message or the help of the given subcommand(s)
+
+Options:
+{options}{after-help}
+";
+
 #[derive(Parser)]
 #[command(
     name = "tapekeepd",
     version,
-    about = "Tapekeep shared archive daemon, VPC console, and optional read-only MCP server"
+    about = "Tapekeep shared archive daemon, VPC console, and optional read-only MCP server",
+    help_template = SERVER_HELP_TEMPLATE
 )]
 struct Cli {
     #[arg(
@@ -151,6 +179,21 @@ enum Command {
     )]
     Compact {
         #[arg(long, help = "Emit machine-readable JSON summary")]
+        json: bool,
+    },
+    #[command(about = "Install the newest signed Tapekeep release via the sibling `tapekeep` CLI")]
+    Update {
+        #[arg(long, help = "Only say whether there is a newer version")]
+        check: bool,
+        #[arg(
+            long,
+            value_name = "on|off",
+            conflicts_with = "check",
+            value_parser = ["on", "off"],
+            help = "Let the background service look once a day and update by itself (default: off)"
+        )]
+        auto: Option<String>,
+        #[arg(long, help = "Emit machine-readable JSON output")]
         json: bool,
     },
 }
@@ -333,7 +376,21 @@ fn print_tokens(tokens: &[TokenSummary], teams: &[TeamRecord]) {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.len() == 3
+        && raw_args[1] == "help"
+        && (raw_args[2] == "--all" || raw_args[2] == "-a")
+    {
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        print!("{}", cmd.render_long_help());
+        return Ok(());
+    }
+
     let cli = Cli::parse();
+
+    if let Command::Update { check, auto, json } = cli.cmd {
+        return run_server_update(check, auto.as_deref(), json);
+    }
 
     if let Command::Restore { src } = cli.cmd {
         if cli.postgres_url.is_some() {
@@ -383,6 +440,7 @@ async fn main() -> Result<()> {
             public_url: None,
             mcp_oauth: Default::default(),
         };
+        let live = Arc::clone(&state.store);
         let app = build_router(state);
         let listener = TcpListener::bind(listen).await?;
         let bound = listener.local_addr()?;
@@ -398,7 +456,7 @@ async fn main() -> Result<()> {
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(live))
         .await;
         let _ = std::fs::remove_dir_all(&demo_dir);
         res?;
@@ -471,6 +529,7 @@ async fn main() -> Result<()> {
                 public_url,
                 mcp_oauth: Default::default(),
             };
+            let live = Arc::clone(&state.store);
             let app = build_router(state);
             let listener = TcpListener::bind(listen).await?;
             let app = match &mut only {
@@ -488,7 +547,7 @@ async fn main() -> Result<()> {
                 listener,
                 app.into_make_service_with_connect_info::<Connection>(),
             )
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(shutdown_signal(live))
             .await?;
         }
         Command::Init {
@@ -754,12 +813,14 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Command::Demo { .. } | Command::Restore { .. } => unreachable!(),
+        Command::Demo { .. } | Command::Restore { .. } | Command::Update { .. } => {
+            unreachable!()
+        }
     }
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(store: Arc<dyn ArchiveStore>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -778,6 +839,60 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = term => {},
     }
+    store.end_live_events();
+}
+
+fn resolve_sibling_tapekeep(current_exe: Option<&Path>) -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        "tapekeep.exe"
+    } else {
+        "tapekeep"
+    };
+    if let Some(dir) = current_exe.and_then(Path::parent) {
+        let sibling = dir.join(exe_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(exe_name)
+}
+
+fn run_server_update(check: bool, auto: Option<&str>, json: bool) -> Result<()> {
+    let current = std::env::current_exe().ok();
+    let cli_bin = resolve_sibling_tapekeep(current.as_deref());
+    let mut cmd = std::process::Command::new(&cli_bin);
+    if json {
+        cmd.arg("--json");
+    }
+    cmd.arg("update");
+    if check {
+        cmd.arg("--check");
+    }
+    if let Some(setting) = auto {
+        cmd.args(["--auto", setting]);
+    }
+    let status = match cmd.status() {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "could not find the sibling `tapekeep` binary ({}) to run signed self-update. \
+                 If you installed via the official installer, run `curl -fsSL https://get.tapekeep.dev/install.sh | sh`; \
+                 otherwise update via your package manager (`cargo install tapekeep-server`, Docker, Homebrew, or Scoop).",
+                cli_bin.display()
+            );
+        }
+        Err(err) => {
+            bail!("failed to launch `{}` update: {err}", cli_bin.display());
+        }
+    };
+    if !status.success() {
+        #[expect(
+            clippy::exit,
+            reason = "preserve exact exit code from delegated tapekeep update"
+        )]
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -835,5 +950,76 @@ mod tests {
         let help = backup.render_long_help().to_string();
         assert!(help.contains("password hashes"));
         assert!(help.contains("token hashes"));
+    }
+
+    #[test]
+    fn server_help_groups_every_visible_command_without_affecting_subcommands() {
+        use std::collections::BTreeSet;
+
+        let mut cli = Cli::command();
+        let rendered = cli.render_help().to_string();
+        for heading in ["Run:", "Users & Tokens:", "Maintenance:"] {
+            assert!(rendered.contains(heading), "missing {heading}:\n{rendered}");
+        }
+        let visible: BTreeSet<&str> = cli
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(clap::Command::get_name)
+            .collect();
+        let mut listed = BTreeSet::new();
+        let mut in_group = false;
+        for line in rendered.lines() {
+            if matches!(line, "Run:" | "Users & Tokens:" | "Maintenance:") {
+                in_group = true;
+                continue;
+            }
+            if line.is_empty() || !line.starts_with("  ") {
+                in_group = false;
+                continue;
+            }
+            if in_group {
+                let name = line.split_whitespace().next().unwrap();
+                assert!(
+                    listed.insert(name),
+                    "duplicate command in server help: {name}"
+                );
+            }
+        }
+        assert!(listed.contains("update"), "server help should list update");
+        assert_eq!(
+            listed, visible,
+            "grouped server help must stay in sync with Command"
+        );
+
+        let update_help = cli
+            .find_subcommand_mut("update")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(update_help.contains("--check"), "{update_help}");
+        assert!(!update_help.contains("Users & Tokens:"), "{update_help}");
+    }
+
+    #[test]
+    fn resolve_sibling_tapekeep_prefers_binary_beside_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join(if cfg!(windows) {
+            "tapekeepd.exe"
+        } else {
+            "tapekeepd"
+        });
+        let cli_name = if cfg!(windows) {
+            "tapekeep.exe"
+        } else {
+            "tapekeep"
+        };
+        assert_eq!(
+            resolve_sibling_tapekeep(Some(&daemon)),
+            PathBuf::from(cli_name)
+        );
+
+        let sibling = dir.path().join(cli_name);
+        std::fs::write(&sibling, b"bin").unwrap();
+        assert_eq!(resolve_sibling_tapekeep(Some(&daemon)), sibling);
     }
 }

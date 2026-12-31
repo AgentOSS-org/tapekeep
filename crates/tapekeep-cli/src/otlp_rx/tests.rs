@@ -2450,3 +2450,71 @@ async fn import_ctrl_c_child() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn nested_sdk_spans_keep_parent_timing_and_one_charge() {
+    let rig = rig(None).await;
+    let root = json!({
+        "traceId":"tr", "spanId":"a", "name":"answer", "startTimeUnixNano":"1800000000000000000",
+        "endTimeUnixNano":"1800000003000000000", "attributes":[attr("gen_ai.operation.name", "invoke_agent")]
+    });
+    let child = json!({
+        "traceId":"tr", "spanId":"b", "parentSpanId":"a", "name":"generate",
+        "startTimeUnixNano":"1800000001000000000", "endTimeUnixNano":"1800000002456000000",
+        "attributes":[attr("gen_ai.operation.name","chat"),attr("gen_ai.request.model","gpt-4o"),
+            numbered("gen_ai.usage.input_tokens",1000),numbered("gen_ai.usage.output_tokens",100),
+            {"key":"gen_ai.response.time_to_first_token","value":{"doubleValue":0.125}}]
+    });
+    let tool = json!({
+        "traceId":"tr","spanId":"c","parentSpanId":"b","name":"search",
+        "startTimeUnixNano":"1800000002000000000","endTimeUnixNano":"1800000002200000000",
+        "attributes":[attr("gen_ai.operation.name","execute_tool"),attr("gen_ai.tool.name","search")]
+    });
+    rig.post_ok("/v1/traces", JSON, &spans(&[child, tool]))
+        .await;
+    rig.post_ok("/v1/traces", JSON, &spans(&[root])).await;
+    let stored = rig.stored();
+    let find = |kind| {
+        stored
+            .events
+            .iter()
+            .find(|event| {
+                let raw: Value = serde_json::from_str(&event.raw_verbatim_json).unwrap();
+                raw["span_kind"] == kind
+            })
+            .unwrap()
+    };
+    let (root, child, tool) = (find("agent"), find("llm"), find("tool"));
+    assert_eq!(root.event_kind, EventKind::Meta);
+    assert_eq!(child.parent_event_uid.as_ref(), Some(&root.event_uid));
+    assert_eq!(tool.parent_event_uid.as_ref(), Some(&child.event_uid));
+    let raw: Value = serde_json::from_str(&child.raw_verbatim_json).unwrap();
+    assert_eq!(raw["duration_ms"], 1456);
+    assert_eq!(raw["ttft_ms"], 125);
+    assert_eq!(raw["parent_span_id"], "a");
+    assert!((raw["cost_usd"].as_f64().unwrap() - 0.0035).abs() < 1e-10);
+    assert_eq!(stored.events.len(), 3);
+    let encoded = serde_json::to_value(child).unwrap();
+    for field in ["span_kind", "duration_ms", "ttft_ms", "cost_usd"] {
+        if let Some(value) = encoded.get(field) {
+            assert_eq!(value, &raw[field]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn metadata_only_span_obeys_repo_filters_and_explicit_cost() {
+    let item = json!({"traceId":"tr","spanId":"d","name":"find","startTimeUnixNano":"1800000001000000000",
+        "endTimeUnixNano":"1800000000000000000","attributes":[attr("gen_ai.operation.name","retrieval"),
+            attr("gen_ai.usage.cost_usd","0.007"),attr("gen_ai.response.time_to_first_token","-1")]});
+    let doc = spans(&[item]);
+    let refused = rig(Some(&["github.com/acme/no"])).await;
+    refused.post_ok("/v1/traces", JSON, &doc).await;
+    assert!(refused.stored().events.is_empty());
+    let accepted = rig(Some(&["github.com/acme/alpha"])).await;
+    accepted.post_ok("/v1/traces", JSON, &doc).await;
+    let raw: Value = serde_json::from_str(&accepted.stored().events[0].raw_verbatim_json).unwrap();
+    assert_eq!(raw["span_kind"], "retrieval");
+    assert_eq!(raw["cost_usd"], 0.007);
+    assert!(raw["duration_ms"].is_null() && raw["ttft_ms"].is_null());
+}

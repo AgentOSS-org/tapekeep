@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf, absolute};
@@ -172,6 +173,7 @@ pub(crate) async fn service_records(state_dir: &Path, unit: &str) -> bool {
 }
 
 pub(crate) const WATCHER_LOG: &str = "watcher.log";
+pub(crate) const REPLACING_PID: &str = "TAPEKEEP_REPLACING_PID";
 const WATCHER_PID: &str = "watcher.pid";
 const WATCHER_LOCK: &str = "watcher.lock";
 const START_LIMIT: Duration = Duration::from_secs(10);
@@ -204,8 +206,20 @@ pub(crate) struct Registered {
     _lock: File,
 }
 
+fn replacing_pid_from_env() -> Option<u32> {
+    std::env::var(REPLACING_PID).ok()?.trim().parse().ok()
+}
+
 impl Registered {
     pub async fn take(state_dir: &Path, every: u64) -> anyhow::Result<Self> {
+        Self::take_with_replacing(state_dir, every, replacing_pid_from_env()).await
+    }
+
+    async fn take_with_replacing(
+        state_dir: &Path,
+        every: u64,
+        replacing_pid: Option<u32>,
+    ) -> anyhow::Result<Self> {
         fs::create_dir_all(state_dir)?;
         let end = Instant::now() + REGISTER_LIMIT;
         loop {
@@ -225,7 +239,12 @@ impl Registered {
                     });
                 }
                 Err(TryLockError::Error(e)) => return Err(e.into()),
-                Err(TryLockError::WouldBlock) if Instant::now() > end => {
+                // why: once another watcher holds the lock and wrote its pid, waiting would let a racing `up` loser hijack the lock when `down` stops the winner; only an explicit self-restart handoff waits for the predecessor pid it is replacing
+                Err(TryLockError::WouldBlock)
+                    if Instant::now() > end
+                        || Detached::read(state_dir)
+                            .is_some_and(|holder| replacing_pid != Some(holder.pid)) =>
+                {
                     anyhow::bail!("another background recorder is running already")
                 }
                 Err(TryLockError::WouldBlock) => {}
@@ -276,17 +295,23 @@ pub(crate) async fn stop_detached(state_dir: &Path) -> Result<Option<Detached>, 
         forget_dead_watcher(state_dir);
         return Ok(None);
     };
-    end_process(watcher.pid);
+    let mut signaled = HashSet::from([watcher.pid]);
+    let mut active = watcher.pid;
+    end_process(active);
     let end = Instant::now() + STOP_LIMIT;
     // why: the watcher lets go of `collector.lock` before this one, so the next one can record at once
     while is_locked(&state_dir.join(WATCHER_LOCK)) == Some(true) {
+        // why: if a racing watcher took the lock after the first one exited, stop it too instead of timing out
+        if let Some(current) = Detached::read(state_dir)
+            && signaled.insert(current.pid)
+        {
+            end_process(current.pid);
+            active = current.pid;
+        }
         if Instant::now() > end {
             return Err(CliError::new(
                 E_INTERNAL,
-                format!(
-                    "the background recorder (process {}) did not stop",
-                    watcher.pid
-                ),
+                format!("the background recorder (process {active}) did not stop"),
                 "Wait a moment and run this again, or end that process yourself.",
             ));
         }
@@ -337,6 +362,11 @@ pub(crate) async fn start_detached(
         match watcher {
             // why: while another Tapekeep still imports, this one waits and takes over
             Some(watcher) if is_late || is_recording(state_dir) == Some(true) => {
+                // why: if another `up` won the lock first, do not leave our losing child alive to race `down`
+                if watcher.pid != child.id() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 return Ok(watcher);
             }
             None if is_late => {
@@ -372,6 +402,7 @@ fn spawn_detached(
         // why: Windows deletes no folder that a running program works in
         .current_dir(&state_dir)
         .env(STARTED_BY, StartedBy::UP)
+        .env_remove(REPLACING_PID)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
@@ -435,4 +466,58 @@ pub(crate) fn stops_at_logout() -> bool {
             .args(["show-user", &system_user_name(), "--property=Linger"])
             .output()
             .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "Linger=no")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn registered_take_bails_fast_unless_replacing_the_active_holder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path();
+        let holder = Registered::take_with_replacing(state_dir, 5, None)
+            .await
+            .expect("first holder takes lock");
+        let holder_pid = std::process::id();
+
+        let started = Instant::now();
+        let err = Registered::take_with_replacing(state_dir, 5, None)
+            .await
+            .err()
+            .expect("racing watcher must bail");
+        assert!(err.to_string().contains("running already"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "racing watcher waited too long: {:?}",
+            started.elapsed()
+        );
+
+        let wrong_pid = holder_pid.wrapping_add(1).max(1);
+        let err = Registered::take_with_replacing(state_dir, 5, Some(wrong_pid))
+            .await
+            .err()
+            .expect("mismatched handoff must bail");
+        assert!(err.to_string().contains("running already"), "{err}");
+
+        let path = state_dir.to_path_buf();
+        let handoff = tokio::spawn(async move {
+            Registered::take_with_replacing(&path, 5, Some(holder_pid)).await
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(holder);
+
+        let next = handoff
+            .await
+            .expect("handoff join")
+            .expect("replacement takes lock after predecessor drops it");
+        assert_eq!(
+            Detached::read(state_dir),
+            Some(Detached {
+                pid: std::process::id(),
+                every: 5,
+            })
+        );
+        drop(next);
+    }
 }
