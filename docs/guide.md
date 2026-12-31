@@ -209,6 +209,8 @@ The maximum line size is 3 MiB. If a line cannot be read or holds no message, th
 
 ## Collect OpenTelemetry
 
+For nested application spans, read-only queries and CI checks, see [Observability and evaluations](observability.md).
+
 For Claude Code, Codex and Gemini CLI, local logs contain more detail than telemetry. Use telemetry when logs are unavailable, for example with `claude -p --no-session-persistence`.
 
 Run a local OTLP listener for logs and traces.

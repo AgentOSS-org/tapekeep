@@ -48,7 +48,7 @@ url = "2.5.9"
 anstyle-query = "1.1.6"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["termios"] }
+rustix = { version = "1.1.6", features = ["termios", "process"] }
 
 [dev-dependencies]
 proptest = "1.12.0"

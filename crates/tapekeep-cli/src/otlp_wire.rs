@@ -1,4 +1,5 @@
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 const MAX_DEPTH: usize = 40;
 // why: an empty record is 2 bytes here and about 1 KB once decoded, so 16 MiB of them would take 9 GB
@@ -82,6 +83,209 @@ static ANY_VALUE: &Fields = &[
     (6, "kvlistValue", Shape::Message(&KEY_VALUES)),
     (7, "bytesValue", Shape::Bytes),
 ];
+
+// Both OTLP encodings reach this point as camelCase JSON. Keep the original
+// IDs alongside the normalized messages, which can outnumber the spans.
+pub struct GenAiSpan<'a> {
+    pub trace: &'a str,
+    pub id: &'a str,
+    pub parent: Option<&'a str>,
+    pub tool_id: &'a str,
+    pub session: &'a str,
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+    pub kind: &'static str,
+    pub ttft_ms: Option<i64>,
+    pub cost: Option<f64>,
+    pub metadata: Option<Value>,
+}
+
+impl GenAiSpan<'_> {
+    pub fn duration_ms(&self) -> Option<i64> {
+        let nanos = self.end?.checked_sub(self.start?)?;
+        i64::try_from(nanos / 1_000_000).ok()
+    }
+}
+
+fn nanos(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| *n != 0)
+}
+
+fn decimal(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+fn attributes(value: &Value) -> HashMap<&str, &Value> {
+    value["attributes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| {
+            let key = pair["key"].as_str()?;
+            let value = pair["value"].as_object()?.values().next()?;
+            Some((key, value))
+        })
+        .collect()
+}
+
+// Some clients send Tapekeep's span kind in place of the GenAI operation.
+// Normalize it before the importer decides whether to keep usage or tool calls.
+pub fn normalize_operations(doc: &mut Value) {
+    fn list<'a>(value: &'a mut Value, name: &str) -> &'a mut [Value] {
+        value
+            .get_mut(name)
+            .and_then(Value::as_array_mut)
+            .map(Vec::as_mut_slice)
+            .unwrap_or_default()
+    }
+    for group in list(doc, "resourceSpans") {
+        for scope in list(group, "scopeSpans") {
+            for span in list(scope, "spans") {
+                for attr in list(span, "attributes") {
+                    if attr["key"] == "gen_ai.operation.name" {
+                        let operation = match attr["value"]["stringValue"].as_str() {
+                            Some("llm") => "chat",
+                            Some("tool" | "tool_call") => "execute_tool",
+                            Some("agent") => "invoke_agent",
+                            _ => continue,
+                        };
+                        attr["value"]["stringValue"] = operation.into();
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn gen_ai_spans(doc: &Value) -> Vec<GenAiSpan<'_>> {
+    let mut spans = Vec::new();
+    for group in doc["resourceSpans"].as_array().into_iter().flatten() {
+        let resource = attributes(&group["resource"]);
+        let service = resource
+            .get("service.name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        for scope in group["scopeSpans"].as_array().into_iter().flatten() {
+            let source = scope["scope"]["name"].as_str().unwrap_or_default();
+            // These senders repeat their local logs. The importer ignores their traces.
+            if source.starts_with("com.anthropic.claude_code")
+                || [source, service]
+                    .iter()
+                    .any(|s| s.starts_with("codex") || *s == "gemini-cli")
+            {
+                continue;
+            }
+            for span in scope["spans"].as_array().into_iter().flatten() {
+                let (Some(trace), Some(id)) = (span["traceId"].as_str(), span["spanId"].as_str())
+                else {
+                    continue;
+                };
+                if trace.is_empty() || id.is_empty() {
+                    continue;
+                }
+                let attrs = attributes(span);
+                let get = |key: &str| attrs.get(key).or_else(|| resource.get(key)).copied();
+                let text = |key: &str| get(key)?.as_str().filter(|s| !s.is_empty());
+                let name = span["name"].as_str().unwrap_or_default();
+                let op = text("gen_ai.operation.name").or_else(|| name.split_whitespace().next());
+                let kind = match op {
+                    Some("execute_tool" | "tool" | "tool_call") => "tool",
+                    Some("invoke_agent" | "create_agent" | "invoke_workflow" | "agent") => "agent",
+                    Some("retrieval" | "retrieve" | "embeddings" | "embedding" | "rerank") => {
+                        "retrieval"
+                    }
+                    Some(
+                        "chat" | "llm" | "text_completion" | "generate_content" | "fetch_response"
+                        | "realtime_inference",
+                    ) => "llm",
+                    _ if attrs.keys().any(|k| k.starts_with("gen_ai.usage.")) => "llm",
+                    _ => continue,
+                };
+                if !attrs.keys().any(|k| k.starts_with("gen_ai."))
+                    && text("gen_ai.operation.name").is_none()
+                {
+                    continue;
+                }
+                let session = text("gen_ai.conversation.id")
+                    .or_else(|| text("session.id"))
+                    .unwrap_or(trace);
+                let start = nanos(&span["startTimeUnixNano"]);
+                let end = nanos(&span["endTimeUnixNano"]);
+                let ttft_ms = get("gen_ai.response.time_to_first_token")
+                    .and_then(decimal)
+                    .and_then(|secs| std::time::Duration::try_from_secs_f64(secs).ok())
+                    .and_then(|d| i64::try_from(d.as_millis()).ok());
+                let cost = get("gen_ai.usage.cost_usd")
+                    .or_else(|| get("gen_ai.cost_usd"))
+                    .and_then(decimal);
+                // A metadata-only call has no prompt, reply or usage to carry its
+                // timings. Pass it through the same repo and timestamp filters
+                // as an OTLP note, then mark that note as a metadata event.
+                let has_content = [
+                    "gen_ai.input.messages",
+                    "gen_ai.output.messages",
+                    "gen_ai.system_instructions",
+                    "error.type",
+                ]
+                .iter()
+                .any(|key| get(key).is_some())
+                    || span["status"]["code"] == 2
+                    || span["status"]["code"] == "STATUS_CODE_ERROR"
+                    || span["events"]
+                        .as_array()
+                        .is_some_and(|events| !events.is_empty())
+                    || op == Some("execute_tool")
+                    || (kind == "llm" || (op == Some("invoke_agent") && span["kind"] == 3))
+                        && attrs.iter().any(|(k, v)| {
+                            k.starts_with("gen_ai.usage.")
+                                && k.ends_with("tokens")
+                                && decimal(v).is_some_and(|v| v > 0.0)
+                        });
+                let metadata = (!has_content).then(|| {
+                    let mut fields =
+                        vec![json!({"key":"session.id","value":{"stringValue":session}})];
+                    for (key, value) in [
+                        (
+                            "model",
+                            text("gen_ai.response.model").or_else(|| text("gen_ai.request.model")),
+                        ),
+                        ("vcs.repository.url.full", text("vcs.repository.url.full")),
+                        ("vcs.ref.head.name", text("vcs.ref.head.name")),
+                    ] {
+                        if let Some(v) = value {
+                            fields.push(json!({"key":key,"value":{"stringValue":v}}));
+                        }
+                    }
+                    json!({"traceId":trace,"spanId":id,"eventName":format!("tapekeep.span.{id}"),
+                        "attributes":fields,"timeUnixNano":start.or(end).map(|n| n.to_string()),
+                        "body":{"stringValue":if name.is_empty() {kind} else {name}}})
+                });
+                spans.push(GenAiSpan {
+                    trace,
+                    id,
+                    session,
+                    start,
+                    end,
+                    kind,
+                    ttft_ms,
+                    cost,
+                    metadata,
+                    tool_id: text("gen_ai.tool.call.id").unwrap_or(id),
+                    parent: span["parentSpanId"]
+                        .as_str()
+                        .filter(|v| !v.is_empty() && !v.chars().all(|c| c == '0') && *v != id),
+                });
+            }
+        }
+    }
+    spans
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Unreadable {
@@ -327,6 +531,39 @@ impl Chunks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protobuf_gen_ai_ids_fixed_timestamps_and_fractional_ttft() {
+        let field = |tag, bytes: &[u8]| {
+            let mut encoded = Vec::new();
+            put_text(&mut encoded, tag, bytes);
+            encoded
+        };
+        let mut span = field(1, &[0x11; 16]);
+        span.extend(field(2, &[0x22; 8]));
+        span.extend(field(4, &[0x33; 8]));
+        for (tag, nanos) in [(7, 1_000_000_000_u64), (8, 1_840_000_000)] {
+            span.push(tag << 3 | 1);
+            span.extend(nanos.to_le_bytes());
+        }
+        let mut ttft = vec![4 << 3 | 1];
+        ttft.extend(0.125_f64.to_le_bytes());
+        for (key, value) in [
+            ("gen_ai.operation.name", field(1, b"llm")),
+            ("gen_ai.response.time_to_first_token", ttft),
+        ] {
+            let pair = [field(1, key.as_bytes()), field(2, &value)].concat();
+            span.extend(field(9, &pair));
+        }
+        let mut doc = decode_traces(&field(1, &field(2, &field(2, &span)))).unwrap();
+        normalize_operations(&mut doc);
+        let spans = gen_ai_spans(&doc);
+        let found = &spans[0];
+        assert_eq!(found.kind, "llm");
+        assert_eq!(found.id, "2222222222222222");
+        assert_eq!(found.parent, Some("3333333333333333"));
+        assert_eq!((found.duration_ms(), found.ttft_ms), (Some(840), Some(125)));
+    }
 
     fn expected(bytes: &[u8]) -> Option<u64> {
         let last = bytes.iter().take(10).position(|b| b & 0x80 == 0)?;
