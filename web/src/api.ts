@@ -1,3 +1,13 @@
+import {
+  type StreamEvent,
+  createSseParser,
+  streamRetryDelayMs,
+  streamUnsupported,
+  toStreamEvent,
+} from "./sse";
+
+export type { StreamEvent } from "./sse";
+
 export interface PrincipalInfo {
   readonly actor_handle: string;
   readonly role: string;
@@ -29,6 +39,17 @@ export interface SessionSummary {
   readonly cache_write_tokens: number;
   readonly reasoning_tokens: number;
   readonly redactor_version: string;
+  readonly signals?: ReadonlyArray<SessionSignalBadge>;
+  readonly avg_score?: number | null;
+  readonly duration_ms?: number | null;
+  readonly cost_usd?: number | null;
+}
+
+export interface SessionSignalBadge {
+  readonly signal_id: string;
+  readonly name: string;
+  readonly severity: string;
+  readonly count: number;
 }
 
 export interface SessionName {
@@ -64,6 +85,10 @@ export interface StoredEvent {
   readonly tool_name: string | null;
   readonly tool_status: string | null;
   readonly error_summary: string | null;
+  readonly duration_ms?: number | null;
+  readonly ttft_ms?: number | null;
+  readonly cost_usd?: number | null;
+  readonly span_kind?: string | null;
 }
 
 export interface SessionDetail {
@@ -163,6 +188,11 @@ export function isUnreachable(err: unknown): boolean {
 
 export function isAbort(err: unknown): boolean {
   return err instanceof DOMException && err.name === "AbortError";
+}
+
+// why: a tapekeepd from before the observability API answers 404 for all of it, and that is not a failure to show in red
+export function isUnsupported(err: unknown): boolean {
+  return err instanceof ApiClientError && (err.status === 404 || err.status === 405 || err.status === 501);
 }
 
 let onSignInExpired: () => void = () => {};
@@ -270,6 +300,7 @@ export interface SessionQuery {
   readonly harness?: string;
   readonly repo?: string;
   readonly actor?: string;
+  readonly signal?: string;
   readonly hasError?: boolean;
   readonly limit?: number;
   readonly offset?: number;
@@ -279,8 +310,9 @@ export async function fetchSessions(
   q: SessionQuery,
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<ListedSession>> {
-  const params = new URLSearchParams({ family: "true" });
+  const params = new URLSearchParams({ family: "true", enrich: "true" });
   if (q.kind) params.set("kind", q.kind);
+  if (q.signal) params.set("signal", q.signal);
   if (q.query) params.set("q", q.query);
   if (q.harness) params.set("harness", q.harness);
   if (q.repo) params.set("repo", q.repo);
@@ -353,4 +385,451 @@ export async function revokeAdminToken(tokenId: string): Promise<void> {
     `/v1/admin/tokens/${encodeURIComponent(tokenId)}/revoke`,
     { method: "POST" },
   );
+}
+
+function listIn<T>(data: unknown, key: string): ReadonlyArray<T> {
+  if (Array.isArray(data)) return data as ReadonlyArray<T>;
+  const inner = typeof data === "object" && data !== null ? (data as Record<string, unknown>)[key] : null;
+  return Array.isArray(inner) ? (inner as ReadonlyArray<T>) : [];
+}
+
+function sendJson(method: "POST" | "PATCH", body: unknown): RequestInit {
+  return {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+function withSignal(signal: AbortSignal | undefined, init: RequestInit = {}): RequestInit {
+  return signal ? { ...init, signal } : init;
+}
+
+export type ScoreSource = "human" | "eval" | "api";
+
+export interface ScoreRecord {
+  readonly score_uid: string;
+  readonly session_uid: string;
+  readonly event_uid: string | null;
+  readonly name: string;
+  readonly value_num: number | null;
+  readonly label: string | null;
+  readonly source: string;
+  readonly comment: string | null;
+  readonly actor_handle: string;
+  readonly created_at: string;
+}
+
+export interface NewScore {
+  readonly session_uid: string;
+  readonly event_uid: string | null;
+  readonly name: string;
+  readonly value_num: number | null;
+  readonly label: string | null;
+  readonly source: ScoreSource;
+  readonly comment: string | null;
+}
+
+export async function fetchSessionScores(
+  uid: string,
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<ScoreRecord>> {
+  const data = await requestJson<unknown>(
+    `/v1/sessions/${encodeURIComponent(uid)}/scores`,
+    withSignal(signal),
+  );
+  return listIn<ScoreRecord>(data, "scores");
+}
+
+export function createScore(score: NewScore): Promise<ScoreRecord> {
+  return requestJson<ScoreRecord>("/v1/scores", sendJson("POST", score));
+}
+
+export async function deleteScore(scoreUid: string): Promise<void> {
+  await requestJson<unknown>(`/v1/scores/${encodeURIComponent(scoreUid)}`, { method: "DELETE" });
+}
+
+export type SignalMode = "deterministic" | "llm";
+export type SignalSeverity = "high" | "medium" | "info";
+
+export interface SignalRule {
+  readonly signal_id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly mode: string;
+  readonly rule_json: unknown;
+  readonly severity: string;
+  readonly enabled: boolean;
+  readonly webhook_url: string | null;
+  readonly hits_24h: number;
+  readonly hits_7d: number;
+  readonly daily_7d: ReadonlyArray<number>;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface NewSignal {
+  readonly name: string;
+  readonly description: string;
+  readonly mode: SignalMode;
+  readonly rule_json: unknown;
+  readonly severity: SignalSeverity;
+  readonly enabled: boolean;
+  readonly webhook_url: string | null;
+}
+
+export interface SignalPatch {
+  readonly enabled?: boolean;
+  readonly description?: string;
+  readonly severity?: SignalSeverity;
+  readonly rule_json?: unknown;
+  readonly webhook_url?: string | null;
+}
+
+export interface SignalHit {
+  readonly hit_uid: string;
+  readonly signal_id: string;
+  readonly signal_name: string;
+  readonly severity: string;
+  readonly session_uid: string;
+  readonly event_uid: string | null;
+  readonly reason: string;
+  readonly detail_json: unknown;
+  readonly created_at: string;
+}
+
+export interface SignalTestMatch {
+  readonly session_uid: string;
+  readonly title: string;
+  readonly reason: string;
+}
+
+export interface SignalTestResult {
+  readonly signal_id: string;
+  readonly sessions_scanned: number;
+  readonly matched_count: number;
+  readonly matches: ReadonlyArray<SignalTestMatch>;
+}
+
+// why: a server that leaves out the counters must not break the cards that draw them
+function wholeRule(rule: SignalRule): SignalRule {
+  return {
+    ...rule,
+    description: rule.description ?? "",
+    hits_24h: rule.hits_24h ?? 0,
+    hits_7d: rule.hits_7d ?? 0,
+    daily_7d: Array.isArray(rule.daily_7d) ? rule.daily_7d : [],
+  };
+}
+
+export async function fetchSignals(signal?: AbortSignal): Promise<ReadonlyArray<SignalRule>> {
+  const data = await requestJson<unknown>("/v1/signals", withSignal(signal));
+  return listIn<SignalRule>(data, "signals").map(wholeRule);
+}
+
+export async function createSignal(rule: NewSignal): Promise<SignalRule> {
+  return wholeRule(await requestJson<SignalRule>("/v1/signals", sendJson("POST", rule)));
+}
+
+export async function updateSignal(signalId: string, patch: SignalPatch): Promise<SignalRule> {
+  return wholeRule(
+    await requestJson<SignalRule>(
+      `/v1/signals/${encodeURIComponent(signalId)}`,
+      sendJson("PATCH", patch),
+    ),
+  );
+}
+
+export async function deleteSignal(signalId: string): Promise<void> {
+  await requestJson<unknown>(`/v1/signals/${encodeURIComponent(signalId)}`, { method: "DELETE" });
+}
+
+export interface SignalHitQuery {
+  readonly signal?: string;
+  readonly session?: string;
+  readonly limit?: number;
+}
+
+export async function fetchSignalHits(
+  q: SignalHitQuery,
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<SignalHit>> {
+  const params = new URLSearchParams();
+  if (q.signal) params.set("signal", q.signal);
+  if (q.session) params.set("session", q.session);
+  params.set("limit", String(q.limit ?? 50));
+  const data = await requestJson<unknown>(`/v1/signals/hits?${params.toString()}`, withSignal(signal));
+  return listIn<SignalHit>(data, "hits");
+}
+
+export function testSignal(signalId: string): Promise<SignalTestResult> {
+  return requestJson<SignalTestResult>(`/v1/signals/${encodeURIComponent(signalId)}/test`, {
+    method: "POST",
+  });
+}
+
+export interface DatasetSummary {
+  readonly dataset_id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly item_count: number;
+  readonly run_count: number;
+  readonly latest_pass_rate: number | null;
+  readonly created_at: string;
+}
+
+export interface DatasetItem {
+  readonly item_uid: string;
+  readonly dataset_id: string;
+  readonly source_session_uid: string | null;
+  readonly source_event_uid: string | null;
+  readonly title: string;
+  readonly input_json: unknown;
+  readonly expected_json: unknown;
+  readonly metadata_json: unknown;
+  readonly created_at: string;
+}
+
+export interface NewDatasetItem {
+  readonly source_session_uid?: string;
+  readonly source_event_uid?: string;
+  readonly title?: string;
+  readonly input_json?: unknown;
+  readonly expected_json?: unknown;
+  readonly metadata_json?: unknown;
+}
+
+export async function fetchDatasets(signal?: AbortSignal): Promise<ReadonlyArray<DatasetSummary>> {
+  const data = await requestJson<unknown>("/v1/datasets", withSignal(signal));
+  return listIn<DatasetSummary>(data, "datasets");
+}
+
+export function createDataset(name: string, description: string): Promise<DatasetSummary> {
+  return requestJson<DatasetSummary>("/v1/datasets", sendJson("POST", { name, description }));
+}
+
+export const DATASET_ITEMS_PER_REQUEST = 200;
+
+// why: the server sends a dataset's cases in order of item_uid, a page at a time, and after names the last one already read
+export async function fetchDatasetItems(
+  dataset: string,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<DatasetItem>> {
+  const params = new URLSearchParams({ limit: String(DATASET_ITEMS_PER_REQUEST) });
+  if (after) params.set("after", after);
+  const data = await requestJson<unknown>(
+    `/v1/datasets/${encodeURIComponent(dataset)}/items?${params.toString()}`,
+    withSignal(signal),
+  );
+  return listIn<DatasetItem>(data, "items");
+}
+
+export function addDatasetItem(dataset: string, item: NewDatasetItem): Promise<DatasetItem> {
+  return requestJson<DatasetItem>(
+    `/v1/datasets/${encodeURIComponent(dataset)}/items`,
+    sendJson("POST", item),
+  );
+}
+
+export async function deleteDatasetItem(dataset: string, itemUid: string): Promise<void> {
+  await requestJson<unknown>(
+    `/v1/datasets/${encodeURIComponent(dataset)}/items/${encodeURIComponent(itemUid)}`,
+    { method: "DELETE" },
+  );
+}
+
+export interface EvalRunSummary {
+  readonly run_uid: string;
+  readonly dataset_id: string;
+  readonly dataset_name: string;
+  readonly name: string;
+  readonly git_sha: string | null;
+  readonly model: string | null;
+  readonly baseline_run_uid: string | null;
+  readonly total_cases: number;
+  readonly passed_cases: number;
+  readonly pass_rate: number | null;
+  readonly p95_ms: number | null;
+  readonly total_cost_usd: number | null;
+  readonly created_at: string;
+}
+
+export interface EvalCaseResult {
+  readonly item_uid: string;
+  readonly output_json: unknown;
+  readonly passed: boolean;
+  readonly score_num: number | null;
+  readonly latency_ms: number | null;
+  readonly cost_usd: number | null;
+  readonly error_text: string | null;
+  readonly title?: string | null;
+}
+
+export interface EvalRunDetail {
+  readonly run: EvalRunSummary;
+  readonly results: ReadonlyArray<EvalCaseResult>;
+}
+
+export interface EvalCompareCase {
+  readonly item_uid: string;
+  readonly title: string;
+  readonly source_session_uid: string | null;
+  readonly input_json: unknown;
+  readonly expected_json: unknown;
+  readonly baseline: EvalCaseResult | null;
+  readonly candidate: EvalCaseResult | null;
+  readonly status: string;
+}
+
+export interface EvalCompare {
+  readonly baseline: EvalRunSummary;
+  readonly candidate: EvalRunSummary;
+  readonly pass_rate_delta: number | null;
+  readonly p95_ms_delta: number | null;
+  readonly cost_usd_delta: number | null;
+  readonly cases: ReadonlyArray<EvalCompareCase>;
+}
+
+export interface EvalRunQuery {
+  readonly dataset?: string;
+  readonly limit?: number;
+}
+
+export async function fetchEvalRuns(
+  q: EvalRunQuery = {},
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<EvalRunSummary>> {
+  const params = new URLSearchParams();
+  if (q.dataset) params.set("dataset", q.dataset);
+  params.set("limit", String(q.limit ?? 50));
+  const data = await requestJson<unknown>(`/v1/evals/runs?${params.toString()}`, withSignal(signal));
+  return listIn<EvalRunSummary>(data, "runs");
+}
+
+export async function fetchEvalRun(runUid: string, signal?: AbortSignal): Promise<EvalRunDetail> {
+  const detail = await requestJson<EvalRunDetail>(
+    `/v1/evals/runs/${encodeURIComponent(runUid)}`,
+    withSignal(signal),
+  );
+  return { ...detail, results: detail.results ?? [] };
+}
+
+export async function compareEvalRuns(
+  baseline: string,
+  candidate: string,
+  signal?: AbortSignal,
+): Promise<EvalCompare> {
+  const params = new URLSearchParams({ baseline, candidate });
+  const cmp = await requestJson<EvalCompare>(
+    `/v1/evals/compare?${params.toString()}`,
+    withSignal(signal),
+  );
+  return { ...cmp, cases: cmp.cases ?? [] };
+}
+
+export interface SqlResult {
+  readonly columns: ReadonlyArray<string>;
+  readonly rows: ReadonlyArray<ReadonlyArray<unknown>>;
+  readonly row_count: number;
+  readonly truncated: boolean;
+  readonly elapsed_ms: number;
+  readonly backend: string;
+}
+
+export async function runSqlQuery(sql: string, limit = 200, signal?: AbortSignal): Promise<SqlResult> {
+  const result = await requestJson<SqlResult>(
+    "/v1/sql",
+    withSignal(signal, sendJson("POST", { sql, limit })),
+  );
+  const rows = result.rows ?? [];
+  return { ...result, columns: result.columns ?? [], rows, row_count: result.row_count ?? rows.length };
+}
+
+export type LiveTailStatus = "connecting" | "live" | "reconnecting" | "unsupported" | "closed";
+
+export interface LiveTailHandlers {
+  readonly onEvent: (event: StreamEvent) => void;
+  readonly onStatus: (status: LiveTailStatus) => void;
+}
+
+export interface LiveTail {
+  readonly close: () => void;
+}
+
+// why: the server sends a keepalive every 15 seconds, so three missed ones mean the connection is dead and nobody said so
+const STREAM_SILENCE_MS = 45000;
+
+// why: fetch and not EventSource, which can neither send the protocol header nor tell a 404 from a dropped network
+export function openLiveTail(handlers: LiveTailHandlers): LiveTail {
+  let closed = false;
+  let attempt = 0;
+  let retryTimer = 0;
+  let silenceTimer = 0;
+  let request: AbortController | null = null;
+
+  const listen = async (): Promise<"retry" | "stop"> => {
+    const ctl = new AbortController();
+    request = ctl;
+    const heard = () => {
+      window.clearTimeout(silenceTimer);
+      silenceTimer = window.setTimeout(() => ctl.abort(), STREAM_SILENCE_MS);
+    };
+    heard();
+    const resp = await fetch("/v1/stream", {
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { Accept: "text/event-stream", "X-Tapekeep-Protocol": "1" },
+      signal: ctl.signal,
+    });
+    if (resp.status === 401) {
+      onSignInExpired();
+      handlers.onStatus("closed");
+      return "stop";
+    }
+    if (streamUnsupported(resp.status, resp.headers.get("content-type"))) {
+      void resp.body?.cancel().catch(() => undefined);
+      handlers.onStatus("unsupported");
+      return "stop";
+    }
+    if (!resp.ok || !resp.body) return "retry";
+    attempt = 0;
+    handlers.onStatus("live");
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    const parser = createSseParser();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return "retry";
+      heard();
+      for (const message of parser.push(decoder.decode(value, { stream: true }))) {
+        const event = toStreamEvent(message);
+        if (event) handlers.onEvent(event);
+      }
+    }
+  };
+
+  const run = () => {
+    if (closed) return;
+    handlers.onStatus(attempt === 0 ? "connecting" : "reconnecting");
+    void listen()
+      .catch((): "retry" => "retry")
+      .then((next) => {
+        window.clearTimeout(silenceTimer);
+        if (closed || next === "stop") return;
+        attempt += 1;
+        handlers.onStatus("reconnecting");
+        retryTimer = window.setTimeout(run, streamRetryDelayMs(attempt));
+      });
+  };
+  run();
+
+  return {
+    close() {
+      closed = true;
+      window.clearTimeout(retryTimer);
+      window.clearTimeout(silenceTimer);
+      request?.abort();
+    },
+  };
 }
