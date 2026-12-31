@@ -6,6 +6,8 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-31
+
 ### Added
 
 - **Per-developer collector status.** `tapekeep watch` now sends periodic heartbeats (`POST /v1/collector/heartbeat`) and a shutdown notice on exit; `GET /v1/collectors/status` reports whether each team member's recorder is `recording`, `stopped`, `offline`, or `never`, surfaced in the console header and developer sidebar.
