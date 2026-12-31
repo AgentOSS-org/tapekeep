@@ -8,20 +8,19 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ### Added
 
-- Added server-side behavioral signals (`retry-loop`, `cache-thrash`, `secret-in-prompt`, `scope-drift`, `latency-spike`), span and session scores, evaluation datasets and run comparisons, read-only access-scoped SQL queries (`POST /v1/sql`), an authenticated live SSE stream (`GET /v1/stream`), server-side `?signal=` session filtering, and read-only MCP tools (`query_sql`, `list_signals`, `list_eval_runs`) across SQLite and PostgreSQL.
-- Added the v2 observability console with a live-tailing Traces table, nested span waterfall with TTFT markers and pullout scoring/dataset promotion, and dedicated Signals (`/signals`), Evals & Datasets (`/evals`), and SQL & Dashboards (`/sql`) views.
-- Added `tapekeep sql`, `tapekeep signals`, `tapekeep score`, `tapekeep dataset`, and `tapekeep eval run`/`compare` (with `--fail-below` CI gating), OTLP GenAI span enrichment (`duration_ms`, `ttft_ms`, `span_kind`, `cost_usd`, parent span links), and lightweight zero-dependency Python (`sdks/python`) and TypeScript (`sdks/typescript`) tracing SDKs.
-- Interactive first-install TUI (`tapekeep hello`): running `curl -fsSL https://get.tapekeep.dev/install.sh | sh` (or `install.ps1` in Windows Terminal) now opens a live 76×21 cassette card before asking any question — showing your real local AI session count, 26-week activity heatmap, and expiring Claude Code sessions, with `←`/`→` week scrubbing, `s` to save a shareable PNG card, `c` to copy a shareable text summary, and `Enter` to launch guided setup (`tapekeep up`).
-- `tapekeepd update [--check] [--auto on|off] [--json]` so server operators can update natively from either the client or server CLI.
+- **Guided setup.** The installer now opens a short interactive setup (`tapekeep setup`) that finds your AI coding sessions, sets up a local archive or team server, starts recording in the background, and lets you connect AI coding tools via MCP. Run `tapekeep setup` again at any time to change settings.
+- **Signals, scores, evals, and read-only SQL.** Tapekeep automatically flags common agent issues (`retry-loop`, `cache-thrash`, `secret-in-prompt`, `scope-drift`, `latency-spike`), lets you score sessions and spans, compare eval runs from the CLI (`tapekeep eval`) or console, and query your archive with read-only SQL (`tapekeep sql` and MCP).
+- **Live observability views and tracing SDKs.** The web console streams new traces live, shows nested span waterfalls with time-to-first-token markers, and adds Signals, Evals & Datasets, and SQL & Dashboards views. Zero-dependency Python and TypeScript SDKs can send OpenTelemetry spans directly to Tapekeep.
+- **Server self-update.** Operators can check for and install signed updates directly with `tapekeepd update`.
 
 ### Changed
 
-- Streamlined `install.sh` to reuse one connection per step (`--fail-early`) and prefer `.tar.xz` when published in signed `releases.json`, keeping interactive install + TUI card under 15 seconds on a 10 Mbit/s 80 ms link (verified by `tests/install-moment.py`).
-- Pruned `tapekeep --help` and `tapekeepd --help` to grouped, single-screen summaries and added `help --all` on both CLIs to list every command including rare and plumbing subcommands.
+- **Faster signed install.** `install.sh` reuses connections and prefers `.tar.xz` archives when published, finishing verification and opening `tapekeep setup` in under 15 seconds on a 10 Mbit/s connection.
+- **Shorter help.** `tapekeep --help` now fits in an 18-line pane with everyday commands grouped under `Get Started` and `Manage` (run `tapekeep help --all` for every subcommand), and `tapekeepd --help` groups server commands onto one screen.
 
 ### Fixed
 
-- Fixed a race where concurrent `tapekeep up` commands could leave a losing background watcher waiting on `watcher.lock` and taking over when `tapekeep down` stopped the active watcher.
+- Fixed a race where two concurrent `tapekeep up` runs could leave a second background watcher waiting on `watcher.lock` and taking over after `tapekeep down`.
 
 ## [1.0.8] - 2026-12-30
 

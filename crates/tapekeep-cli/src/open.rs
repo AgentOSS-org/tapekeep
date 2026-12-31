@@ -22,6 +22,10 @@ fn has_screen(is_set: impl Fn(&str) -> bool) -> bool {
         && (has_display || any(&["DISPLAY", "WAYLAND_DISPLAY"]))
 }
 
+pub(crate) fn can_open_browser() -> bool {
+    io::stdout().is_terminal() && has_screen(is_set)
+}
+
 pub(crate) fn show_in_browser(url: &str) -> bool {
     // why: Windows starts the browser through a shell, which must get nothing to interpret
     let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-');

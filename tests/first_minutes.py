@@ -149,6 +149,10 @@ class Terminal:
         with self.lock:
             return self.screen.display[self.screen.cursor.y].strip()
 
+    def visible(self):
+        with self.lock:
+            return "\n".join(self.screen.display)
+
     def wait_ready(self, seconds):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
@@ -161,6 +165,8 @@ class Terminal:
 
     def run(self, line, seconds=60, until=None, answers={}):
         before, asked, began, answers = self.text(), [], time.monotonic(), dict(answers)
+        with self.lock:
+            raw_before = len(self.raw)
         before_save, before_keep = before.count("save image"), before.count("keep them")
         self.kinds, typed_at, again = [], began, False
         self.send(line)
@@ -169,11 +175,30 @@ class Terminal:
         while time.monotonic() - began < seconds:
             last = self.last_line()
             now = self.text()
+            vis = self.visible()
+            with self.lock:
+                new_raw = "".join(self.raw[raw_before:])
             if now.count("save image") > before_save and now.count("keep them") > before_keep and "card" not in asked:
                 asked.append("card")
                 self.kinds.append("card")
                 print(f"(card shown {time.monotonic() - typed_at:.1f} s after the last key)", flush=True)
                 self.type(answers.get("card", "\r"))
+                typed_at = time.monotonic()
+                time.sleep(.2)
+                continue
+            if "Set up · 1 of 2" in new_raw and "Set up · 1 of 2" in vis and "↵ select" in vis and "setup-1" not in asked:
+                asked.append("setup-1")
+                self.kinds.append("setup-1")
+                print(f"(setup 1/2 shown {time.monotonic() - typed_at:.1f} s after the last key)", flush=True)
+                self.type(answers.get("setup-1", "\r"))
+                typed_at = time.monotonic()
+                time.sleep(.2)
+                continue
+            if "Set up · 2 of 2" in new_raw and "Set up · 2 of 2" in vis and "setup-2" not in asked:
+                asked.append("setup-2")
+                self.kinds.append("setup-2")
+                print(f"(setup 2/2 shown {time.monotonic() - typed_at:.1f} s after the last key)", flush=True)
+                self.type(answers.get("setup-2", "\r"))
                 typed_at = time.monotonic()
                 time.sleep(.2)
                 continue
@@ -185,7 +210,12 @@ class Terminal:
                 if kind == "yes":
                     time.sleep(.5)
                 # why: a password goes in at once, before the program behind the question can be ready for it
-                self.type(next((a for word, a in answers.items() if word in last), "\r") if kind == "yes" else (PASSWORD if kind in ("password", "again") else "") + "\r")
+                if kind == "yes":
+                    self.type(next((a for word, a in answers.items() if word in last), "\r"))
+                elif kind in answers:
+                    self.type(answers[kind])
+                else:
+                    self.type((PASSWORD if kind in ("password", "again") else "") + "\r")
                 typed_at = time.monotonic()
                 time.sleep(.05)
                 continue
@@ -392,16 +422,19 @@ def says_no(shell=None):
     one = Terminal(f"says no{' in ' + shell if shell else ''}", shell)
     if args.way == "cmd":
         one.run("powershell -NoLogo")
-    how, text, took, asked = one.run(line_of_the_website(), 120, until=lambda: health() is not None, answers={"card": "q\r" if WINDOWS else "q", "PATH": "n\r", "Start": "n\r"})
+    how, text, took, asked = one.run(
+        line_of_the_website(),
+        120,
+        until=lambda: health() is not None,
+        answers={"setup-1": "\x1b", "name": "\x03", "PATH": "n\r", "Start": "n\r"},
+    )
     if not asked:
         row("look", "says no", "this installer asks nothing")
     else:
         note(how == "prompt" and not health(), "says no", f"nothing starts, after {asked}")
         note(not rc_lines(), "says no: start files", "untouched", f"{rc_lines()}")
-        note(re.search(r"Next step:\s+\S*tapekeep up", text), "says no: next step", "is named", f"{text.splitlines()[-4:]}")
-        hint = re.search(r"Next step:\s+(\S*tapekeep) up", text)
-        if hint:
-            note(re.search(r"tapekeep \d", one.run(f"{hint[1]} --version")[1].split("\n", 1)[-1]), "says no: the named program", "starts in this window")
+        if not WINDOWS:
+            note("tapekeep setup" in text, "says no: next step", "names tapekeep setup", f"{text.splitlines()[-4:]}")
     one.close()
     if not health():
         password_question()
@@ -412,7 +445,7 @@ def says_no(shell=None):
 def one_line_in_cmd():
     # why: a cmd window that started PowerShell keeps its old PATH, so the installer has to say it
     one = Terminal("one line in cmd")
-    text = one.run(f'powershell -NoLogo -c "{PS}"', 120, answers={"card": "q\r", "Start": "n\r"})[1]
+    text = one.run(f'powershell -NoLogo -c "{PS}"', 120, answers={"name": "\x03", "Start": "n\r"})[1]
     knows = re.search(r"tapekeep \d", one.run("tapekeep --version")[1].split("\n", 1)[-1])
     note(knows or "open a new window" in text, "one line in cmd", "says that a new window is needed", f"this window doesn't find tapekeep, and it says: {text.splitlines()[-6:]}", "confuses")
     one.close()
@@ -507,16 +540,16 @@ def password_question():
 def path_for_bash():
     # why: bash on a Mac reads other start files than zsh, so the PATH line can land in the wrong one
     one = Terminal("bash", "bash")
-    how, text, took, asked = one.run(SH, 120, until=lambda: health() is not None, answers={"card": "q", "Start": "n\r"})
+    how, text, took, asked = one.run(SH, 120)
     lines = rc_lines()
-    had = not any("PATH" in question for question in asked)
+    had = not lines
     if had:
-        row("look", "bash: the PATH line", "this machine's bash has ~/.local/bin in its PATH already, so nothing is asked")
+        row("look", "bash: the PATH line", "this machine's bash has ~/.local/bin in its PATH already, so nothing was added")
     else:
         note(len(lines) == 1, "bash: the PATH line", f"{lines}")
     two = Terminal("bash, new window", "bash")
     note(re.search(r"tapekeep \d", two.run("tapekeep --version")[1].split("\n", 1)[-1]), "bash: a new window", "finds the program")
-    again = one.run(SH, 120, answers={"Start": "n\r"})[1]
+    again = one.run(SH, 120)[1]
     note(had or ">> " not in again, "bash: installed twice: the text", "asks for no second PATH line", "tells the person to add the PATH line that is there already", "confuses")
     note(len(rc_lines()) == (0 if had else 1), "bash: installed twice", "still one PATH line", f"{rc_lines()}")
     one.close()
@@ -570,7 +603,7 @@ def purge_while_a_window_is_open(two):
     up.wait_ready(20)
     up.close()
     # why: the program is gone after the first try, so a second one starts with installing it again
-    two.run(line_of_the_website() if args.way != "cmd" else f'powershell -NoLogo -c "{PS}"', 120, answers={"card": "q\r" if WINDOWS else "q", "PATH": "n\r", "Start": "n\r"})
+    two.run(line_of_the_website() if args.way != "cmd" else f'powershell -NoLogo -c "{PS}"', 120, answers={"setup-1": "\x1b", "name": "\x03", "Start": "n\r"})
     two.close()
     return Terminal("after installing again")
 
@@ -616,7 +649,7 @@ def journey():
         one.run("powershell -NoLogo")
     line = line_of_the_website()
     slow(True)
-    how, text, took, asked = one.run(line, 180, until=lambda: health() is not None)
+    how, text, took, asked = one.run(line, 180, until=lambda: health() is not None and "setup-1" not in one.kinds)
     slow(False)
     if how == "nothing":
         row("WRONG", "the start through the installer", f"hangs after the last answer: {text.splitlines()[-3:]}")
@@ -706,10 +739,13 @@ def journey():
         row("look", "PATH after a plain uninstall", "still has our folder" if "tapekeep" in fresh_env()["PATH"].lower() else "is clean")
     one.close()
     one = Terminal("a new window, install again", "powershell" if args.way == "cmd" else None)
-    text = one.run(line, 180, answers={"card": "q\r" if WINDOWS else "q", "Start": "n\r"})[1]
+    text = one.run(line, 180, answers={"setup-1": "\x1b", "name": "\x03", "Start": "n\r"})[1]
     note(re.search(r"\binstalled\b", text, re.I), "install again over the kept archive", "works", f"failed: {text.splitlines()[-4:-1]}")
     two.close()
     two = Terminal("second window, new")
+    if not WINDOWS and not rc_lines():
+        for hint in re.findall(r"^\s+(echo .*|export PATH.*|fish_add_path .*)$", text, re.M):
+            two.run(hint)
     how, text, took, asked = two.run("tapekeep up", 90)
     note(how == "prompt" and health(), "tapekeep up over the kept archive", f"the archive answers after {took:.1f} s", f"does not run: {text.splitlines()[1:6]}")
     note("mangrove" in two.run("tapekeep search mangrove")[1].split("\n", 1)[-1], "the kept archive after installing again", "still has the sample chat")

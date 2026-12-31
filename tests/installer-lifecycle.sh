@@ -352,11 +352,12 @@ SETTINGS=()
 new_home person
 RC="$H/.bashrc"
 printf 'alias ll=ls' > "$RC"
-person 0 --answers ,
-[[ "$(grep -c '\.local/bin' "$RC")" == 1 && "$(head -n 1 "$RC")" == 'alias ll=ls' ]] || fail "the PATH line is missing, twice, or glued to the line before: $(cat "$RC")"
-[[ "$(env -i HOME="$H" PATH=/usr/bin:/bin bash -c '. "$HOME/.bashrc"; command -v tapekeep')" == "$BIN/tapekeep" ]] || fail "the added PATH line does not work"
-[[ "$(tail -n 2 "$CALLS")" == $'tapekeep v0.1.0 up\nfrom a keyboard' ]] || fail "Enter did not start tapekeep up at the keyboard: $(cat "$CALLS")"
+person 0
+if grep -qF '[Y/n]' "$TMP/out"; then fail "interactive first install asked a Y/n question before setup"; fi
+[[ "$(tail -n 2 "$CALLS")" == $'tapekeep v0.1.0 setup --installed-version 0.1.0 --path-hint '"$BIN"$'\nfrom a keyboard' ]] || fail "first install did not hand off directly to tapekeep setup: $(cat "$CALLS")"
 grep -q 'installed.*tapekeep and tapekeepd in ~/.local/bin' "$TMP/out" || fail "the steps do not say where it is"
+[[ "$(tr -cd '\033' < "$TMP/out" | wc -c)" -gt 10 ]] || fail "a person gets no colours"
+printf '\nexport PATH="%s:$PATH" # added by the Tapekeep installer\n' "$BIN" >> "$RC"
 VER=v0.2.0
 person 0
 VER=v0.1.0
@@ -367,32 +368,13 @@ chmod 640 "$RC"
 run 0 --uninstall
 [[ "$(cat "$RC")" == "alias ll=ls"$'\n'"$(cat "$H/others")" ]] || fail "uninstall must take out its own PATH line and nothing else: $(cat "$RC")"
 [[ ! -L "$RC" && "$(ls -l "$RC" | cut -c1-10)" == -rw-r----- && ! -e "$RC.before-tapekeep-uninstall" ]] || fail "uninstall changed the shell file permissions or left a backup"
-person 0 --answers n,n
-[[ "$(tr -cd '\033' < "$TMP/out" | wc -c)" -gt 10 ]] || fail "a person gets no colours"
-
-printf '%s\n' 'PATH="$HOME/.local/bin:$PATH"' > "$RC"
-before="$(cat "$RC")"
-rm "$BIN/.tapekeep-receipt" "$BIN"/*
-person 0 --answers n
-[[ "$(cat "$RC")" == "$before" && "$(grep -cF '[Y/n]' "$TMP/out")" == 1 ]] || fail "it asked about a folder that is in .bashrc already"
-grep -qF '~/.local/bin/tapekeep up' "$TMP/out" || fail "after a no there is no next step, or a long one"
-: > "$CALLS"
-env -i HOME="$H" PATH=/usr/bin:/bin sh -c "$(sed -n 's/\x1b\[[0-9;]*m//g; s/^  Next step: *//p' "$TMP/out")"
-grep -q 'tapekeep v0.1.0 up$' "$CALLS" || fail "the next step does not work as it is printed"
-: > "$CALLS"
-env -i HOME="$H" PATH=/usr/bin:/bin sh -c "$(sed -n 's/\x1b\[[0-9;]*m//g; s/^  Or a demo: *//p' "$TMP/out")"
-grep -q 'tapekeep v0.1.0 demo$' "$CALLS" || fail "the demo does not start as it is printed"
-line="$(sed -n '/in this window, run this first:/{n;s/^ *//;s/\r$//;p;}' "$TMP/out")"
-[[ "$(env -i HOME="$H" PATH=/usr/bin:/bin sh -c "$line; command -v tapekeep")" == "$BIN/tapekeep" ]] || fail "the line for this window does not work: $line"
 
 new_home linked-shell
 RC="$H/$bash_rc"
 printf 'alias ll=ls' > "$H/dotfiles"
 ln -s "$H/dotfiles" "$RC"
-person 0 --answers ,n
+person 0
 [[ -L "$RC" && "$(cat "$H/dotfiles")" == 'alias ll=ls' ]] || fail "install wrote through a shell file link"
-grep -qF '  export PATH=' "$TMP/out" || fail "no PATH instructions for a linked shell file"
-if grep -qF '>>' "$TMP/out"; then fail "install suggested writing through a link"; fi
 printf '\nexport PATH="%s:$PATH" # added by the Tapekeep installer\n' "$BIN" >> "$H/dotfiles"
 chmod 640 "$H/dotfiles"
 cp "$H/dotfiles" "$H/before"
@@ -403,33 +385,17 @@ cmp "$H/before" "$H/dotfiles" || fail "uninstall changed the link target"
 
 new_home dangling-shell
 ln -s "$H/absent" "$H/$bash_rc"
-person 0 --answers ,n
+person 0
 [[ -L "$H/$bash_rc" && ! -e "$H/absent" ]] || fail "install created the missing target of a shell file link"
 
-new_home person-no
-RC="$H/.bashrc"
-person 0 --answers n,n
-[[ ! -e "$RC" ]] || fail "it wrote into .bashrc after a no"
-if grep -q ' up' "$CALLS"; then fail "it started Tapekeep after a no"; fi
-
-new_home card-enter
-SETTINGS=(HELLO_EXIT=10)
-person 0 --answers n
-[[ "$(tail -n 2 "$CALLS")" == $'tapekeep v0.1.0 up\nfrom a keyboard' ]] || fail "card exit 10 did not start tapekeep up: $(cat "$CALLS")"
-if grep -qF 'Start Tapekeep now' "$TMP/out"; then fail "card exit 10 still asked Start Tapekeep now"; fi
-
-new_home card-quit
-SETTINGS=(HELLO_EXIT=0)
-person 0 --answers n
-if grep -q ' up' "$CALLS"; then fail "card exit 0 started tapekeep up"; fi
-grep -qF 'Next step:' "$TMP/out" && grep -qF 'Your card:' "$TMP/out" || fail "card exit 0 did not print next steps"
-SETTINGS=()
-
+new_home update-service
+run 0 --version v0.1.0 --no-run-demo
 : > "$CALLS"
 VER=v0.2.0
 seed_unit "$BIN/tapekeepd"
 person 0
 if grep -qF '[Y/n]' "$TMP/out"; then fail "an update asked something"; fi
+if grep -q ' setup' "$CALLS"; then fail "an update started setup"; fi
 grep -q 'updated.*from 0.1.0 to 0.2.0' "$TMP/out" || fail "an update does not name both versions"
 grep -q 'systemctl --user restart tapekeepd.service$' "$TMP/out" || fail "an update does not say how to restart the service"
 VER=v0.1.0
@@ -438,7 +404,7 @@ new_home team
 mkdir -p "$CFG"
 echo 'server_url = "https://traces.example.com"' > "$CFG/config.toml"
 person 0 --answers n
-if grep -qF 'Start Tapekeep now' "$TMP/out"; then fail "it offered to start an own archive to somebody in a team"; fi
+if grep -q ' setup\| up' "$CALLS"; then fail "it offered to start setup for somebody already on a team server"; fi
 
 new_home with-sudo
 mkdir -p "$TMP/as-root"
@@ -469,13 +435,15 @@ if [[ "$(id -u)" != 0 ]]; then
 fi
 
 new_home stopped-at-question
+mkdir -p "$CFG"
+echo 'server_url = "https://traces.example.com"' > "$CFG/config.toml"
 (trap '' INT; person 254 --stop-at 'Y/n')
 [[ "$(tail -c 1 "$TMP/out" | od -An -c | tr -d ' ')" == '\n' ]] || fail "Ctrl+C at a question leaves the prompt on the same line"
 
 SETTINGS=(SLOW=1)
 new_home early
-person 0 --early '\n\n' --answers n,n
-if grep -q ' up' "$CALLS"; then fail "an Enter during the download answered the question"; fi
+person 0 --early '\n\n'
+[[ "$(tail -n 2 "$CALLS")" == $'tapekeep v0.1.0 setup --installed-version 0.1.0 --path-hint '"$BIN"$'\nfrom a keyboard' ]] || fail "early Enter broke direct setup handoff: $(cat "$CALLS")"
 
 new_home stopped
 mkdir "$H/tmp"
@@ -487,13 +455,13 @@ person 254 --stop-at downloading
 
 new_home narrow
 SETTINGS=(SLOW=1)
-person 0 --size 30x50 --answers n,n
+person 0 --size 30x50
 if grep -q '╭' "$TMP/out"; then fail "a narrow window got the cassette"; fi
 new_home resized
-person 0 --resize-at downloading --answers n,n
+person 0 --resize-at downloading
 SETTINGS=(LC_ALL=C)
 new_home ascii
-person 0 --answers n,n
+person 0
 if LC_ALL=C grep -q '[^ -~[:space:]'$'\033'']' "$TMP/out"; then fail "a terminal without UTF-8 got other signs"; fi
 echo "[installer-lifecycle] install.sh OK"
 

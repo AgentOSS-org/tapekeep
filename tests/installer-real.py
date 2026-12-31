@@ -242,8 +242,11 @@ def journey(pc):
     check("Verified OpenSSH signature" in out, "the installer checked the signature and finished")
     check(all((pc.bin / n).is_file() for n in pc.names), "both programs are installed")
     commands = suggested(out)
-    check(commands == ["tapekeep audit", "tapekeep up", "tapekeep demo"], "it suggests audit, up and demo")
-    audit, up, demo = commands
+    check(
+        commands == ["tapekeep setup", "tapekeep audit", "tapekeep up", "tapekeep demo"],
+        "it suggests setup, audit, up and demo",
+    )
+    _, audit, up, demo = commands
 
     step(audit)
     check("claude-code           1" in pc.run(audit), "audit found the session")
