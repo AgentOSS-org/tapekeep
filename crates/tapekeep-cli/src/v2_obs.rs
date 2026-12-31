@@ -45,19 +45,19 @@ pub(crate) enum Commands {
     #[command(help_template = SIGNALS_HELP)]
     Signals {
         #[command(subcommand)]
-        action: Option<Signals>,
+        action: Option<Box<Signals>>,
     },
     /// Record a score for a session or a span
-    Score(Score),
+    Score(Box<Score>),
     /// Manage evaluation datasets and promote archived traces
     Dataset {
         #[command(subcommand)]
-        action: Option<Dataset>,
+        action: Option<Box<Dataset>>,
     },
     /// Run a local evaluator or compare two archived runs
     Eval {
         #[command(subcommand)]
-        action: Eval,
+        action: Box<Eval>,
     },
 }
 
@@ -156,6 +156,30 @@ pub(crate) struct ReviewNote {
     review_note: Option<String>,
 }
 
+#[derive(Args)]
+pub(crate) struct PreviewArgs {
+    #[command(flatten)]
+    rule: Rule,
+    #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=200))]
+    limit: u32,
+}
+
+#[derive(Args)]
+pub(crate) struct ProposeArgs {
+    #[command(flatten)]
+    rule: Rule,
+    #[arg(long, value_name = "SLUG", value_parser = nonempty)]
+    name: String,
+    #[arg(long, value_parser = bounded::<1000>)]
+    rationale: String,
+    #[arg(long, default_value = "")]
+    description: String,
+    #[arg(long, default_value = "medium", value_parser = ["high", "medium", "info"])]
+    severity: String,
+    #[arg(long, value_name = "UID", num_args = 1.., value_parser = nonempty)]
+    sample: Vec<String>,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Signals {
     /// List signal rules and hit counts
@@ -173,28 +197,10 @@ pub(crate) enum Signals {
     Test { id_or_name: String },
     /// Try an unsaved rule without saving hits or changing the archive
     #[command(help_template = PREVIEW_HELP)]
-    Preview {
-        #[command(flatten)]
-        rule: Rule,
-        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=200))]
-        limit: u32,
-    },
+    Preview(Box<PreviewArgs>),
     /// Submit a signal for owner or admin review
     #[command(help_template = PROPOSE_HELP)]
-    Propose {
-        #[command(flatten)]
-        rule: Rule,
-        #[arg(long, value_name = "SLUG", value_parser = nonempty)]
-        name: String,
-        #[arg(long, value_parser = bounded::<1000>)]
-        rationale: String,
-        #[arg(long, default_value = "")]
-        description: String,
-        #[arg(long, default_value = "medium", value_parser = ["high", "medium", "info"])]
-        severity: String,
-        #[arg(long, value_name = "UID", num_args = 1.., value_parser = nonempty)]
-        sample: Vec<String>,
-    },
+    Propose(Box<ProposeArgs>),
     /// List proposals and their preview counts (requires read access)
     #[command(help_template = "{about}
 
@@ -216,7 +222,7 @@ Optional changes before approval
   --name <SLUG>  --description <TEXT>  --severity high|medium|info
   --rule-json <JSON>  Replace the proposed rule
   --disabled          Create the signal turned off")]
-    Approve(Approval),
+    Approve(Box<Approval>),
     /// Close a pending proposal without creating a signal (owner or admin)
     #[command(
         help_template = "{about}\n\nUsage: tapekeep signals dismiss <PROPOSAL_ID> [--note <TEXT>] [--json]"
@@ -283,7 +289,7 @@ pub(crate) enum Dataset {
 #[derive(Subcommand)]
 pub(crate) enum Eval {
     /// Run a trusted shell command once for each case and save the results
-    Run(Run),
+    Run(Box<Run>),
     /// Compare two saved runs
     Compare {
         baseline_run_uid: String,
@@ -707,7 +713,8 @@ impl Api {
                 let body = self.read(test).await?;
                 self.show_matches(&body, &["session_uid", "title", "reason"]);
             }
-            Signals::Preview { rule, limit } => {
+            Signals::Preview(args) => {
+                let PreviewArgs { rule, limit } = *args;
                 let preview = self
                     .http
                     .post(self.url(&["signals", "preview"])?)
@@ -715,14 +722,15 @@ impl Api {
                 let body = self.send(preview, Access::SignalDraft).await?;
                 self.show_matches(&body, &["session_uid", "event_uid", "title", "reason"]);
             }
-            Signals::Propose {
-                rule,
-                name,
-                rationale,
-                description,
-                severity,
-                sample,
-            } => {
+            Signals::Propose(args) => {
+                let ProposeArgs {
+                    rule,
+                    name,
+                    rationale,
+                    description,
+                    severity,
+                    sample,
+                } = *args;
                 if sample.len() > 10 {
                     return Err(invalid("Supply at most 10 session UIDs with --sample."));
                 }
@@ -763,7 +771,7 @@ impl Api {
                 }
             }
             Signals::Approve(changes) => {
-                self.review(&changes.proposal_id, "approve", &changes)
+                self.review(&changes.proposal_id, "approve", changes.as_ref())
                     .await?
             }
             Signals::Dismiss { proposal_id, note } => {
@@ -982,17 +990,18 @@ const ITEM_FIELDS: &[&str] = &[
 impl Commands {
     pub fn read_override(&self) -> Option<String> {
         let token = match self {
-            Self::Signals {
-                action:
-                    Some(
-                        Signals::Preview { .. }
-                        | Signals::Propose { .. }
-                        | Signals::Proposals { .. },
-                    ),
-            } => std::env::var("TAPEKEEP_READ_TOKEN").ok(),
-            Self::Eval {
-                action: Eval::Run(run),
-            } => run.read_token.clone(),
+            Self::Signals { action: Some(act) }
+                if matches!(
+                    act.as_ref(),
+                    Signals::Preview(_) | Signals::Propose(_) | Signals::Proposals { .. }
+                ) =>
+            {
+                std::env::var("TAPEKEEP_READ_TOKEN").ok()
+            }
+            Self::Eval { action } => match action.as_ref() {
+                Eval::Run(run) => run.read_token.clone(),
+                Eval::Compare { .. } => None,
+            },
             _ => None,
         };
         token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
@@ -1001,13 +1010,13 @@ impl Commands {
     pub async fn execute(self, api: &Api, config_dir: &Path, state_dir: &Path) -> Result<()> {
         match self {
             Self::Sql { sql, format, limit } => api.sql(&sql, format, limit).await,
-            Self::Signals { action } => api.signals(action.unwrap_or(Signals::List)).await,
+            Self::Signals { action } => api.signals(action.map_or(Signals::List, |a| *a)).await,
             Self::Score(mut score) => {
                 let redactor = load_redactor_with_mode(config_dir, state_dir, true)?;
                 let scrub = |text: String| redactor.scrub_text(&text, false).text;
                 score.label = score.label.map(scrub);
                 score.comment = score.comment.map(scrub);
-                let mut body = serde_json::to_value(score).map_err(map_anyhow_error)?;
+                let mut body = serde_json::to_value(score.as_ref()).map_err(map_anyhow_error)?;
                 body["source"] = "human".into();
                 api.show(
                     &api.post(&["scores"], &body).await?,
@@ -1023,25 +1032,22 @@ impl Commands {
                 );
                 Ok(())
             }
-            Self::Dataset { action } => api.dataset(action.unwrap_or(Dataset::List)).await,
-            Self::Eval {
-                action: Eval::Run(run),
-            } => api.run(run, config_dir, state_dir).await,
-            Self::Eval {
-                action:
-                    Eval::Compare {
-                        baseline_run_uid,
-                        candidate_run_uid,
-                    },
-            } => {
-                let diff = api.compare(&baseline_run_uid, &candidate_run_uid).await?;
-                if api.json {
-                    println!("{diff:#}");
-                    Ok(())
-                } else {
-                    show_comparison(diff)
+            Self::Dataset { action } => api.dataset(action.map_or(Dataset::List, |a| *a)).await,
+            Self::Eval { action } => match *action {
+                Eval::Run(run) => api.run(*run, config_dir, state_dir).await,
+                Eval::Compare {
+                    baseline_run_uid,
+                    candidate_run_uid,
+                } => {
+                    let diff = api.compare(&baseline_run_uid, &candidate_run_uid).await?;
+                    if api.json {
+                        println!("{diff:#}");
+                        Ok(())
+                    } else {
+                        show_comparison(diff)
+                    }
                 }
-            }
+            },
         }
     }
 }

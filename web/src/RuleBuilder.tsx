@@ -241,7 +241,7 @@ function Limits({ rule, problems, update }: { rule: Rule; problems: Problems; up
                   write(parts.includes(x) ? parts.filter((y) => y !== x) : [...parts, x], prefix)
                 }
               >
-                {x.replace("\\", "")}
+                {x.replace(/\\/g, "")}
               </button>
             ))}
           </div>
