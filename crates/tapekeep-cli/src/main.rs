@@ -4636,6 +4636,7 @@ async fn run_legacy_commands(
             {
                 println!("Tapekeep is not set up yet.");
                 println!("  Run `tapekeep setup` to configure your archive and start recording.");
+                print_amp("Amp              : ", &cfg, &state_dir);
                 print_claude_folders(&not_read);
             } else {
                 println!(

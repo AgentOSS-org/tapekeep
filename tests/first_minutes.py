@@ -165,6 +165,8 @@ class Terminal:
 
     def run(self, line, seconds=60, until=None, answers={}):
         before, asked, began, answers = self.text(), [], time.monotonic(), dict(answers)
+        with self.lock:
+            raw_before = len(self.raw)
         before_save, before_keep = before.count("save image"), before.count("keep them")
         self.kinds, typed_at, again = [], began, False
         self.send(line)
@@ -174,6 +176,8 @@ class Terminal:
             last = self.last_line()
             now = self.text()
             vis = self.visible()
+            with self.lock:
+                new_raw = "".join(self.raw[raw_before:])
             if now.count("save image") > before_save and now.count("keep them") > before_keep and "card" not in asked:
                 asked.append("card")
                 self.kinds.append("card")
@@ -182,7 +186,7 @@ class Terminal:
                 typed_at = time.monotonic()
                 time.sleep(.2)
                 continue
-            if "Set up · 1 of 2" in vis and "↵ select" in vis and "setup-1" not in asked:
+            if "Set up · 1 of 2" in new_raw and "Set up · 1 of 2" in vis and "↵ select" in vis and "setup-1" not in asked:
                 asked.append("setup-1")
                 self.kinds.append("setup-1")
                 print(f"(setup 1/2 shown {time.monotonic() - typed_at:.1f} s after the last key)", flush=True)
@@ -190,7 +194,7 @@ class Terminal:
                 typed_at = time.monotonic()
                 time.sleep(.2)
                 continue
-            if "Set up · 2 of 2" in vis and "setup-2" not in asked:
+            if "Set up · 2 of 2" in new_raw and "Set up · 2 of 2" in vis and "setup-2" not in asked:
                 asked.append("setup-2")
                 self.kinds.append("setup-2")
                 print(f"(setup 2/2 shown {time.monotonic() - typed_at:.1f} s after the last key)", flush=True)
