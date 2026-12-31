@@ -8,9 +8,14 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ### Added
 
-- **Per-developer collector status.** `tapekeep watch` now sends periodic heartbeats (`POST /v1/collector/heartbeat`) and a shutdown notice on exit; `GET /v1/collectors/status` reports whether each team member's recorder is `recording`, `stopped`, `offline`, or `never`.
-- **Estimated trace & span costs.** Sessions with known model and token counts now receive estimated `cost_usd` values marked with `cost_estimated: true` at ingest (always overridden by reported costs) across SQLite, PostgreSQL, `v_traces`, and `v_spans`.
-- **Signals & cost backfill.** Added `POST /v1/signals/backfill` and `tapekeep signals backfill` to idempotently evaluate enabled signal rules and fill missing estimated costs across existing visible sessions.
+- **Per-developer collector status.** `tapekeep watch` now sends periodic heartbeats (`POST /v1/collector/heartbeat`) and a shutdown notice on exit; `GET /v1/collectors/status` reports whether each team member's recorder is `recording`, `stopped`, `offline`, or `never`, surfaced in the console header and developer sidebar.
+- **Estimated trace & span costs.** Sessions with known model and token counts now receive estimated `cost_usd` values marked with `cost_estimated: true` at ingest (always overridden by reported costs) across SQLite, PostgreSQL, `v_traces`, and `v_spans`, and the console distinguishes estimated costs visually (`~$…` / `est.`).
+- **Signals & cost backfill.** Added `POST /v1/signals/backfill`, `tapekeep signals backfill`, and a "Backfill existing traces" button in the Signals view to idempotently evaluate enabled signal rules and fill missing estimated costs across existing visible sessions.
+- **Console column tooltips & clearer time label.** Added accessible keyboard- and click-safe help tooltips across Traces, Signals, Evals, and SQL tables, and renamed the trace list `Latency` column to `Duration`.
+
+### Fixed
+
+- **SQL Workbench run confirmation & console error display.** `Run Query` now confirms every run with a live attempt counter and timestamp even on sub-millisecond queries, places SQL errors inline directly beneath the editor with a stale-result badge on prior results, surfaces structured server remediation hints across the console, keeps export and dataset-case errors in-page without losing context, clears stale rows on failed trace filters, and dismisses the admin token banner when that token is revoked.
 
 ## [1.1.0] - 2026-12-31
 
