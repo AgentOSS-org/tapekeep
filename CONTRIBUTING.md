@@ -52,6 +52,10 @@ out of this release, including patches received privately or through forks.
    ./tests/gates.sh
    ```
 
+### Release notes
+
+Add a line for users under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), in the same pull request as the change. If nobody can notice the change, add the label `no-changelog` to the pull request instead. CI asks for one of the two.
+
 ### Tests with random input
 
 Some tests make up new input on every run ([proptest](https://docs.rs/proptest)). They try few cases by default.
