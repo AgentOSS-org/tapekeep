@@ -1,0 +1,16 @@
+[build-system]
+requires = ["flit_core>=3.11,<4"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "tapekeep-sdk"
+version = "0.1.0"
+description = "Redacted OTLP spans and scores for Tapekeep"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = []
+
+[tool.flit.module]
+name = "tapekeep_sdk"

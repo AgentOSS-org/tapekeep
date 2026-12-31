@@ -93,6 +93,8 @@ macro_rules! print {
     ($($arg:tt)*) => { note_print(&write!(io::stdout(), $($arg)*)) };
 }
 
+mod v2_obs;
+
 fn print_failed(written: &io::Result<()>) -> Option<&io::Error> {
     written
         .as_ref()
@@ -138,6 +140,11 @@ Search & Export:
   show         Inspect one archived session from tapekeepd
   failures     List top recurring tool failures from tapekeepd
   stats        Show aggregate archive statistics from tapekeepd
+  sql          Query archive views with read-only SQL
+  signals      Inspect signal rules, recent hits and dry-run matches
+  score        Record a score for a session or span
+  dataset      Manage evaluation datasets and promote archived traces
+  eval         Run a local evaluator or compare two archived runs
   export       Export archived slices (jsonl, parquet, chat-openai, chat-anthropic, eval-cases, raw-bundle)
 
 Collect & Connect:
@@ -231,6 +238,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Observability(v2_obs::Commands),
     #[command(about = "Scan read-only for local AI coding harnesses without uploading anything")]
     Discover {
         #[arg(
@@ -1585,7 +1594,7 @@ async fn main() {
         Err(err) => err.exit(),
     };
     let json_mode = cli.json;
-    if let Err(err) = run_cli(cli).await {
+    if let Err(err) = Box::pin(run_cli(cli)).await {
         err.print_stderr(json_mode);
         std::process::exit(err.exit_code());
     }
@@ -3118,6 +3127,14 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
             Ok(())
         }
 
+        Command::Observability(command) => {
+            let http = build_pinned_client().map_err(map_anyhow_error)?;
+            let (url, token) =
+                resolve_remote_for_read(&http, &config_dir, cli.url, cli.token).await?;
+            let api = v2_obs::Api::new(http, &url, token, json_mode)?;
+            command.execute(&api, &config_dir, &state_dir).await
+        }
+
         Command::Stats => {
             let http = build_pinned_client().map_err(map_anyhow_error)?;
             let (url, tok) =
@@ -3327,6 +3344,7 @@ async fn run_legacy_commands(
         | Command::Search { .. }
         | Command::Show { .. }
         | Command::Failures { .. }
+        | Command::Observability(_)
         | Command::Stats
         | Command::Export { .. } => {}
 

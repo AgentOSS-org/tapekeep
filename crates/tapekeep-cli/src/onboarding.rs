@@ -544,7 +544,7 @@ pub fn render_completions(shell: &str) -> Result<&'static str, CliError> {
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(r#"_tapekeep_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
-  local cmds="discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions update uninstall"
+  local cmds="discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats sql signals score dataset eval export mcp feedback doctor completions update uninstall"
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
   fi
@@ -574,6 +574,11 @@ _tapekeep() {
     'show:Inspect one archived session'
     'failures:List top recurring tool failures'
     'stats:Show archive statistics'
+    'sql:Query archive views with read-only SQL'
+    'signals:Inspect signal rules and matches'
+    'score:Record a session or span score'
+    'dataset:Manage evaluation datasets'
+    'eval:Run or compare evaluations'
     'export:Export sessions to parquet, jsonl, chat, eval-cases, or raw-bundle'
     'mcp:Stdio MCP bridge and harness config generator'
     'feedback:Opt-in default-OFF redacted feedback reporting'
@@ -587,7 +592,7 @@ _tapekeep() {
 compdef _tapekeep tapekeep
 "#),
         "fish" => Ok(r#"complete -c tapekeep -f
-for cmd in discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats export mcp feedback doctor completions update uninstall
+for cmd in discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats sql signals score dataset eval export mcp feedback doctor completions update uninstall
   complete -c tapekeep -n "__fish_use_subcommand" -a $cmd
 end
 "#),
