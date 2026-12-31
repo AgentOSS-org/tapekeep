@@ -1,7 +1,7 @@
 (function () {
   var saved = null;
   try {
-    saved = window.localStorage.getItem("theme");
+    saved = window.localStorage.getItem("tapekeep-console-theme");
   } catch {
     // why: private browsing or blocked storage must never block first paint
   }

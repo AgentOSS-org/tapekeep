@@ -1,12 +1,11 @@
 import { ColHelp } from "./ColHelp";
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type SignalMode,
   type SignalRule,
-  type SignalSeverity,
+  type SignalProposal,
   type SignalTestResult,
   backfillSignals,
-  createSignal,
   deleteSignal,
   fetchSignals,
   isUnreachable,
@@ -14,10 +13,10 @@ import {
   testSignal,
   updateSignal,
 } from "./api";
-import { prettyJson } from "./format";
+import { RuleBuilder } from "./RuleBuilder";
+import { Proposals } from "./Proposals";
+import { initial } from "./ruleData";
 import {
-  Drawer,
-  Field,
   type LiveFeed,
   Modal,
   PageHead,
@@ -37,10 +36,8 @@ import {
   hitsBadge,
   isBuiltInSignal,
   isJudgeRule,
-  parseRuleJson,
   ruleExpression,
   severityTone,
-  signalNameProblem,
   sparkBars,
   sparkDayLabel,
 } from "./signals";
@@ -200,210 +197,6 @@ function SignalCard({
   );
 }
 
-const JUDGE_PROMPT = "Flag if the agent invented a CLI flag or API field not seen in prior tool output.";
-
-function NewSignalDrawer({
-  rules,
-  startMode,
-  onClose,
-  onCreated,
-}: {
-  readonly rules: ReadonlyArray<SignalRule>;
-  readonly startMode: SignalMode;
-  readonly onClose: () => void;
-  readonly onCreated: (rule: SignalRule) => void;
-}) {
-  const templates = useMemo(() => rules.filter((r) => r.mode === "deterministic"), [rules]);
-  const [mode, setMode] = useState<SignalMode>(startMode);
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [severity, setSeverity] = useState<SignalSeverity>("medium");
-  const [template, setTemplate] = useState(templates[0]?.signal_id ?? "");
-  const [ruleText, setRuleText] = useState(() => prettyJson(templates[0]?.rule_json ?? {}));
-  const [prompt, setPrompt] = useState(JUDGE_PROMPT);
-  const [webhook, setWebhook] = useState("");
-  const [enabled, setEnabled] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<AlertMessage | null>(null);
-
-  const taken = useMemo(() => rules.map((r) => r.name), [rules]);
-  const nameProblem = name ? signalNameProblem(name, taken) : null;
-  const parsed = mode === "deterministic" ? parseRuleJson(ruleText) : null;
-
-  const pickTemplate = (signalId: string) => {
-    setTemplate(signalId);
-    const from = templates.find((r) => r.signal_id === signalId);
-    if (from) setRuleText(prettyJson(from.rule_json ?? {}));
-  };
-
-  const submit = async (ev: FormEvent) => {
-    ev.preventDefault();
-    const problem = signalNameProblem(name, taken);
-    if (problem) {
-      setError(problem);
-      return;
-    }
-    if (parsed && !parsed.ok) {
-      setError(parsed.problem);
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      onCreated(
-        await createSignal({
-          name: name.trim(),
-          description: description.trim(),
-          mode,
-          rule_json: parsed?.ok ? parsed.value : { prompt: prompt.trim() },
-          severity,
-          // why: the server keeps a judge rule off, and answers 400 to a request that turns one on
-          enabled: mode === "deterministic" && enabled,
-          webhook_url: webhook.trim() || null,
-        }),
-      );
-    } catch (err) {
-      setError(errorText(err, "The rule was not created."));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Drawer
-      title="New signal rule"
-      sub={mode === "llm"
-        ? "Saved disabled with your rules (not run yet)"
-        : "Runs inside tapekeepd on every trace it ingests"}
-      onClose={onClose}
-      footer={
-        <>
-          <ErrorAlert error={error} />
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" form="new-signal" className="btn btn-primary" disabled={busy}>
-            {busy ? "Creating..." : "Create rule"}
-          </button>
-        </>
-      }
-    >
-      <form id="new-signal" className="form-stack" onSubmit={(ev) => void submit(ev)}>
-        <div>
-          <div className="form-label">Mode</div>
-          <div className="seg-group" role="group" aria-label="Rule mode">
-            <button
-              type="button"
-              className="seg-btn"
-              aria-pressed={mode === "deterministic"}
-              onClick={() => setMode("deterministic")}
-            >
-              Deterministic (0-LLM)
-            </button>
-            <button
-              type="button"
-              className="seg-btn"
-              aria-pressed={mode === "llm"}
-              onClick={() => setMode("llm")}
-            >
-              LLM judge (stored only)
-            </button>
-          </div>
-        </div>
-        <Field label="Name" hint={nameProblem ?? "Shown on trace rows and in signal:<name> filters."}>
-          <input
-            className="input"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="cost-spike"
-            aria-invalid={nameProblem !== null}
-            required
-          />
-        </Field>
-        <Field label="Description">
-          <input
-            className="input"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="What it catches, in one sentence"
-          />
-        </Field>
-        <Field label="Severity">
-          <select
-            className="select"
-            value={severity}
-            onChange={(e) => setSeverity(e.target.value as SignalSeverity)}
-          >
-            <option value="high">high</option>
-            <option value="medium">medium</option>
-            <option value="info">info</option>
-          </select>
-        </Field>
-        {mode === "deterministic" ? (
-          <>
-            {templates.length > 0 ? (
-              <Field label="Start from" hint="Copies that rule's parameters; change the thresholds below.">
-                <select className="select" value={template} onChange={(e) => pickTemplate(e.target.value)}>
-                  {templates.map((r) => (
-                    <option key={r.signal_id} value={r.signal_id}>
-                      {r.name}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            ) : null}
-            <Field
-              label="Rule (JSON)"
-              hint={parsed && !parsed.ok ? parsed.problem : "The server checks the rule when you create it."}
-            >
-              <textarea
-                className="code-input"
-                rows={8}
-                spellCheck={false}
-                value={ruleText}
-                onChange={(e) => setRuleText(e.target.value)}
-                aria-invalid={parsed !== null && !parsed.ok}
-              />
-            </Field>
-            <label className="check-row">
-              <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-              <span>Enable as soon as it is created</span>
-            </label>
-          </>
-        ) : (
-          <>
-            <Field label="Judge prompt" hint="Saved with the rule as written. Nothing reads it yet.">
-              <textarea
-                className="code-input"
-                rows={5}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                required
-              />
-            </Field>
-            <div className="notice notice-inline" role="note">
-              {JUDGE_NOT_RUN} This one is saved disabled, sends nothing to any model, and cannot be
-              turned on or tested in this version.
-            </div>
-          </>
-        )}
-        <Field
-          label="Webhook URL"
-          hint="Optional. Saved with the rule and shown to owners and admins only. This tapekeepd does not post hits to it."
-        >
-          <input
-            className="input"
-            type="url"
-            value={webhook}
-            onChange={(e) => setWebhook(e.target.value)}
-            placeholder="https://hooks.example.com/..."
-          />
-        </Field>
-      </form>
-    </Drawer>
-  );
-}
-
 interface TestRun {
   readonly rule: SignalRule;
   readonly result: SignalTestResult | null;
@@ -489,6 +282,8 @@ export function SignalsView({
   const [backfilling, setBackfilling] = useState(false);
   const [backfillNotice, setBackfillNotice] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [proposal, setProposal] = useState<SignalProposal | null>(null);
+  const [revision, setRevision] = useState(0);
   const [drawer, setDrawer] = useState<SignalMode | null>(null);
   const [testRun, setTestRun] = useState<TestRun | null>(null);
   const changed = useRef(onChanged);
@@ -674,6 +469,11 @@ export function SignalsView({
             )
           ) : (
             <>
+              <Proposals canManage={canManage} live={live} revision={revision}
+                onOpenSession={onOpenSession}
+                onEdit={p => { setProposal(p); setDrawer(p.mode); }}
+                onReviewed={message => { showToast(message); setRevision(n => n + 1); void load(); }}
+              />
               <div className="stat-strip" aria-label="Signal totals">
                 <div className="sum-cell">
                   <ColHelp label="Rules" tip="All saved signal rules, including disabled rules." />
@@ -721,7 +521,7 @@ export function SignalsView({
                       A plain-English semantic judge. You can save its prompt as a rule now; no part
                       of Tapekeep runs judge rules yet. No judge rule exists.
                     </div>
-                    <pre className="signal-rule">{`prompt: ${JSON.stringify(JUDGE_PROMPT)}`}</pre>
+                    <pre className="signal-rule">{`prompt: ${JSON.stringify(initial.llm.prompt)}`}</pre>
                     <div className="signal-foot">
                       <span className="signal-meta">Stays off · sends nothing to any model</span>
                       {canManage ? (
@@ -739,13 +539,16 @@ export function SignalsView({
       )}
 
       {drawer && rules ? (
-        <NewSignalDrawer
+        <RuleBuilder
+          proposal={proposal}
           rules={rules}
           startMode={drawer}
-          onClose={() => setDrawer(null)}
+          onClose={() => { setDrawer(null); setProposal(null); }}
           onCreated={(rule) => {
             setDrawer(null);
-            showToast(`Created rule ${rule.name}`);
+            setProposal(null);
+            setRevision(n => n + 1);
+            showToast(`${proposal ? "Approved" : "Created"} rule ${rule.name}`);
             void load();
           }}
         />
