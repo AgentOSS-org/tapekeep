@@ -383,6 +383,7 @@ async fn main() -> Result<()> {
             public_url: None,
             mcp_oauth: Default::default(),
         };
+        let live = Arc::clone(&state.store);
         let app = build_router(state);
         let listener = TcpListener::bind(listen).await?;
         let bound = listener.local_addr()?;
@@ -398,7 +399,7 @@ async fn main() -> Result<()> {
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(live))
         .await;
         let _ = std::fs::remove_dir_all(&demo_dir);
         res?;
@@ -471,6 +472,7 @@ async fn main() -> Result<()> {
                 public_url,
                 mcp_oauth: Default::default(),
             };
+            let live = Arc::clone(&state.store);
             let app = build_router(state);
             let listener = TcpListener::bind(listen).await?;
             let app = match &mut only {
@@ -488,7 +490,7 @@ async fn main() -> Result<()> {
                 listener,
                 app.into_make_service_with_connect_info::<Connection>(),
             )
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(shutdown_signal(live))
             .await?;
         }
         Command::Init {
@@ -759,7 +761,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(store: Arc<dyn ArchiveStore>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -778,6 +780,7 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = term => {},
     }
+    store.end_live_events();
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

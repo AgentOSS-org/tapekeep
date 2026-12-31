@@ -623,6 +623,10 @@ impl MessageEvents<'_> {
             files_touched: vec![],
             redaction_count: 0,
             raw_verbatim_json: bounded_json(raw),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         });
         &mut self.events[position]
     }
