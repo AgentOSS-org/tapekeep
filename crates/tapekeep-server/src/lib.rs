@@ -1,5 +1,6 @@
 pub mod console;
 pub mod mcp_oauth;
+mod observability;
 pub mod own_server;
 pub mod tokens_css;
 
@@ -182,6 +183,9 @@ fn routes() -> Router<AppState> {
         .route("/sessions", get(console_protected_spa))
         .route("/session/{uid}", get(console_protected_spa))
         .route("/failures", get(console_protected_spa))
+        .route("/signals", get(console_protected_spa))
+        .route("/evals", get(console_protected_spa))
+        .route("/sql", get(console_protected_spa))
         .route("/settings/admin", get(console_admin_spa))
         .route("/v1/openapi.json", get(api_openapi))
         .route("/v1/me", get(api_me))
@@ -197,6 +201,7 @@ fn routes() -> Router<AppState> {
         .route("/v1/export", get(api_export))
         .route("/v1/admin/tokens/{id}/revoke", post(api_revoke_token))
         .route("/mcp", post(mcp_endpoint))
+        .merge(observability::routes())
         .merge(mcp_oauth::routes())
         .fallback(unknown_path)
         .method_not_allowed_fallback(wrong_method)
@@ -360,7 +365,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
     let servers = public_url
         .map(|u| json!([{ "url": u }]))
         .unwrap_or_else(|| json!([]));
-    json!({
+    let mut spec = json!({
         "openapi": "3.1.0",
         "info": {
             "title": "Tapekeep Archive API",
@@ -375,7 +380,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/openapi.json": { "get": { "summary": "This list of paths, as OpenAPI 3.1" } },
             "/v1/me": { "get": { "summary": "Who the token or the signed-in browser belongs to, and what it may do" } },
             "/v1/ingest/batches": { "post": { "summary": "Idempotently ingest a zstd-compressed redacted batch" } },
-            "/v1/sessions": { "get": { "summary": "Search and list archived sessions; `kind` keeps main sessions or sub-agents, `family=true` adds how many sub-agents each has and the chats it belongs to" } },
+            "/v1/sessions": { "get": { "summary": "Search and list archived sessions, each with its signals, average score, duration and cost; `kind` keeps main sessions or sub-agents, `family=true` adds how many sub-agents each has and the chats it belongs to" } },
             "/v1/sessions/{uid}": { "get": { "summary": "Inspect one archived session turn by turn" } },
             "/v1/failures": { "get": { "summary": "Aggregate top recurring tool errors" } },
             "/v1/stats": { "get": { "summary": "Aggregate archive session, token, and storage stats" } },
@@ -385,7 +390,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/admin/overview": { "get": { "summary": "People, tokens and the audit log. Needs an owner or admin" } },
             "/v1/admin/tokens": { "post": { "summary": "Make a token for `actor_handle` with one `scope`: ingest, read, mcp_read, export or admin. read, mcp_read and export allow the same reading. The answer shows it once" } },
             "/v1/admin/tokens/{id}/revoke": { "post": { "summary": "Atomically revoke a scoped bearer token" } },
-            "/mcp": { "post": { "summary": "Read-only 5-tool Streamable HTTP MCP endpoint. A 401 names where to sign in, so MCP clients can open the browser" } },
+            "/mcp": { "post": { "summary": "Read-only Streamable HTTP MCP endpoint. A 401 names where to sign in, so MCP clients can open the browser" } },
             "/.well-known/oauth-protected-resource": { "get": { "summary": "Where MCP clients sign in for /mcp (RFC 9728)" } },
             "/.well-known/oauth-protected-resource/mcp": { "get": { "summary": "The same, at the address RFC 9728 gives for /mcp" } },
             "/.well-known/oauth-authorization-server": { "get": { "summary": "OAuth endpoints and what they support (RFC 8414)" } },
@@ -396,7 +401,13 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             },
             "/oauth/token": { "post": { "summary": "Exchange the one-time code for an `mcp_read` token" } }
         }
-    })
+    });
+    if let (Some(paths), serde_json::Value::Object(more)) =
+        (spec["paths"].as_object_mut(), observability::describe())
+    {
+        paths.extend(more);
+    }
+    spec
 }
 
 async fn healthz(State(state): State<AppState>, proof: own_server::Proof) -> Response {
@@ -2792,23 +2803,27 @@ mod tests {
     #[test]
     fn the_api_description_names_every_route() {
         let described = api_description(None);
-        let source = include_str!("lib.rs");
-        let start = source.find("fn routes()").unwrap();
-        let end = start + source[start..].find("\n}\n").unwrap();
         let mut seen = 0;
-        for route in source[start..end].split(".route(").skip(1) {
-            let path = route.split('"').nth(1).unwrap();
-            if !path.starts_with("/v1/") && path != "/mcp" {
-                continue;
-            }
-            seen += 1;
-            for method in ["get", "post"] {
-                let is_there = route.contains(&format!("{method}("));
-                let is_named = described["paths"][path][method]["summary"].is_string();
-                assert_eq!(is_there, is_named, "{method} {path}");
+        for source in [include_str!("lib.rs"), include_str!("observability.rs")] {
+            let start = source.find("fn routes()").unwrap();
+            let end = start + source[start..].find("\n}\n").unwrap();
+            for route in source[start..end].split(".route(").skip(1) {
+                let path = route.split('"').nth(1).unwrap();
+                if !path.starts_with("/v1/") && path != "/mcp" {
+                    continue;
+                }
+                seen += 1;
+                for method in ["get", "post", "patch", "delete"] {
+                    let is_there = route.contains(&format!("{method}("));
+                    let is_named = described["paths"][path][method]["summary"].is_string();
+                    assert_eq!(is_there, is_named, "{method} {path}");
+                }
             }
         }
-        assert!(seen > 10, "only {seen} routes found");
+        let paths = described["paths"].as_object().unwrap().keys();
+        let named = paths.filter(|p| p.starts_with("/v1/") || *p == "/mcp");
+        assert_eq!(named.count(), seen, "a path is described that is not there");
+        assert!(seen > 25, "only {seen} routes found");
     }
 
     #[tokio::test]
