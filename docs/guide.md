@@ -1,6 +1,6 @@
 # Tapekeep guide
 
-[Quick start](../README.md) · [Search and export](#search-and-export) · [Supported tools](#supported-coding-tools) · [JSONL](#import-your-own-sessions) · [OpenTelemetry](#collect-opentelemetry) · [Build from source](#build-from-source)
+[Quick start](../README.md) · [Search and export](#search-and-export) · [Signals](#preview-and-propose-signals) · [Supported tools](#supported-coding-tools) · [JSONL](#import-your-own-sessions) · [OpenTelemetry](#collect-opentelemetry) · [Build from source](#build-from-source)
 
 ## Excluding sessions
 
@@ -84,10 +84,10 @@ On a team server, an owner or admin makes the token in the console or with `tape
 
 | Scope | What the token can do |
 | --- | --- |
-| `ingest` | Send sessions. It cannot read anything. |
+| `ingest` | Send sessions. It can also preview rules, propose signals and list proposals. |
 | `read` | Read every session that the person may see: search, console data, MCP and exports. |
 | `mcp_read`, `export` | The same as `read`. The name only says what you made the token for. |
-| `admin` | The same as `read`. If the person is an owner or admin, the token can also make and revoke tokens and show the audit log. |
+| `admin` | The same as `read`. If the person is an owner or admin, the token can also make and revoke tokens and show the audit log. Owners and admins can also approve or dismiss signal proposals. |
 
 The server also supports Streamable HTTP at `/mcp`. The tools are `search_traces`, `get_trace`, `top_failures`, `trace_stats`, `export_slice` and `send_feedback`. Feedback is off by default.
 
@@ -100,6 +100,58 @@ curl -H "Authorization: Bearer $TAPEKEEP_TOKEN" \
   -H "X-Tapekeep-Protocol: 1" \
   "http://127.0.0.1:7620/v1/sessions?limit=20"
 ```
+
+## Preview and propose signals
+
+A signal flags a session when it meets a rule. Run `tapekeep signals` to see saved rules and `tapekeep signals hits` to see what they found. To try a new rule, preview it on up to 200 recent sessions you can see. The archive saves neither the rule nor the matches.
+
+```sh
+tapekeep signals preview --kind event_match --event-kind tool_call \
+  --tool '^bash$' --tool-status error --min-matches 2 --limit 50
+tapekeep signals preview --kind trace_metric --metric cost_usd --op gt --value 2.5
+tapekeep signals preview --rule-json '{"kind":"scope_drift","paths":"auth/|migrations/"}' --json
+```
+
+Use either `--kind` with the flags below or `--rule-json` with a JSON object. Both forms work for `preview` and `propose`. These checks run without an LLM.
+
+| Kind | What to look for |
+| --- | --- |
+| `event_match` | Give at least one of `--event-kind` (repeatable), `--tool` (tool name regex), `--tool-status error\|ok` or `--pattern` (text or tool error regex). All supplied filters must match the same event. `--min-matches` defaults to 1 and accepts up to 1,000. |
+| `trace_metric` | Give `--metric`, `--op` and `--value`. Narrow the search with `--repo-pattern` (regex) or `--harness` (exact name). |
+| `retry_loop` | Repeated failures of the same tool. `--min-consecutive` defaults to 3 and accepts 2 through 1,000. |
+| `cache_thrash` | High input usage with little reuse. `--min-input-tokens` defaults to 80000 and `--max-cache-ratio` to 0.25 (25%). |
+| `secret_in_prompt` | Hidden secrets. `--min-redactions` defaults to 1. |
+| `scope_drift` | A touched file path matches the regex in `--paths`. |
+| `latency_spike` | Set `--max-ttft-ms` for time to first token, `--max-duration-ms` for total time, or both. Either limit can trigger a match. |
+
+For `--event-kind`, choose `user_msg`, `assistant_msg`, `thinking`, `tool_call`, `tool_result`, `error`, `usage`, `system` or `summary`. Repeating the flag accepts any of the listed kinds. Regular expressions use Rust syntax and match case by default. Prefix a pattern with `(?i)` to ignore case.
+
+For `--metric`, compare `cost_usd`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `tool_call_count`, `error_count` or `duration_ms` to a nonnegative number with `gt`, `gte`, `lt`, `lte`, `eq` or `neq`. Compare `primary_model` or `harness` to text with `eq`, `neq`, `contains` or `matches` (regex).
+
+### Submit and review a proposal
+
+Check the pending list for duplicates first. A proposal records your reason and a fresh preview count. It stays pending until an owner or admin reviews it.
+
+```sh
+tapekeep signals proposals
+tapekeep signals propose --name costly-session --severity high \
+  --rationale 'Review sessions that exceed our per-task budget' \
+  --kind trace_metric --metric cost_usd --op gt --value 2.5
+tapekeep signals proposals --status all --limit 20 --json
+```
+
+Add an optional `--description` and up to ten example session IDs with `--sample UID1 UID2`. Severity is `medium` by default, with `high` and `info` also available. Filter by `--status pending`, `approved`, `dismissed` or `all`. The list defaults to 50 pending proposals and accepts `--limit` from 1 to 200.
+
+Review the proposed rule and samples in the JSON list, then use its `proposal_id` in one of these commands.
+
+```sh
+tapekeep signals approve sigp_01 --severity medium --disabled --note 'Pilot next week'
+tapekeep signals dismiss sigp_02 --note 'Already covered by costly-session'
+```
+
+Approval creates a signal. Deterministic signals start enabled unless you pass `--disabled`. To change the proposal at approval time, pass `--name`, `--description`, `--severity` or a replacement `--rule-json`. Dismissal closes the proposal without creating a signal.
+
+Previewing, proposing and listing proposals use `TAPEKEEP_READ_TOKEN`, then `TAPEKEEP_TOKEN`, then the saved read or login token. Approval and dismissal require an owner or admin credential from `TAPEKEEP_TOKEN` or a saved login. All five commands accept `--json`. Success prints the full server response to stdout. Errors go to stderr as JSON.
 
 ## Supported coding tools
 

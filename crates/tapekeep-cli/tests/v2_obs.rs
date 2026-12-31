@@ -128,7 +128,11 @@ allowed_repos = []
 
     fn json_call(args: &[&str], path: &str, response: Value) -> Value {
         let expected = response.clone();
-        let status = if path.starts_with("POST") { 201 } else { 200 };
+        let status = if path.starts_with("POST") && path != "POST /v1/signals/preview" {
+            201
+        } else {
+            200
+        };
         let (out, requests) = run(
             &[args, &["--json"]].concat(),
             vec![Reply(status, response)],
@@ -214,6 +218,548 @@ allowed_repos = []
         assert_eq!(requests[0].route, "POST /v1/signals/retry-loop/test");
         let text = stdout(out);
         assert!(text.contains("8 sessions scanned") && text.contains("three retries"));
+    }
+
+    fn proposed() -> Value {
+        json!({
+            "proposal_id":"sigp_01", "name":"shell-errors", "severity":"high",
+            "status":"pending", "proposed_by_actor":"alex", "proposed_by_source":"cli",
+            "rule_json":{"kind":"event_match","tool_name":"bash","tool_status":"error"},
+            "preview_matched_count":2,"preview_scanned_count":27,
+            "rationale":"Check shell failures", "sample_session_uids":["ses_x"],
+            "review_note":null, "created_signal_id":null
+        })
+    }
+
+    #[test]
+    fn typed_and_raw_rules_have_the_same_wire_format_for_preview_and_propose() {
+        let cases: &[(&[&str], Value)] = &[
+            (
+                &[
+                    "--kind",
+                    "event_match",
+                    "--event-kind",
+                    "tool_call",
+                    "--event-kind",
+                    "tool_result",
+                    "--tool",
+                    "^(bash|shell)$",
+                    "--tool-status",
+                    "error",
+                    "--pattern",
+                    "(?i)denied",
+                    "--min-matches",
+                    "3",
+                ],
+                json!({"kind":"event_match","event_kinds":["tool_call","tool_result"],
+                 "tool_name":"^(bash|shell)$","tool_status":"error","text_pattern":"(?i)denied","min_matches":3}),
+            ),
+            (
+                &[
+                    "--kind",
+                    "trace_metric",
+                    "--metric",
+                    "cost_usd",
+                    "--op",
+                    "gt",
+                    "--value",
+                    "2.5",
+                    "--repo-pattern",
+                    "acme/",
+                    "--harness",
+                    "claude-code",
+                ],
+                json!({"kind":"trace_metric","metric":"cost_usd","op":"gt","value":2.5,
+                 "repo_pattern":"acme/","harness":"claude-code"}),
+            ),
+            (
+                &[
+                    "--kind",
+                    "trace_metric",
+                    "--metric",
+                    "primary_model",
+                    "--op",
+                    "eq",
+                    "--value",
+                    "123",
+                ],
+                json!({"kind":"trace_metric","metric":"primary_model","op":"eq","value":"123"}),
+            ),
+            (
+                &[
+                    "--kind",
+                    "trace_metric",
+                    "--metric",
+                    "harness",
+                    "--op",
+                    "matches",
+                    "--value",
+                    "^codex$",
+                ],
+                json!({"kind":"trace_metric","metric":"harness","op":"matches","value":"^codex$"}),
+            ),
+            (
+                &["--kind", "retry_loop", "--min-consecutive", "4"],
+                json!({"kind":"retry_loop","min_consecutive":4}),
+            ),
+            (
+                &[
+                    "--kind",
+                    "cache_thrash",
+                    "--min-input-tokens",
+                    "80000",
+                    "--max-cache-ratio",
+                    "0.2",
+                ],
+                json!({"kind":"cache_thrash","min_input_tokens":80000,"max_cache_ratio":0.2}),
+            ),
+            (
+                &["--kind", "secret_in_prompt", "--min-redactions", "2"],
+                json!({"kind":"secret_in_prompt","min_redactions":2}),
+            ),
+            (
+                &["--kind", "scope_drift", "--paths", "auth/|db/"],
+                json!({"kind":"scope_drift","paths":"auth/|db/"}),
+            ),
+            (
+                &[
+                    "--kind",
+                    "latency_spike",
+                    "--max-ttft-ms",
+                    "5000",
+                    "--max-duration-ms",
+                    "60000",
+                ],
+                json!({"kind":"latency_spike","max_ttft_ms":5000,"max_duration_ms":60000}),
+            ),
+            (
+                &[
+                    "--rule-json",
+                    r#"{"kind":"event_match","text_pattern":"(?i)failed"}"#,
+                ],
+                json!({"kind":"event_match","text_pattern":"(?i)failed"}),
+            ),
+        ];
+        for &(flags, ref expected) in cases {
+            let preview = json_call(
+                &[&["signals", "preview"][..], flags].concat(),
+                "POST /v1/signals/preview",
+                json!({"sessions_scanned":10,"matched_count":0,"matches":[]}),
+            );
+            assert_eq!(
+                preview,
+                json!({"mode":"deterministic","rule_json":expected,"limit":200})
+            );
+            let proposal = json_call(
+                &[
+                    &[
+                        "signals",
+                        "propose",
+                        "--name",
+                        "check",
+                        "--rationale",
+                        "Often missed",
+                    ][..],
+                    flags,
+                ]
+                .concat(),
+                "POST /v1/signals/proposals",
+                proposed(),
+            );
+            assert_eq!(
+                proposal,
+                json!({"mode":"deterministic","rule_json":expected,"name":"check",
+                "description":"","rationale":"Often missed","severity":"medium",
+                "sample_session_uids":[],"proposed_by_source":"cli"})
+            );
+        }
+    }
+
+    #[test]
+    fn preview_and_proposal_summaries_include_evidence_and_review_state() {
+        let (out, reqs) = run(
+            &["signals", "preview", "--kind", "retry_loop", "--limit", "9"],
+            vec![Reply(
+                200,
+                json!({"sessions_scanned":9,"matched_count":1,"matches":[
+                {"session_uid":"ses_x","event_uid":"ev_1","title":"Build","reason":"3 retries"}]}),
+            )],
+            0,
+        );
+        assert_eq!(
+            reqs[0].body,
+            json!({"mode":"deterministic","rule_json":{"kind":"retry_loop"},"limit":9})
+        );
+        let shown = stdout(out);
+        for text in [
+            "1 match in 9 sessions",
+            "ses_x",
+            "ev_1",
+            "Build",
+            "3 retries",
+        ] {
+            assert!(shown.contains(text), "{shown}");
+        }
+        let (out, reqs) = run(
+            &[
+                "signals",
+                "propose",
+                "--name",
+                "shell-errors",
+                "--description",
+                "Review bash",
+                "--severity",
+                "high",
+                "--rationale",
+                "Check shell failures",
+                "--sample",
+                "ses_x",
+                "ses_y",
+                "--sample",
+                "ses_z",
+                "--kind",
+                "event_match",
+                "--tool",
+                "bash",
+                "--tool-status",
+                "error",
+            ],
+            vec![Reply(201, proposed())],
+            0,
+        );
+        assert_eq!(
+            reqs[0].body,
+            json!({"name":"shell-errors","description":"Review bash","severity":"high",
+            "rationale":"Check shell failures","mode":"deterministic","rule_json":proposed()["rule_json"],
+            "sample_session_uids":["ses_x","ses_y","ses_z"],"proposed_by_source":"cli"})
+        );
+        let shown = stdout(out);
+        for text in [
+            "shell-errors",
+            "sigp_01",
+            "2 of 27",
+            "Pending",
+            "tapekeep signals proposals",
+        ] {
+            assert!(shown.contains(text), "{shown}");
+        }
+        let list = json!({"proposals":[proposed()]});
+        let (out, reqs) = run(&["signals", "proposals"], vec![Reply(200, list.clone())], 0);
+        assert_eq!(
+            reqs[0].route,
+            "GET /v1/signals/proposals?status=pending&limit=50"
+        );
+        let shown = stdout(out);
+        for text in [
+            "sigp_01",
+            "pending",
+            "alex via cli",
+            "Check shell failures",
+            "event_match",
+            "matched 2 of 27",
+        ] {
+            assert!(shown.contains(text), "{shown}");
+        }
+        json_call(
+            &["signals", "proposals", "--limit", "17", "--status", "all"],
+            "GET /v1/signals/proposals?status=all&limit=17",
+            list,
+        );
+        let (out, _) = run(
+            &["signals", "proposals", "--status", "dismissed"],
+            vec![Reply(200, json!({"proposals":[]}))],
+            0,
+        );
+        assert!(stdout(out).contains("No proposals"));
+    }
+
+    #[test]
+    fn reviews_send_only_chosen_overrides_and_preserve_response_envelopes() {
+        let mut proposal = proposed();
+        proposal["status"] = "approved".into();
+        proposal["created_signal_id"] = "sig_1".into();
+        let approved = json!({"proposal":proposal,"signal":{"signal_id":"sig_1","name":"new-rule","enabled":false}});
+        proposal["status"] = "dismissed".into();
+        proposal["created_signal_id"] = Value::Null;
+        let dismissed = json!({"proposal":proposal});
+        for (verb, opts, expected, response) in [
+            (
+                "approve",
+                vec![
+                    "--name",
+                    "new-rule",
+                    "--description",
+                    "Edited",
+                    "--severity",
+                    "info",
+                    "--rule-json",
+                    r#"{"kind":"retry_loop"}"#,
+                    "--disabled",
+                    "--note",
+                    "Review later",
+                ],
+                json!({"name":"new-rule","description":"Edited","severity":"info","enabled":false,
+                    "rule_json":{"kind":"retry_loop"},"review_note":"Review later"}),
+                &approved,
+            ),
+            (
+                "dismiss",
+                vec!["--note", "Already covered"],
+                json!({"review_note":"Already covered"}),
+                &dismissed,
+            ),
+        ] {
+            let (out, requests) = configured(
+                &[&["--json", "signals", verb, "a/b ?"][..], &opts].concat(),
+                vec![Reply(200, response.clone())],
+                0,
+                |cli, dir, url| {
+                    saved(
+                        dir,
+                        url,
+                        "token = 'tk_ing_saved'\nread_token = 'tk_rd_saved'",
+                    );
+                    cli.env("TAPEKEEP_READ_TOKEN", "tk_rd_ci")
+                        .env("TAPEKEEP_TOKEN", "tk_adm_ci");
+                },
+            );
+            assert!(out.stderr.is_empty());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                *response
+            );
+            assert_eq!(
+                requests[0].route,
+                format!("POST /v1/signals/proposals/a%2Fb%20%3F/{verb}")
+            );
+            assert_eq!(requests[0].body, expected);
+            assert_eq!(requests[0].token, "tk_adm_ci");
+            let (out, requests) = configured(
+                &["signals", verb, "sigp_01"],
+                vec![Reply(200, response.clone())],
+                0,
+                |_, dir, url| {
+                    saved(
+                        dir,
+                        url,
+                        "token = 'tk_ing_saved'\nread_token = 'tk_adm_saved'",
+                    )
+                },
+            );
+            assert_eq!(requests[0].body, json!({}));
+            assert_eq!(requests[0].token, "tk_adm_saved");
+            let shown = stdout(out);
+            assert!(shown.contains("sigp_01"), "{shown}");
+            if verb == "approve" {
+                assert!(
+                    shown.contains("sig_1") && shown.contains("disabled"),
+                    "{shown}"
+                );
+            } else {
+                assert!(shown.contains("Dismissed"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn proposal_credentials_and_permission_hints_follow_the_operation() {
+        for args in [
+            vec!["signals", "preview", "--kind", "retry_loop", "--json"],
+            vec!["signals", "proposals", "--json"],
+            vec![
+                "signals",
+                "propose",
+                "--name",
+                "check",
+                "--rationale",
+                "New",
+                "--kind",
+                "cache_thrash",
+                "--json",
+            ],
+        ] {
+            let (_, requests) = configured(&args, vec![Reply(200, json!({}))], 0, |_, dir, url| {
+                saved(dir, url, "token = 'tk_ing_only'")
+            });
+            assert_eq!(requests[0].token, "tk_ing_only");
+            let (_, requests) =
+                configured(&args, vec![Reply(200, json!({}))], 0, |cli, dir, url| {
+                    saved(dir, url, "read_token = 'tk_rd_saved'");
+                    cli.env("TAPEKEEP_TOKEN", "tk_rd_override");
+                });
+            assert_eq!(requests[0].token, "tk_rd_override");
+            let (_, requests) = configured(&args, vec![Reply(200, json!({}))], 0, |cli, dir, _| {
+                saved(dir, "https://elsewhere.example", "read_token = 'tk_rd_old'");
+                cli.env("TAPEKEEP_TOKEN", "tk_adm_ci")
+                    .env("TAPEKEEP_READ_TOKEN", "tk_mcp_ci");
+            });
+            assert_eq!(requests[0].token, "tk_mcp_ci");
+        }
+        for verb in ["approve", "dismiss"] {
+            let args = ["signals", verb, "sigp_01", "--json"];
+            let (out, reqs) = configured(
+                &args,
+                vec![Reply(
+                    403,
+                    json!({"error":{
+                "code":"E_FORBIDDEN","message":"Permission denied","hint":"Sign in"}}),
+                )],
+                3,
+                |cli, dir, url| {
+                    saved(
+                        dir,
+                        url,
+                        "token = 'tk_ing_saved'\nread_token = 'tk_rd_saved'",
+                    );
+                    cli.env("TAPEKEEP_READ_TOKEN", "tk_rd_ci");
+                },
+            );
+            assert_eq!(reqs[0].token, "tk_ing_saved");
+            assert!(out.stdout.is_empty());
+            let err = serde_json::from_slice::<Value>(&out.stderr).unwrap();
+            assert_eq!(err["error"]["code"], "E_FORBIDDEN");
+            assert!(
+                err["error"]["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Needs an owner or admin token")
+            );
+            let (out, _) = configured(&args, vec![], 3, |_, dir, url| {
+                saved(dir, url, "read_token = 'tk_rd_only'")
+            });
+            assert!(String::from_utf8_lossy(&out.stderr).contains("owner or admin"));
+        }
+        let conflict = json!({"error":{"code":"E_CONFLICT","message":"Pending proposal exists","hint":"Review it first"}});
+        let (out, _) = run(
+            &[
+                "signals",
+                "propose",
+                "--name",
+                "dup",
+                "--kind",
+                "retry_loop",
+                "--rationale",
+                "New",
+                "--json",
+            ],
+            vec![Reply(409, conflict.clone())],
+            5,
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+            conflict
+        );
+    }
+
+    #[test]
+    fn invalid_signal_options_fail_without_a_request() {
+        for flags in [
+            "",
+            "--kind bogus",
+            "--kind event_match",
+            "--kind event_match --min-matches 2",
+            "--kind event_match --event-kind bogus",
+            "--kind event_match --tool-status unknown",
+            "--kind event_match --tool x --min-matches 1001",
+            "--kind trace_metric --metric cost_usd",
+            "--kind trace_metric --metric cost_usd --op gt --value NaN",
+            "--kind trace_metric --metric input_tokens --op matches --value 1",
+            "--kind trace_metric --metric harness --op gt --value 2",
+            "--kind retry_loop --min-consecutive 1",
+            "--kind retry_loop --pattern x",
+            "--kind cache_thrash --max-cache-ratio 1.01",
+            "--kind secret_in_prompt --min-redactions 0",
+            "--kind scope_drift",
+            "--kind latency_spike",
+            "--rule-json []",
+            "--rule-json bad",
+            "--rule-json {} --kind retry_loop",
+            "--rule-json {} --tool bash",
+        ] {
+            for verb in ["preview", "propose"] {
+                let mut args = vec!["signals", verb, "--json"];
+                if verb == "propose" {
+                    args.extend(["--name", "example", "--rationale", "Reason"]);
+                }
+                args.extend(flags.split_whitespace());
+                let (out, _) = run(&args, vec![], 2);
+                assert!(out.stdout.is_empty());
+                let err = serde_json::from_slice::<Value>(&out.stderr).unwrap();
+                assert!(err["error"]["message"].is_string(), "{args:?}");
+            }
+        }
+        for (flag, max) in [("--tool", 256), ("--pattern", 1000)] {
+            let long = "x".repeat(max + 1);
+            let (out, _) = run(
+                &[
+                    "signals",
+                    "preview",
+                    "--kind",
+                    "event_match",
+                    flag,
+                    &long,
+                    "--json",
+                ],
+                vec![],
+                2,
+            );
+            assert!(String::from_utf8_lossy(&out.stderr).contains(flag));
+        }
+        for options in [
+            "preview --kind retry_loop --limit 201",
+            "proposals --limit 0",
+            "proposals --status open",
+            "propose --name a --kind retry_loop",
+            "propose --kind retry_loop --rationale b",
+            "propose --name a --rationale b --kind retry_loop --sample a b c d e f g h i j k",
+            "approve id --rule-json null",
+            "approve id --severity low",
+            "dismiss ..",
+        ] {
+            let mut args = vec!["signals", "--json"];
+            args.extend(options.split_whitespace());
+            let (out, _) = run(&args, vec![], 2);
+            assert!(out.stdout.is_empty());
+        }
+    }
+
+    #[test]
+    fn signal_help_fits_one_screen_and_lists_all_kinds() {
+        let verbs = ["preview", "propose", "proposals", "approve", "dismiss"];
+        for verb in [""].into_iter().chain(verbs) {
+            let mut args = vec!["signals"];
+            if !verb.is_empty() {
+                args.push(verb);
+            }
+            args.push("--help");
+            let (out, _) = run(&args, vec![], 0);
+            let help = stdout(out);
+            assert!(
+                help.lines().count() <= 18 && help.lines().all(|l| l.len() <= 78),
+                "{help}"
+            );
+            assert!(help.contains("--json"));
+            if verb.is_empty() {
+                for name in verbs {
+                    assert!(help.contains(name), "{help}");
+                }
+            } else if matches!(verb, "preview" | "propose") {
+                for name in [
+                    "event_match",
+                    "trace_metric",
+                    "retry_loop",
+                    "cache_thrash",
+                    "secret_in_prompt",
+                    "scope_drift",
+                    "latency_spike",
+                    "--kind",
+                    "--rule-json",
+                ] {
+                    assert!(help.contains(name), "{help}");
+                }
+            }
+        }
     }
 
     #[test]
