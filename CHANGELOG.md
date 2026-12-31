@@ -12,6 +12,7 @@ All notable changes to Tapekeep are documented in this file. Format follows
 - **Estimated trace & span costs.** Sessions with known model and token counts now receive estimated `cost_usd` values marked with `cost_estimated: true` at ingest (always overridden by reported costs) across SQLite, PostgreSQL, `v_traces`, and `v_spans`, and the console distinguishes estimated costs visually (`~$…` / `est.`).
 - **Signals & cost backfill.** Added `POST /v1/signals/backfill`, `tapekeep signals backfill`, and a "Backfill existing traces" button in the Signals view to idempotently evaluate enabled signal rules and fill missing estimated costs across existing visible sessions.
 - **Console column tooltips & clearer time label.** Added accessible keyboard- and click-safe help tooltips across Traces, Signals, Evals, and SQL tables, and renamed the trace list `Latency` column to `Duration`.
+- **Trace signal findings & guided console forms.** Flagged traces now display a Findings strip above the waterfall with row/overview flags, a `Flagged` filter, jump-to-span controls, and inline span evidence callouts (including distinct `[REDACTED:<type>:<hex>]` secret breakdowns). Replaced the raw JSON signal modal with a guided 3-step Signal Rule Builder (with built-in syntax guide, live regex/threshold testers, dry-run preview, and an agent-proposals review inbox) and redesigned the Score (with Undo), Dataset, and Admin Mint Token forms.
 
 ### Fixed
 

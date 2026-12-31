@@ -899,3 +899,46 @@ export function openLiveTail(handlers: LiveTailHandlers): LiveTail {
     },
   };
 }
+
+export interface SignalProposal extends Pick<
+  NewSignal,
+  "name" | "description" | "mode" | "rule_json" | "severity"
+> {
+  readonly proposal_id: string;
+  readonly rationale: string;
+  readonly sample_session_uids: readonly string[];
+  readonly preview_matched_count: number;
+  readonly preview_scanned_count: number;
+  readonly proposed_by_actor: string;
+  readonly proposed_by_source: string;
+}
+
+export function previewSignal(rule_json: unknown, signal?: AbortSignal) {
+  return requestJson<Omit<SignalTestResult, "signal_id">>(
+    "/v1/signals/preview",
+    withSignal(signal, sendJson("POST", { mode: "deterministic", rule_json, limit: 200 })),
+  );
+}
+
+export async function pendingProposals(signal: AbortSignal) {
+  const data = await requestJson<{ proposals: SignalProposal[] }>(
+    "/v1/signals/proposals?status=pending",
+    withSignal(signal),
+  );
+  return data.proposals;
+}
+
+export async function approveProposal(id: string, overrides: Partial<Omit<NewSignal, "mode">> = {}) {
+  const result = await requestJson<{ signal: SignalRule }>(
+    `/v1/signals/proposals/${encodeURIComponent(id)}/approve`,
+    sendJson("POST", overrides),
+  );
+  return wholeRule(result.signal);
+}
+
+export async function dismissProposal(id: string, note: string) {
+  await requestJson(
+    `/v1/signals/proposals/${encodeURIComponent(id)}/dismiss`,
+    sendJson("POST", note.trim() ? { review_note: note.trim() } : {}),
+  );
+}

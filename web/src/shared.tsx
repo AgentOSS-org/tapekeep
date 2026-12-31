@@ -233,7 +233,7 @@ function useOverlay(onClose: () => void) {
   useEffect(() => {
     const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const first = box.current?.querySelector<HTMLElement>(
-      "input:not([type=radio]), textarea, select, button.btn-primary",
+      "[data-initial-focus], input:not([type=radio]), textarea, select, button.btn-primary",
     );
     (first ?? box.current)?.focus();
     const onKey = (ev: KeyboardEvent) => {
@@ -303,21 +303,27 @@ export function Modal({ title, sub, onClose, children, footer }: OverlayProps) {
   );
 }
 
+interface ToastAction {
+  readonly label: string;
+  readonly run: () => void;
+}
+
 export interface ToastMessage {
+  readonly action: ToastAction | undefined;
   readonly id: number;
   readonly text: string;
 }
 
-export type ShowToast = (text: string) => void;
+export type ShowToast = (text: string, action?: ToastAction) => void;
 
 export function useToast(): { readonly toast: ToastMessage | null; readonly showToast: ShowToast } {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const timer = useRef(0);
   useEffect(() => () => window.clearTimeout(timer.current), []);
-  const showToast = useCallback((text: string) => {
+  const showToast = useCallback((text: string, action?: ToastAction) => {
     window.clearTimeout(timer.current);
-    setToast({ id: Date.now(), text });
-    timer.current = window.setTimeout(() => setToast(null), 3200);
+    setToast({ id: Date.now(), text, action });
+    timer.current = window.setTimeout(() => setToast(null), action ? 9000 : 3200);
   }, []);
   return { toast, showToast };
 }
@@ -326,6 +332,7 @@ export function Toast({ toast }: { readonly toast: ToastMessage | null }) {
   return (
     <div className={toast ? "toast toast-show" : "toast"} role="status" aria-live="polite">
       {toast?.text ?? ""}
+      {toast?.action && <button type="button" className="btn" onClick={toast.action.run}>{toast.action.label}</button>}
     </div>
   );
 }
