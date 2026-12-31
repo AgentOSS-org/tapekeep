@@ -2458,6 +2458,10 @@ mod tests {
             files_touched: Vec::new(),
             redaction_count: 2,
             raw_verbatim_json: serde_json::json!({"out": text, "next": "kept"}).to_string(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         }
     }
 
@@ -2710,6 +2714,10 @@ mod tests {
             files_touched: vec![],
             redaction_count: 0,
             raw_verbatim_json: raw.into(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         };
         let (counts, _) = r.scrub_event(&mut ev, true).unwrap();
         assert!(!ev.raw_verbatim_json.contains("BEGIN PRIVATE KEY"));

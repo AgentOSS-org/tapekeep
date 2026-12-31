@@ -407,6 +407,10 @@ impl EventLog {
             files_touched: vec![],
             redaction_count: 0,
             raw_verbatim_json: String::new(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         };
 
         let mut events = match kind {

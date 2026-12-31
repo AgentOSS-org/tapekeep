@@ -1294,6 +1294,10 @@ mod tests {
                 reasoning_tokens: 0,
                 redactor_version: "0.1.0".into(),
                 ruleset_sha256: "a".repeat(64),
+                signals: Vec::new(),
+                avg_score: None,
+                duration_ms: None,
+                cost_usd: None,
             },
             events: vec![
                 StoredEvent {
@@ -1315,6 +1319,10 @@ mod tests {
                     tool_name: None,
                     tool_status: None,
                     error_summary: None,
+                    duration_ms: None,
+                    ttft_ms: None,
+                    cost_usd: None,
+                    span_kind: None,
                 },
                 StoredEvent {
                     started_session_uid: None,
@@ -1336,6 +1344,10 @@ mod tests {
                     tool_name: Some("Bash".into()),
                     tool_status: Some("error".into()),
                     error_summary: Some("error: missing semicolon".into()),
+                    duration_ms: None,
+                    ttft_ms: None,
+                    cost_usd: None,
+                    span_kind: None,
                 },
                 StoredEvent {
                     started_session_uid: None,
@@ -1356,6 +1368,10 @@ mod tests {
                     tool_name: Some("Bash".into()),
                     tool_status: Some("ok".into()),
                     error_summary: None,
+                    duration_ms: None,
+                    ttft_ms: None,
+                    cost_usd: None,
+                    span_kind: None,
                 },
                 StoredEvent {
                     started_session_uid: None,
@@ -1377,6 +1393,10 @@ mod tests {
                     tool_name: None,
                     tool_status: None,
                     error_summary: None,
+                    duration_ms: None,
+                    ttft_ms: None,
+                    cost_usd: None,
+                    span_kind: None,
                 },
             ],
             files_touched: vec![("src/lib.rs".into(), "edit".into())],
@@ -1618,6 +1638,10 @@ mod tests {
                 tool_name: ev.tool_call.as_ref().map(|t| t.tool_name.clone()),
                 tool_status: ev.tool_call.as_ref().map(|t| t.status.as_str().into()),
                 error_summary: ev.tool_call.and_then(|t| t.error_summary),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             })
             .collect();
         d

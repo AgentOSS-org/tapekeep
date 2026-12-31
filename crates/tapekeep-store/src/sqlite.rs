@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params, params};
 use tapekeep_auth::{OperatorRole, TokenScope, validate_handle};
+use tapekeep_schema::observability::SqlQueryResponse;
 use tapekeep_schema::{
     BatchEnvelope, IngestAck, SessionLink, ToolCallRecord, UPGRADE_LOCK, UPGRADE_NOTICE,
     Visibility, ZSTD_DICT_V1_ID, derive_tool_call_uid, new_ulid, sha256_bytes,
@@ -15,13 +16,18 @@ use tapekeep_schema::{
 use crate::copies::{
     EventCopy, ToolState, count_markers, hides_cut_secret, merge, only_raw_differs,
 };
+use crate::db::{Db, SqliteDb, Work, done_at_once};
+use crate::observability::{Backend, Observer, TABLES_DDL, add_measures};
+use crate::signals::{after_upload, seed_built_ins};
+use crate::sql_guard::CheckedQuery;
+use crate::sql_run::run_on_sqlite;
 use crate::{
     ArchiveStats, ArchiveStore, AuditEntry, CallerContext, CompactReport, CountRow, DisabledUser,
     EnabledUser, FAILED_STATUSES_SQL, FailureAggregate, Family, FamilySql, MAX_EVENTS_PER_PAGE,
     MAX_SESSIONS_PER_PAGE, NewAuditEntry, NewCopy, OperatorRecord, Owner, PRIVATE_ID_MARK,
     PageStart, RESULT_EVENT_SQL, SameCall, SessionCounts, SessionDetail, SessionFilter,
-    SessionName, SessionSummary, StorageDiagnostics, StoreError, StoredEvent, TeamRecord,
-    TokenSummary, UsageRecord, below_a_chat_sql, below_sql, call_id,
+    SessionName, SessionSummary, SpanNumbers, StorageDiagnostics, StoreError, StoredEvent,
+    TeamRecord, TokenSummary, UsageRecord, below_a_chat_sql, below_sql, call_id,
     chat_with_failed_sub_agent_sql, count_increments, event_copy, is_result_event,
     markers_in_stored_raw, name_results_sql, parent_joined, repair_tool_counts_sql, search_words,
     tool_counts_sql, tool_status, unknown_start, usage_increase, usage_values,
@@ -239,7 +245,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_occurred ON audit_log(occurred_at DESC, audit_seq DESC);
 ";
 
-pub const CURRENT_SQLITE_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SQLITE_SCHEMA_VERSION: i64 = 7;
 
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, StoreError> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -269,6 +275,19 @@ fn missing_columns(conn: &Connection) -> Result<Vec<&'static str>, StoreError> {
     }
     if !table_has_column(conn, "ingest_batches", "content_sha256")? {
         pending_sql.push("ALTER TABLE ingest_batches ADD COLUMN content_sha256 BLOB");
+    }
+    for (column, alter) in [
+        (
+            "duration_ms",
+            "ALTER TABLE events ADD COLUMN duration_ms INTEGER",
+        ),
+        ("ttft_ms", "ALTER TABLE events ADD COLUMN ttft_ms INTEGER"),
+        ("cost_usd", "ALTER TABLE events ADD COLUMN cost_usd REAL"),
+        ("span_kind", "ALTER TABLE events ADD COLUMN span_kind TEXT"),
+    ] {
+        if !table_has_column(conn, "events", column)? {
+            pending_sql.push(alter);
+        }
     }
     for (table, alter) in [
         (
@@ -304,7 +323,11 @@ fn sqlite_version(conn: &Connection) -> Result<i64, StoreError> {
 }
 
 fn ensure_sqlite_migrations(conn: &Connection) -> Result<(), StoreError> {
-    let indexes = [crate::PARENT_INDEX_SQL, crate::STARTED_INDEX_SQL];
+    let indexes = [
+        crate::PARENT_INDEX_SQL,
+        crate::STARTED_INDEX_SQL,
+        crate::SPAN_INDEX_SQL,
+    ];
     let is_current = sqlite_version(conn)? >= CURRENT_SQLITE_SCHEMA_VERSION;
     if is_current && missing_columns(conn)?.is_empty() {
         for index in indexes {
@@ -349,11 +372,13 @@ fn create_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(SQLITE_SETTINGS)?;
     if table_has_column(conn, "teams", "team_id")? {
         conn.execute_batch(SQLITE_SCHEMA_DDL)?;
+        conn.execute_batch(TABLES_DDL)?;
         return Ok(());
     }
     // why: each commit waits for the disk, and one per table makes a first start take half a minute on a slow one
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     tx.execute_batch(SQLITE_SCHEMA_DDL)?;
+    tx.execute_batch(TABLES_DDL)?;
     tx.commit()?;
     Ok(())
 }
@@ -695,6 +720,7 @@ pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     readers: Arc<Readers>,
     db_path: Option<std::path::PathBuf>,
+    observer: Observer,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -708,7 +734,7 @@ impl std::fmt::Debug for SqliteStore {
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         create_private_folder_for(path);
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -718,11 +744,13 @@ impl SqliteStore {
         create_schema(&conn)?;
         ensure_sqlite_migrations(&conn)?;
         repair_false_tokens(&conn)?;
+        done_at_once(seed_built_ins(&SqliteDb::new(&mut conn), None))?;
         drop(upgrade);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             readers: Arc::default(),
             db_path: Some(path.to_path_buf()),
+            observer: Observer::default(),
         })
     }
 
@@ -734,6 +762,7 @@ impl SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
             readers: Arc::default(),
             db_path: None,
+            observer: Observer::default(),
         })
     }
 
@@ -818,9 +847,22 @@ impl SqliteStore {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
     {
-        let Some(path) = self.db_path.clone() else {
+        if self.db_path.is_none() {
             return self.run_blocking(move |conn| f(conn)).await;
-        };
+        }
+        self.read_with(move |conn| {
+            let snapshot = conn.transaction()?;
+            f(&snapshot)
+        })
+        .await
+    }
+
+    async fn read_with<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        let path = self.db_path.clone().unwrap_or_default();
         let readers = Arc::clone(&self.readers);
         let slot = Arc::clone(&self.readers.slots)
             .acquire_owned()
@@ -833,15 +875,89 @@ impl SqliteStore {
                 Some(conn) => conn,
                 None => open_reader(&path)?,
             };
-            let snapshot = conn.transaction()?;
-            let out = f(&snapshot);
-            drop(snapshot);
+            let out = f(&mut conn);
             readers
                 .idle
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(conn);
             out
+        })
+        .await
+        .map_err(|e| StoreError::Postgres(format!("blocking pool error: {e}")))?
+    }
+}
+
+fn finish_change<T>(conn: &Connection, done: Result<T, StoreError>) -> Result<T, StoreError> {
+    let end = if done.is_ok() { "COMMIT" } else { "ROLLBACK" };
+    let ended = conn.execute_batch(end);
+    if ended.is_err() && !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    let done = done?;
+    ended?;
+    Ok(done)
+}
+
+fn in_one_change<T>(
+    conn: &mut Connection,
+    work: impl FnOnce(&mut Connection) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let done = work(conn);
+    finish_change(conn, done)
+}
+
+#[async_trait]
+impl Backend for SqliteStore {
+    fn observer(&self) -> &Observer {
+        &self.observer
+    }
+
+    async fn change<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a dyn Db) -> Work<'a, T> + Send + 'static,
+    {
+        self.run_blocking(move |conn| {
+            in_one_change(conn, |conn| done_at_once(work(&SqliteDb::new(conn))))
+        })
+        .await
+    }
+
+    async fn look<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a dyn Db) -> Work<'a, T> + Send + 'static,
+    {
+        if self.db_path.is_none() {
+            return self
+                .run_blocking(move |conn| done_at_once(work(&SqliteDb::new(conn))))
+                .await;
+        }
+        self.read_with(move |conn| {
+            conn.execute_batch("BEGIN")?;
+            let done = done_at_once(work(&SqliteDb::new(conn)));
+            finish_change(conn, done)
+        })
+        .await
+    }
+
+    async fn run_query(
+        &self,
+        caller: &CallerContext,
+        query: CheckedQuery,
+        limit: usize,
+    ) -> Result<SqlQueryResponse, StoreError> {
+        let caller = caller.clone();
+        let Some(path) = self.db_path.clone() else {
+            return self
+                .run_blocking(move |conn| run_on_sqlite(conn, &caller, &query, limit))
+                .await;
+        };
+        // why: a connection of its own, so nothing that the query leaves behind can reach another reader
+        tokio::task::spawn_blocking(move || {
+            run_on_sqlite(&mut open_reader(&path)?, &caller, &query, limit)
         })
         .await
         .map_err(|e| StoreError::Postgres(format!("blocking pool error: {e}")))?
@@ -1040,6 +1156,10 @@ fn session_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         reasoning_tokens: r.get(20)?,
         redactor_version: r.get(21)?,
         ruleset_sha256: r.get(22)?,
+        signals: Vec::new(),
+        avg_score: None,
+        duration_ms: None,
+        cost_usd: None,
     })
 }
 
@@ -1095,11 +1215,14 @@ impl ArchiveStore for SqliteStore {
             }
             let team_id = format!("tm_{}", new_ulid());
             let now = Utc::now().to_rfc3339();
-            conn.execute(
-                "INSERT INTO teams (team_id, slug, display_name, default_vis, created_at)
-                 VALUES (?1,?2,?3,?4,?5)",
-                params![team_id, slug, display_name, default_vis.as_str(), now],
-            )?;
+            in_one_change(conn, |conn| {
+                conn.execute(
+                    "INSERT INTO teams (team_id, slug, display_name, default_vis, created_at)
+                     VALUES (?1,?2,?3,?4,?5)",
+                    params![team_id, slug, display_name, default_vis.as_str(), now],
+                )?;
+                done_at_once(seed_built_ins(&SqliteDb::new(conn), Some(&team_id)))
+            })?;
             Ok(TeamRecord {
                 team_id,
                 slug,
@@ -1855,15 +1978,16 @@ impl ArchiveStore for SqliteStore {
         let idem_key = batch_idempotency_key.to_string();
         let batch = batch.into_owned();
 
-        self.run_blocking(move |conn| {
+        let feed = self.observer.feed.clone();
+        self.run_blocking(move |writer| {
             let now = Utc::now().to_rfc3339();
-            let conn = &*conn;
+            let conn = &*writer;
             // why: SQLite sets pages aside for each entry in case that one entry fails, and by default they go through a temporary file
             conn.execute_batch("PRAGMA temp_store = MEMORY")?;
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
             // why: `VACUUM` would build its whole copy of the archive in memory too
             conn.execute_batch("PRAGMA temp_store = DEFAULT")?;
-            let tx = tx?;
+            let mut tx = tx?;
 
             let tok_row = tx
                 .query_row(
@@ -2179,13 +2303,16 @@ impl ArchiveStore for SqliteStore {
                     other => other.clone(),
                 };
 
+                let span = SpanNumbers::of(ev);
                 let mut stored_event = None;
                 for uid in owner.event_ids_to_try(&ev.event_uid, moved) {
                 let inserted = tx.prepare_cached("INSERT OR IGNORE INTO events
                      (event_uid, session_uid, team_id, seq_num, parent_event_uid, event_kind,
                       role, model, occurred_at, ingested_at, text_body, raw_zstd, raw_sha256,
-                      raw_bytes_uncomp, zstd_dict_id, redaction_count, batch_key)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)")?.execute(
+                      raw_bytes_uncomp, zstd_dict_id, redaction_count, batch_key,
+                      duration_ms, ttft_ms, cost_usd, span_kind)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
+                             ?18,?19,?20,?21)")?.execute(
                     params![
                         uid,
                         session_uid,
@@ -2204,6 +2331,10 @@ impl ArchiveStore for SqliteStore {
                         dict_id,
                         crate::hidden_in(ev),
                         stored_key,
+                        span.duration_ms,
+                        span.ttft_ms,
+                        span.cost_usd,
+                        span.span_kind,
                     ],
                 )?;
                 if inserted > 0 {
@@ -2276,6 +2407,16 @@ impl ArchiveStore for SqliteStore {
                     };
                     occ = first_seen;
                     usage_key = usage_key_of_event(&tx, &event_uid)?;
+                    if !span.is_empty() {
+                        tx.prepare_cached(&crate::RAISE_SPAN_SQL.replace('$', "?"))?
+                            .execute(params![
+                                event_uid,
+                                span.duration_ms,
+                                span.ttft_ms,
+                                span.cost_usd,
+                                span.span_kind,
+                            ])?;
+                    }
                 }
 
                 let (mut tc_inc, mut err_inc) = (0i64, 0i64);
@@ -2442,7 +2583,17 @@ impl ArchiveStore for SqliteStore {
                 },
                 &now,
             )?;
-            tx.commit()?;
+            // why: the signals need the connection itself, and still have to be stored together with the upload
+            tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+            drop(tx);
+            let seen = done_at_once(after_upload(
+                &SqliteDb::new(writer),
+                &owner.team_id,
+                &batch,
+                &stored_sessions,
+                accepted > 0 && feed.is_watched(),
+            ));
+            feed.publish(finish_change(writer, seen)?);
 
             Ok(IngestAck {
                 batch_idempotency_key: idem_key,
@@ -2496,6 +2647,7 @@ impl ArchiveStore for SqliteStore {
             } else {
                 ":forks_of IS NULL".into()
             };
+            let has_signal = crate::has_signal_sql(":signal");
             let page = format!(
                 "{matches}
                  SELECT s.* FROM sessions s
@@ -2513,6 +2665,7 @@ impl ArchiveStore for SqliteStore {
                    AND {found}
                    AND {under}
                    AND {forks}
+                   AND (:signal IS NULL OR {has_signal})
                    {kind}
                  ORDER BY s.started_at DESC, s.session_uid DESC
                  LIMIT :limit OFFSET :offset"
@@ -2537,6 +2690,7 @@ impl ArchiveStore for SqliteStore {
                     ":fts": fts,
                     ":under": filter.under,
                     ":forks_of": filter.forks_of,
+                    ":signal": filter.signal,
                     ":limit": limit,
                     ":offset": offset,
                 },
@@ -2548,7 +2702,14 @@ impl ArchiveStore for SqliteStore {
         if let Some(entry) = crate::private_search_audit(reader, asked, &found) {
             self.append_audit(entry).await?;
         }
-        Ok(found)
+        self.look(move |db| {
+            Box::pin(async move {
+                let mut found = found;
+                add_measures(db, &mut found).await?;
+                Ok(found)
+            })
+        })
+        .await
     }
 
     async fn get_session_page(
@@ -2596,7 +2757,8 @@ impl ArchiveStore for SqliteStore {
                 "SELECT e.event_uid, e.session_uid, e.seq_num, e.parent_event_uid, e.event_kind,
                         e.role, e.model, e.occurred_at, e.text_body, e.redaction_count, e.raw_zstd,
                         e.zstd_dict_id, tc.tool_name, tc.status, tc.error_summary, tc.call_id,
-                        e.raw_bytes_uncomp, e.raw_sha256
+                        e.raw_bytes_uncomp, e.raw_sha256,
+                        COALESCE(e.duration_ms, tc.duration_ms), e.ttft_ms, e.cost_usd, e.span_kind
                  FROM events e
                  LEFT JOIN tool_calls tc ON tc.event_uid = e.event_uid
                  WHERE e.session_uid = ?1 AND e.seq_num >= ?4
@@ -2634,6 +2796,10 @@ impl ArchiveStore for SqliteStore {
                     tool_status: r.get(13)?,
                     error_summary: r.get(14)?,
                     started_session_uid: None,
+                    duration_ms: r.get(18)?,
+                    ttft_ms: r.get(19)?,
+                    cost_usd: r.get(20)?,
+                    span_kind: r.get(21)?,
                 };
                 Ok((event, r.get::<_, Option<String>>(15)?))
             })?;
@@ -2687,7 +2853,14 @@ impl ArchiveStore for SqliteStore {
             })
             .await?;
         }
-        Ok(detail)
+        self.look(move |db| {
+            Box::pin(async move {
+                let mut detail = detail;
+                add_measures(db, std::slice::from_mut(&mut detail.session)).await?;
+                Ok(detail)
+            })
+        })
+        .await
     }
 
     async fn top_failures(
@@ -3552,6 +3725,10 @@ mod tests {
                     files_touched: vec![],
                     redaction_count: 0,
                     raw_verbatim_json: r#"{"type":"assistant","chunk":1}"#.into(),
+                    duration_ms: None,
+                    ttft_ms: None,
+                    cost_usd: None,
+                    span_kind: None,
                 },
                 EventRecord {
                     event_uid: "evt_2".into(),
@@ -3575,6 +3752,10 @@ mod tests {
                     files_touched: vec![],
                     redaction_count: 0,
                     raw_verbatim_json: r#"{"type":"assistant","chunk":2}"#.into(),
+                    duration_ms: None,
+                    ttft_ms: None,
+                    cost_usd: None,
+                    span_kind: None,
                 },
             ],
         };
@@ -3830,6 +4011,10 @@ mod tests {
                 usage: None,
                 files_touched: Vec::new(),
                 redaction_count: 0,
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             }],
         };
         store
@@ -4477,6 +4662,10 @@ mod tests {
                 files_touched: vec![],
                 redaction_count: 0,
                 raw_verbatim_json: raw_payload.into(),
+                duration_ms: None,
+                ttft_ms: None,
+                cost_usd: None,
+                span_kind: None,
             }],
         };
         store

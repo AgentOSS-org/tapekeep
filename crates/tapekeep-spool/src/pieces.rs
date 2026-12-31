@@ -165,6 +165,10 @@ mod tests {
             files_touched: vec![],
             redaction_count: 0,
             raw_verbatim_json: "{}".into(),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         };
         BatchEnvelope {
             schema_version: WIRE_SCHEMA_VERSION,

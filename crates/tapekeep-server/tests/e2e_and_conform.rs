@@ -459,6 +459,10 @@ async fn e2e_spool_redaction_idempotent_ingest_mcp_export_and_conform_traces() {
             files_touched: vec![],
             redaction_count: 0,
             raw_verbatim_json: format!(r#"{{"type":"tool_result","content":"{err_summary}"}}"#),
+            duration_ms: None,
+            ttft_ms: None,
+            cost_usd: None,
+            span_kind: None,
         }],
     };
     let hits = redactor.scrub_batch(&mut batch, true).unwrap();
