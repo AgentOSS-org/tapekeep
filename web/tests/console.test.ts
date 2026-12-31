@@ -152,3 +152,39 @@ test("score load errors replace the empty state for both traces and spans", asyn
     assert.doesNotMatch(panel("Could not load scores."), /No scores on this/);
   }
 });
+
+test("review and preview use the console protocol, distinct routes and exact overrides", async (t) => {
+  const calls: Request[] = [];
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    calls.push(new Request(new URL(path, "https://example.test"), init));
+    return Response.json({ proposals: [], signal: { name: "edited" }, matches: [] });
+  });
+  const rule = { kind: "trace_metric", metric: "duration_ms", op: "gt", value: 100 };
+  await api.previewSignal(rule);
+  await api.pendingProposals(new AbortController().signal);
+  const edits = { name: "edited", rule_json: rule, enabled: true };
+  const approved = await api.approveProposal("p/1", edits);
+  assert.equal(approved.name, "edited");
+  await api.dismissProposal("p2", " covered ");
+  assert.deepEqual(calls.map(c => [c.method, c.url.split("/v1/")[1]]), [
+    ["POST", "signals/preview"], ["GET", "signals/proposals?status=pending"],
+    ["POST", "signals/proposals/p%2F1/approve"], ["POST", "signals/proposals/p2/dismiss"],
+  ]);
+  for (const c of calls) {
+    assert.equal(c.headers.get("X-Tapekeep-Protocol"), "1");
+    assert.equal(c.credentials, "same-origin");
+  }
+  assert.deepEqual(await calls[0]!.json(), { mode: "deterministic", rule_json: rule, limit: 200 });
+  assert.deepEqual(await calls[2]!.json(), edits);
+  assert.deepEqual(await calls[3]!.json(), { review_note: "covered" });
+});
+
+test("legacy signal routes are optional but authorization and input errors stay visible", async t => {
+  let status = 404;
+  t.mock.method(globalThis, "fetch", async () => Response.json({}, { status }));
+  for (status of [404, 405, 501, 403, 400]) {
+    const optional = [404, 405, 501].includes(status);
+    await assert.rejects(api.previewSignal({}), err => api.isUnsupported(err) === optional);
+    await assert.rejects(api.pendingProposals(new AbortController().signal), err => api.isUnsupported(err) === optional);
+  }
+});

@@ -21,6 +21,7 @@ import {
   isUnsupported,
 } from "./api";
 import {
+  datasetNameProblem,
   defaultRunPair,
   delta,
   deltaTone,
@@ -83,11 +84,11 @@ function NewDatasetDrawer({
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<AlertMessage | null>(null);
-  const clash = taken.includes(name.trim());
+  const problem = datasetNameProblem(name, taken);
 
   const submit = async (ev: FormEvent) => {
     ev.preventDefault();
-    if (clash) return;
+    if (problem) return;
     setBusy(true);
     setError(null);
     try {
@@ -114,7 +115,7 @@ function NewDatasetDrawer({
             type="submit"
             form="new-dataset"
             className="btn btn-primary"
-            disabled={busy || clash || !name.trim()}
+            disabled={busy || !!problem}
           >
             {busy ? "Creating..." : "Create dataset"}
           </button>
@@ -124,30 +125,34 @@ function NewDatasetDrawer({
       <form id="new-dataset" className="form-stack" onSubmit={(ev) => void submit(ev)}>
         <Field
           label="Name"
-          hint={clash ? "A dataset with this name already exists." : "Used on the command line: tapekeep eval run <name>"}
+          hint={name && problem ? problem : "Use up to 120 characters. Avoid slashes and the reserved prefix ds_."}
         >
           <input
             className="input"
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="auth-bugfixes-v2"
-            aria-invalid={clash}
+            aria-invalid={!!name && !!problem}
             required
           />
         </Field>
-        <Field label="Description">
+        <Field label="Description (optional)">
           <textarea
             className="text-input"
             rows={3}
+            maxLength={2000}
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="Where the cases come from and what a pass means"
           />
         </Field>
-        <div className="notice notice-inline" role="note">
-          Add cases from any trace with <strong>+ Add to Dataset</strong> in the span inspector, or
-          with <code>tapekeep dataset add {name.trim() || "<name>"} --from-trace &lt;uid&gt;</code>.
-        </div>
+        <strong>Build your first case</strong>
+        <span>Open a trace and choose <strong>+ Add to Dataset</strong> to preview the redacted input and expected answer.</span>
+        {!problem && <>
+          <strong>Replay from the CLI</strong>
+          <span className="form-hint">Replace the example script with your own evaluator.</span>
+          <CommandBar command={evalCliCommand(name.trim(), null)} label="Run dataset" />
+        </>}
       </form>
     </Drawer>
   );
