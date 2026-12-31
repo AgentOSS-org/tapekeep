@@ -699,13 +699,12 @@ async fn run_interactive(ctx: &SetupContext<'_>) -> Result<(), CliError> {
     }
 
     // If the user cancelled before applying, exit cleanly (0) with a clear path back.
-    println!();
-    println!("  Setup cancelled. Nothing was changed.");
-    println!("    Set up later  tapekeep setup");
+    println!("Setup cancelled. Nothing was changed.");
+    println!("  Set up later: tapekeep setup");
     if let Some(dir) = ctx.opts.path_hint.as_deref().filter(|d| !d.is_empty()) {
-        println!("    This window   export PATH=\"{dir}:$PATH\"");
+        println!("  For this window (to type just tapekeep):");
+        println!("    export PATH=\"{dir}:$PATH\"");
     }
-    println!();
     Ok(())
 }
 
@@ -964,11 +963,9 @@ fn view_review(
     body.push(Line::new());
     if is_existing {
         body.push(Line::new().bold("  Tapekeep is already set up here."));
-        body.push(Line::new().dim("  Press Enter to continue, or select any row below to edit."));
+        body.push(Line::new().dim("  Press Enter to keep it, or use arrows to edit any row."));
     } else if survey.expiring_claude > 0 {
-        body.push(
-            Line::new().bold("  Ready to archive your AI coding sessions with sensible defaults."),
-        );
+        body.push(Line::new().bold("  Your archive defaults are ready."));
         body.push(Line::new().add(Ink::Warn, "  ! ").plain(format!(
             "{} Claude Code {} expire within {EXPIRY_WINDOW_DAYS} days — Enter keeps them.",
             number(survey.expiring_claude),
@@ -979,12 +976,8 @@ fn view_review(
             },
         )));
     } else {
-        body.push(
-            Line::new().bold("  Ready to archive your AI coding sessions with sensible defaults."),
-        );
-        body.push(
-            Line::new().dim("  Press Enter to start, or select any setting below to change it."),
-        );
+        body.push(Line::new().bold("  Your archive defaults are ready."));
+        body.push(Line::new().dim("  Press Enter to start, or use arrows to edit any row."));
     }
     body.push(Line::new());
 
@@ -3314,158 +3307,137 @@ fn format_summary(
         ArchiveMode::Local => "local archive",
         ArchiveMode::Team => "team server",
     };
-    out.push(String::new());
-    out.push(format!(
-        "  {} {}",
-        inline_good(),
-        inline_bold(&format!("Tapekeep is ready ({mode_label})"))
-    ));
-    out.push(String::new());
-
     let browser_note = if outcome.opened_browser {
-        "  (opened in browser)"
+        " (opened)"
     } else {
         ""
     };
     out.push(format!(
-        "    {}  {}{}",
-        inline_quiet(&pad("Console", 12)),
+        "{} {} · {}{}",
+        inline_good(),
+        inline_bold(&format!("Tapekeep is ready ({mode_label})")),
         applied.console_url,
         inline_quiet(browser_note),
     ));
 
-    if let Some(db) = &applied.db_path {
+    if let Some(generated) = &applied.generated_sign_in {
         out.push(format!(
-            "    {}  {}",
-            inline_quiet(&pad("Archive", 12)),
-            in_home(db, home)
+            "  {}  handle: {}  ·  password: {}  {}",
+            inline_quiet(&pad("Sign-in", 9)),
+            generated.handle,
+            generated.password,
+            inline_quiet("(shown once)")
+        ));
+        out.push(format!(
+            "  {}  {}",
+            inline_quiet(&pad("Reset", 9)),
+            generated.reset_command
+        ));
+    } else if let Some(handle) = &applied.own_password_handle {
+        out.push(format!(
+            "  {}  Saved login for {handle}.",
+            inline_quiet(&pad("Sign-in", 9))
         ));
     }
 
     let rec_line = match applied.recorder {
         Recorder::Service => {
             if applied.stops_at_logout {
-                "Recording in the background (user service; stops on logout unless linger is enabled)".into()
+                "Recording in the background (user service; stops at logout)".into()
             } else {
                 "Recording in the background (user service)".into()
             }
         }
-        Recorder::Detached(pid) => {
-            format!("Recording in the background (pid {pid})")
-        }
+        Recorder::Detached(pid) => format!("Recording in the background (pid {pid})"),
         Recorder::Elsewhere => "Recording in the background (existing recorder)".into(),
         Recorder::Nobody if applied.is_once => {
-            "One-time import only (server stays up until `tapekeep down`)".into()
+            "One-time import only (stop later with `tapekeep down`)".into()
         }
         Recorder::Nobody => "Not recording automatically (run `tapekeep watch`)".into(),
     };
-    out.push(format!(
-        "    {}  {rec_line}",
-        inline_quiet(&pad("Recording", 12))
-    ));
-
-    if applied.facts.sessions > 0 || applied.facts.secrets > 0 {
-        let mut stats = Vec::new();
-        if applied.facts.sessions > 0 {
-            stats.push(format!(
-                "{} {}",
-                number(applied.facts.sessions),
-                if applied.facts.sessions == 1 {
-                    "session"
-                } else {
-                    "sessions"
-                }
-            ));
-        }
-        if applied.facts.secrets > 0 {
-            stats.push(format!(
-                "{} {} masked",
-                number(applied.facts.secrets),
-                if applied.facts.secrets == 1 {
-                    "secret"
-                } else {
-                    "secrets"
-                }
-            ));
-        }
-        if let Some(saved) = dollars(applied.facts.cache_saved_usd) {
-            stats.push(format!("~{saved} cache saved"));
-        }
-        out.push(format!(
-            "    {}  {}",
-            inline_quiet(&pad("Imported", 12)),
-            stats.join(" · ")
+    let mut details = vec![rec_line];
+    if applied.facts.sessions > 0 {
+        details.push(format!(
+            "{} {}",
+            number(applied.facts.sessions),
+            if applied.facts.sessions == 1 {
+                "session"
+            } else {
+                "sessions"
+            }
         ));
     }
+    if applied.facts.secrets > 0 {
+        details.push(format!(
+            "{} {} masked",
+            number(applied.facts.secrets),
+            if applied.facts.secrets == 1 {
+                "secret"
+            } else {
+                "secrets"
+            }
+        ));
+    }
+    if let Some(saved) = dollars(applied.facts.cache_saved_usd) {
+        details.push(format!("~{saved} cache saved"));
+    } else if let Some(db) = &applied.db_path
+        && applied.facts.sessions == 0
+    {
+        details.push(in_home(db, home));
+    }
+    out.push(format!(
+        "  {}  {}",
+        inline_quiet(&pad("Status", 9)),
+        details.join(" · ")
+    ));
 
     if !outcome.connected.is_empty() {
         let names: Vec<&str> = outcome.connected.iter().map(|c| c.display_name()).collect();
         out.push(format!(
-            "    {}  Connected {} (restart to load MCP tools)",
-            inline_quiet(&pad("MCP tools", 12)),
+            "  {}  Connected {} (restart to load MCP tools)",
+            inline_quiet(&pad("Clients", 9)),
             names.join(", ")
         ));
     } else if !outcome.already.is_empty() {
         let names: Vec<&str> = outcome.already.iter().map(|c| c.display_name()).collect();
         out.push(format!(
-            "    {}  Already connected: {}",
-            inline_quiet(&pad("MCP tools", 12)),
+            "  {}  Already connected: {}",
+            inline_quiet(&pad("Clients", 9)),
             names.join(", ")
         ));
     }
 
     for (client, err) in &outcome.failed {
         out.push(format!(
-            "    {} {} could not be updated: {err}",
+            "  {} {} failed: {err}  ·  By hand: tapekeep mcp config --client {} --write",
             inline_warn(),
-            client.display_name()
-        ));
-        out.push(format!(
-            "      By hand: tapekeep mcp config --client {} --write",
+            client.display_name(),
             client_slug(*client)
         ));
-    }
-
-    if let Some(generated) = &applied.generated_sign_in {
-        out.push(String::new());
-        out.push(format!(
-            "  {}",
-            inline_bold("Local dashboard login (shown once, save it now):")
-        ));
-        out.push(format!("    handle   : {}", generated.handle));
-        out.push(format!("    password : {}", generated.password));
-        out.push(format!(
-            "    (Reset anytime via: {})",
-            generated.reset_command
-        ));
-    } else if let Some(handle) = &applied.own_password_handle {
-        out.push(String::new());
-        out.push(format!("  Saved login for {handle}."));
     }
 
     for w in &applied.warnings {
         out.push(format!("  {} {w}", inline_warn()));
     }
 
-    out.push(String::new());
     if let Some(word) = &applied.search_suggestion {
         out.push(format!(
-            "    {}  tapekeep search {word}",
-            inline_quiet(&pad("Try", 12))
+            "  {}  tapekeep search {word}  ·  tapekeep setup  ·  tapekeep down",
+            inline_quiet(&pad("Next", 9))
+        ));
+    } else {
+        out.push(format!(
+            "  {}  tapekeep setup  ·  tapekeep status  ·  tapekeep down",
+            inline_quiet(&pad("Manage", 9))
         ));
     }
-    out.push(format!(
-        "    {}  tapekeep setup   ·   tapekeep down   ·   tapekeep status",
-        inline_quiet(&pad("Commands", 12))
-    ));
+
     if let Some(dir) = path_hint
         && !dir.is_empty()
     {
-        out.push(String::new());
-        out.push("  To type just tapekeep in this window, run this first:".into());
+        out.push("  For this window (to type just tapekeep):".into());
         out.push(format!("    export PATH=\"{dir}:$PATH\""));
     }
-    out.push(String::new());
     out
 }
 
@@ -3694,22 +3666,39 @@ mod tests {
             failed: Vec::new(),
             opened_browser: true,
         };
-        let text = format_summary(
+        let lines = format_summary(
             &applied,
             &outcome,
             Some("/home/ada/.local/bin"),
             Path::new("/home/ada"),
-        )
-        .join("\n");
+        );
+        assert!(
+            lines.len() <= 8,
+            "summary should stay compact (got {} lines):\n{}",
+            lines.len(),
+            lines.join("\n")
+        );
+        let text = lines.join("\n");
         assert!(text.contains("http://127.0.0.1:7620/sessions"), "{text}");
         assert!(text.contains("Recording in the background"), "{text}");
-        assert!(text.contains("handle   : ada"), "{text}");
-        assert!(text.contains("password : tk-TESTPASS1-TESTPASS2"), "{text}");
+        assert!(text.contains("handle: ada"), "{text}");
+        assert!(text.contains("password: tk-TESTPASS1-TESTPASS2"), "{text}");
         assert!(text.contains("Connected Claude Code"), "{text}");
         assert!(text.contains("tapekeep search mangrove"), "{text}");
         assert!(
             text.contains("export PATH=\"/home/ada/.local/bin:$PATH\""),
             "{text}"
+        );
+
+        let mut quiet = sample_applied();
+        quiet.generated_sign_in = None;
+        quiet.own_password_handle = Some("ada".into());
+        let short = format_summary(&quiet, &outcome, None, Path::new("/home/ada"));
+        assert!(
+            short.len() <= 6,
+            "standard summary should stay <= 6 lines (got {}):\n{}",
+            short.len(),
+            short.join("\n")
         );
     }
 

@@ -923,8 +923,7 @@ next_step() {
 # why: the installer cannot change the PATH of the window it runs in, so what it prints must work there as it stands
 start_later() {
   printf '\n  Next step:  %s\n' "${BOLD}${CLI_PREFIX} setup${RESET}"
-  printf '  Or a demo:  %s\n' "${BOLD}${CLI_PREFIX} demo${RESET}"
-  printf '  Your card:  %s\n\n' "${BOLD}${CLI_PREFIX} hello${RESET}"
+  printf '  Or a demo:  %s\n\n' "${BOLD}${CLI_PREFIX} demo${RESET}"
   if [ "$has_path" -eq 1 ] || [ "$window_told" -eq 1 ] || [ "$path_shell" = fish ]; then return 0; fi
   printf '  To type just %s in this window, run this first:\n    %s\n\n' "$SLUG" "$path_line"
 }

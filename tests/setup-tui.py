@@ -357,8 +357,8 @@ def test_happy_path_and_mcp(tapekeep: Path, tapekeepd: Path):
             for want in [
                 "Tapekeep is ready (local archive)",
                 f"http://127.0.0.1:{port}/sessions",
-                "handle   : ada",
-                "password : tk-",
+                "handle: ada",
+                "password: tk-",
                 "Connected Claude Code",
             ]:
                 if want not in out:

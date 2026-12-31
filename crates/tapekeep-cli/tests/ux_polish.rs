@@ -116,17 +116,12 @@ mod ux_polish {
         let root = cli_cmd(&dir).arg("--help").output().unwrap();
         assert!(root.status.success());
         let stdout = String::from_utf8_lossy(&root.stdout);
-        for section in [
-            "Start here:",
-            "Every day:",
-            "Connect & fix:",
-            "tapekeep help --all",
-        ] {
+        for section in ["Get Started:", "Manage:", "tapekeep help --all"] {
             assert!(stdout.contains(section), "missing {section}:\n{stdout}");
         }
         assert!(
-            stdout.lines().count() <= 36,
-            "main help should fit on one screen (got {} lines):\n{stdout}",
+            stdout.lines().count() <= 18,
+            "main help should fit in an 18-line pane (got {} lines):\n{stdout}",
             stdout.lines().count()
         );
 
@@ -142,7 +137,7 @@ mod ux_polish {
         assert!(export_help.status.success());
         let out = String::from_utf8_lossy(&export_help.stdout);
         assert!(out.contains("'-'"), "{out}");
-        assert!(!out.contains("Start here:"), "{out}");
+        assert!(!out.contains("Get Started:"), "{out}");
     }
 
     #[test]

@@ -739,6 +739,9 @@ def journey():
     note(re.search(r"\binstalled\b", text, re.I), "install again over the kept archive", "works", f"failed: {text.splitlines()[-4:-1]}")
     two.close()
     two = Terminal("second window, new")
+    if not WINDOWS and not rc_lines():
+        for hint in re.findall(r"^\s+(echo .*|export PATH.*|fish_add_path .*)$", text, re.M):
+            two.run(hint)
     how, text, took, asked = two.run("tapekeep up", 90)
     note(how == "prompt" and health(), "tapekeep up over the kept archive", f"the archive answers after {took:.1f} s", f"does not run: {text.splitlines()[1:6]}")
     note("mangrove" in two.run("tapekeep search mangrove")[1].split("\n", 1)[-1], "the kept archive after installing again", "still has the sample chat")
