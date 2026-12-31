@@ -63,8 +63,7 @@ impl Team {
             .await
             .unwrap();
         let handle = format!("own{short}");
-        let phc =
-            hash_password_sync("made-up-password-42".into(), HashParams::fast_for_tests()).unwrap();
+        let phc = hash_password_sync(format!("pw-{short}"), HashParams::fast_for_tests()).unwrap();
         let op = store
             .create_operator(&handle, &phc, OperatorRole::Owner, &team.team_id)
             .await
@@ -225,7 +224,7 @@ impl Team {
     async fn sql_error(&self, by: &CallerContext, sql: &str) -> String {
         match self.store.query_sql(by, sql, 1000).await {
             Err(StoreError::InvalidInput(why)) => why,
-            other => panic!("{}: {sql}: {other:?}", self.db),
+            other => panic!("{}: expected InvalidInput, got {other:?}", self.db),
         }
     }
 
@@ -1790,7 +1789,12 @@ async fn sql_shows_each_person_only_what_they_may_read() {
                         t.uid(name)
                     );
                     let count = t.sql(&by, &sql).await[0][0].as_i64().unwrap();
-                    assert_eq!(count > 0, visible.contains(&name), "{}: {who}: {sql}", t.db);
+                    assert_eq!(
+                        count > 0,
+                        visible.contains(&name),
+                        "{}: {who}: {view}",
+                        t.db
+                    );
                 }
             }
         }
@@ -1947,8 +1951,8 @@ async fn sql_answers_have_limits() {
             t.db,
             log[1].detail_json
         );
-        let secret = format!("SELECT {}{} FROM v_traces", "github_pat_", "a1B2".repeat(9));
-        t.sql_error(&t.owner, &secret).await;
+        let pat_query = format!("SELECT {}{} FROM v_traces", "github_pat_", "a1B2".repeat(9));
+        t.sql_error(&t.owner, &pat_query).await;
         let log = t.store.list_audit(&t.owner, 1).await.unwrap();
         assert_eq!(log[0].outcome, "error", "{}", t.db);
         assert!(!log[0].detail_json.contains("github_pat_"), "{}", t.db);
@@ -2240,7 +2244,7 @@ async fn time_of_lists_and_queries_with_2_000_sessions() {
         ] {
             let start = std::time::Instant::now();
             t.sql(&t.ann, &sql).await;
-            println!("{}: {:?} {sql}", t.db, start.elapsed());
+            println!("{}: {:?}", t.db, start.elapsed());
         }
     }
 }
