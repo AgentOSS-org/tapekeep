@@ -5,11 +5,13 @@ mod before_sending;
 mod closed_logs;
 mod collect;
 mod first_run;
+mod hello;
 mod joining;
 mod json_import;
 mod keyboard;
 mod local_server;
 mod mcp_config;
+mod moment;
 mod older_chats;
 mod onboarding;
 mod open;
@@ -129,43 +131,81 @@ const ROOT_HELP_TEMPLATE: &str = "\
 {about-with-newline}
 {usage-heading} {usage}
 
-Quick Start:
-  audit        Local read-only audit: expiring chats, cache savings, exposed secrets, top failures
-  up           Start the local archive, backfill sessions, and keep recording in the background
-  down         Stop the local tapekeepd server, background recorder, and Tapekeep user services
-  demo         Launch an ephemeral seeded demo archive on loopback (cleaned up on exit)
+Start here:
+  up         Start your local archive, import sessions, and record in the background
+  down       Stop the local archive and background recorder
+  audit      Read-only report: expiring chats, cache savings, secrets, failures
+  hello      Interactive card of your local AI sessions
+  demo       Try an ephemeral seeded archive on loopback
 
-Search & Export:
-  search       Search archived sessions on tapekeepd
-  show         Inspect one archived session from tapekeepd
-  failures     List top recurring tool failures from tapekeepd
-  stats        Show aggregate archive statistics from tapekeepd
+Every day:
+  search     Search archived sessions
+  show       Inspect one archived session turn by turn
+  sql        Query archive views with read-only SQL
+  signals    Inspect signal rules, recent hits, and dry-run matches
+  eval       Run a local evaluator or compare two archived runs
+  export     Export sessions (jsonl, parquet, chat-openai, chat-anthropic, eval-cases)
+
+Connect & fix:
+  connect    Connect this machine to a shared team server
+  harnesses  List supported coding tools or add custom profile folders
+  mcp        Run stdio MCP bridge or write harness MCP config
+  status     Show queue, checkpoints, and archive health
+  doctor     Run redacted local and remote diagnostic checks
+  update     Install the newest signed release and restart Tapekeep
+
+Options:
+      --url <URL>      Override server URL (HTTPS required off loopback)
+      --token <TOKEN>  Override scoped bearer token [env: TAPEKEEP_TOKEN]
+      --json           Emit machine-readable JSON output
+  -h, --help           Print help
+  -V, --version        Print version
+
+Run `tapekeep help --all` for all 33 commands, path options, and examples.
+";
+
+const ROOT_ALL_HELP_TEMPLATE: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Start here:
+  up           Start your local archive, import sessions, and record in the background
+  down         Stop the local archive, background recorder, and user services
+  audit        Local read-only report: expiring chats, cache savings, secrets, failures
+  hello        Interactive overview of your local AI sessions (shareable card + setup)
+  demo         Try an ephemeral seeded archive on loopback (cleaned up on exit)
+
+Every day:
+  search       Search archived sessions
+  show         Inspect one archived session turn by turn
   sql          Query archive views with read-only SQL
-  signals      Inspect signal rules, recent hits and dry-run matches
-  score        Record a score for a session or span
-  dataset      Manage evaluation datasets and promote archived traces
+  signals      Inspect signal rules, recent hits, and dry-run matches
   eval         Run a local evaluator or compare two archived runs
-  export       Export archived slices (jsonl, parquet, chat-openai, chat-anthropic, eval-cases, raw-bundle)
+  export       Export sessions (jsonl, parquet, chat-openai, chat-anthropic, eval-cases, raw-bundle)
 
-Collect & Connect:
+Connect & fix:
+  connect      Connect this machine to a shared team server
+  harnesses    List supported coding tools or add custom profile folders
+  mcp          Run stdio MCP bridge or write harness MCP config (`mcp config`)
+  status       Show spool queue, checkpoints, and server health
+  doctor       Run redacted local and remote diagnostic checks
+  update       Install the newest signed release and restart Tapekeep
+
+More commands:
+  dataset      Manage evaluation datasets and promote archived traces
+  score        Record a score for a session or span
+  failures     List top recurring tool failures
+  stats        Show aggregate archive statistics
+  login        Update server URL and scoped ingest/read tokens
+  ingest       Import sessions from your own agent via JSONL or OpenTelemetry on stdin
+  watch        Watch and upload sessions in the foreground
+  uninstall    Remove binaries, completions, and services (keeps data unless --purge-data)
   discover     Scan read-only for local AI coding harnesses without uploading anything
   preview      Dry-run the client-side secret redactor on local traces (zero network)
-  harnesses    List supported harnesses or add/remove custom profile folders
-  amp          Get your Amp chats with your own amp program, or stop getting them
   init         Initialize explicit local opt-in config (repos, harnesses, server URL, token)
-  connect      One-command team onboarding: verify server, backfill, and enable service
-  login        Update stored server URL and scoped ingest/read token(s)
-  watch        Watch local harnesses in the foreground, redact, spool, and upload
-  ingest       Import sessions from your own agent: JSONL or OpenTelemetry on stdin
-  mcp          Stdio MCP bridge or generate coding-harness MCP config (`mcp config`)
-
-Manage & Diagnostics:
-  status       Show local spool queue depth, checkpoints, and remote server health
   service      Manage user-level background service (systemd --user / launchd)
-  doctor       Run secret-redacted local and remote diagnostic checks
+  amp          Get your Amp chats with your own amp program, or stop getting them
   completions  Generate shell completion scripts (bash, zsh, fish)
-  update       Install the newest signed release and restart the local archive
-  uninstall    Remove installed binaries, completions, and service units
   feedback     Opt-in client-side bug or UX feedback reporting (off by default)
   help         Print this message or the help of the given subcommand(s)
 
@@ -241,6 +281,19 @@ struct Cli {
 enum Command {
     #[command(flatten)]
     Observability(v2_obs::Commands),
+    #[command(
+        about = "Interactive overview of your local AI coding sessions with a shareable card"
+    )]
+    Hello {
+        #[arg(long, value_name = "UNIX_MILLISECONDS", hide = true)]
+        installed_at: Option<u64>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Write the card as a PNG and exit without a show"
+        )]
+        save: Option<PathBuf>,
+    },
     #[command(about = "Scan read-only for local AI coding harnesses without uploading anything")]
     Discover {
         #[arg(
@@ -1583,9 +1636,51 @@ async fn check_http_response(resp: HttpResponse) -> std::result::Result<HttpResp
     Err(CliError::new(code, format!("HTTP {status}: {body}"), hint))
 }
 
+fn greet(
+    cfg: DiscoveryConfig,
+    installed_at: Option<u64>,
+    save: Option<&Path>,
+    json: bool,
+) -> io::Result<u8> {
+    use moment::Scene as _;
+    // why: an installer that asks a question of its own needs to know that no card was shown
+    if installed_at.is_some() && !moment::can_play() {
+        return Ok(hello::NO_ROOM);
+    }
+    let mut scene = hello::Hello::new(cfg, installed_at);
+    if let Some(path) = save {
+        hello::KIT.save_as(&mut scene, path)?;
+    } else if json || !moment::can_play() {
+        scene.finish();
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "text": scene.words(), "image": save })
+        );
+        return Ok(0);
+    }
+    if let Some(path) = save {
+        println!("Saved {}", moment::in_home(path));
+        return Ok(0);
+    }
+    hello::KIT.play(&mut scene)
+}
+
+fn is_help_all(args: &[std::ffi::OsString]) -> bool {
+    args.len() == 3 && args[1] == "help" && (args[2] == "--all" || args[2] == "-a")
+}
+
 #[tokio::main]
 async fn main() {
-    let cli = match Cli::try_parse() {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if is_help_all(&raw_args) {
+        let mut cmd =
+            <Cli as clap::CommandFactory>::command().help_template(ROOT_ALL_HELP_TEMPLATE);
+        print!("{}", cmd.render_help());
+        return;
+    }
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) if err.use_stderr() && std::env::args_os().any(|a| a == "--json") => {
             let err = usage_error(&err);
@@ -1595,6 +1690,49 @@ async fn main() {
         Err(err) => err.exit(),
     };
     let json_mode = cli.json;
+    if let Command::Hello { installed_at, save } = &cli.cmd {
+        let config_dir = cli.config_dir.clone().unwrap_or_else(default_config_dir);
+        let cli_harness_dirs = match parse_cli_harness_dirs(&cli.claude_dir, &cli.harness_dir) {
+            Ok(dirs) => dirs,
+            Err(err) => {
+                map_anyhow_error(err).print_stderr(json_mode);
+                std::process::exit(1);
+            }
+        };
+        let saved = load_config(&config_dir).unwrap_or_default();
+        let discovery = build_discovery_config(
+            &saved.workspace_roots,
+            &[],
+            &saved.harness_dirs,
+            &cli_harness_dirs,
+        );
+        match greet(discovery, *installed_at, save.as_deref(), json_mode) {
+            // why: the installer still has to say how to reach the program, so it starts `up` itself
+            Ok(code) if code == hello::START && installed_at.is_none() => {
+                cli.cmd = Command::Up {
+                    port: None,
+                    db: None,
+                    tapekeepd: None,
+                    handle: None,
+                    workspace: Vec::new(),
+                    interval_secs: EVERY_SECS,
+                    once: false,
+                    no_open: false,
+                    leave_team: false,
+                };
+            }
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(i32::from(code));
+                }
+                return;
+            }
+            Err(err) => {
+                map_anyhow_error(err).print_stderr(json_mode);
+                std::process::exit(1);
+            }
+        }
+    }
     if let Err(err) = Box::pin(run_cli(cli)).await {
         err.print_stderr(json_mode);
         std::process::exit(err.exit_code());
@@ -1688,6 +1826,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
     }
 
     match cmd {
+        Command::Hello { .. } => Ok(()),
+
         Command::Discover { workspace } => {
             let saved = load_config(&config_dir).unwrap_or_default();
             let folders = build_discovery_config(
@@ -3338,7 +3478,8 @@ async fn run_legacy_commands(
         token: cli_token,
     };
     match cmd {
-        Command::Discover { .. }
+        Command::Hello { .. }
+        | Command::Discover { .. }
         | Command::Audit { .. }
         | Command::Harnesses { .. }
         | Command::Amp { .. }
@@ -6518,53 +6659,76 @@ mod tests {
         let mut cli = <Cli as clap::CommandFactory>::command();
         let rendered = cli.render_help().to_string();
         for heading in [
-            "Quick Start:",
-            "Search & Export:",
-            "Collect & Connect:",
-            "Manage & Diagnostics:",
+            "Start here:",
+            "Every day:",
+            "Connect & fix:",
+            "tapekeep help --all",
         ] {
             assert!(
                 rendered.contains(heading),
                 "missing {heading} in:\n{rendered}"
             );
         }
+        assert!(
+            rendered.lines().count() <= 36,
+            "main help should fit on one screen (got {} lines):\n{rendered}",
+            rendered.lines().count()
+        );
         let visible: BTreeSet<&str> = cli
             .get_subcommands()
             .filter(|c| !c.is_hide_set())
             .map(clap::Command::get_name)
             .collect();
-        let mut listed = BTreeSet::new();
-        let mut in_group = false;
-        for line in rendered.lines() {
-            if matches!(
-                line,
-                "Quick Start:"
-                    | "Search & Export:"
-                    | "Collect & Connect:"
-                    | "Manage & Diagnostics:"
-            ) {
-                in_group = true;
-                continue;
+
+        fn extract_listed(text: &str) -> BTreeSet<&str> {
+            let mut listed = BTreeSet::new();
+            let mut in_group = false;
+            for line in text.lines() {
+                if matches!(
+                    line,
+                    "Start here:" | "Every day:" | "Connect & fix:" | "More commands:"
+                ) {
+                    in_group = true;
+                    continue;
+                }
+                if line.is_empty() || !line.starts_with("  ") {
+                    in_group = false;
+                    continue;
+                }
+                if in_group {
+                    let name = line.split_whitespace().next().unwrap();
+                    assert!(
+                        listed.insert(name),
+                        "duplicate command in root help: {name}"
+                    );
+                }
             }
-            if line.is_empty() || !line.starts_with("  ") {
-                in_group = false;
-                continue;
-            }
-            if in_group {
-                let name = line.split_whitespace().next().unwrap();
-                assert!(
-                    listed.insert(name),
-                    "duplicate command in root help: {name}"
-                );
-            }
+            listed
         }
+
+        let short_listed = extract_listed(&rendered);
         assert!(
-            listed.contains("help"),
-            "root help should list built-in help"
+            short_listed.is_subset(&visible),
+            "main help lists unknown command(s): {:?}",
+            short_listed.difference(&visible).collect::<Vec<_>>()
+        );
+        assert!(
+            short_listed.len() < visible.len(),
+            "main help should stay pruned relative to help --all"
+        );
+
+        let all_rendered = <Cli as clap::CommandFactory>::command()
+            .help_template(ROOT_ALL_HELP_TEMPLATE)
+            .render_help()
+            .to_string();
+        let all_listed = extract_listed(&all_rendered);
+        assert!(
+            all_listed.contains("help"),
+            "help --all should list built-in help"
         );
         assert_eq!(
-            listed, visible,
-            "grouped root help must stay in sync with Command"
+            all_listed, visible,
+            "help --all must stay in exact sync with Command"
         );
 
         let export_help = cli
@@ -6573,7 +6737,7 @@ mod tests {
             .render_help()
             .to_string();
         assert!(export_help.contains("--out"), "{export_help}");
-        assert!(!export_help.contains("Quick Start:"), "{export_help}");
+        assert!(!export_help.contains("Start here:"), "{export_help}");
     }
 
     #[test]

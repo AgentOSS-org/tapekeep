@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$StartedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 
 $Slug = "tapekeep"
 $BaseUrl = "https://get.tapekeep.dev"
@@ -515,10 +516,20 @@ try {
       Write-Host "  To start it again, as before: $Slug up (or $Slug watch for a team)`n"
     } elseif ($joined) {
       Write-Host "  This computer is set up for $joined already.`n`n  To see how it is doing:  $Slug status`n"
-    } elseif (Read-Yes "Start Tapekeep now?") {
-      $startNow = $true
     } else {
-      Write-Host "`n  Next step:  $Slug up`n  Or a demo:  $Slug demo`n"
+      & (Join-Path $BinDir "$Slug.exe") hello --installed-at $StartedMs
+      $cardExit = $LASTEXITCODE
+      if ($cardExit -eq 10) {
+        $startNow = $true
+      } elseif ($cardExit -eq 11) {
+        if (Read-Yes "Start Tapekeep now?") {
+          $startNow = $true
+        } else {
+          Write-Host "`n  Next step:  $Slug up`n  Or a demo:  $Slug demo`n  Your card:  $Slug hello`n"
+        }
+      } else {
+        Write-Host "`n  Next step:  $Slug up`n  Or a demo:  $Slug demo`n  Your card:  $Slug hello`n"
+      }
     }
   } else {
     Write-Host "Verified OpenSSH signature + SHA-256 and installed $Slug $Version into $BinDir"

@@ -24,20 +24,25 @@ mod self_update {
     const LAST_CHECK: &str = ".local/state/tapekeep/last-update-check";
 
     const CURL: &str = r#"#!/bin/sh
-url= out=
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -o) out="$2"; shift 2 ;;
-    https://*) url="$1"; shift ;;
-    *) shift ;;
-  esac
-done
-echo "$url" >> "$HOME/asked"
 if [ -e "$HOME/server-hangs" ]; then
   echo $$ > "$HOME/hanging"
   exec sleep 900
 fi
-cp "$HOME/served/${url#https://get.tapekeep.dev/}" "$out"
+url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -D|--proto|--connect-timeout|--speed-limit|--speed-time) shift 2 ;;
+    -o)
+      out="$2"
+      echo "$url" >> "$HOME/asked"
+      cp "$HOME/served/${url#https://get.tapekeep.dev/}" "$out"
+      url=
+      shift 2
+      ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
 "#;
 
     const SYSTEMCTL: &str = include_str!("fake_systemctl.sh");

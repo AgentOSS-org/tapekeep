@@ -25,16 +25,21 @@ for tool in systemctl launchctl; do
 done
 cat > "$STUB/curl" <<EOF
 #!/bin/sh
-url= out=
+url=
 while [ "\$#" -gt 0 ]; do
   case "\$1" in
-    -o) out="\$2"; shift 2 ;;
+    -D|--proto|--connect-timeout|--speed-limit|--speed-time) shift 2 ;;
+    -o)
+      out="\$2"
+      case "\$url" in *.tar.gz|*.tar.xz) sleep "\${SLOW:-0}" ;; esac
+      cp "$SERVED/\${url#https://get.tapekeep.dev/}" "\$out"
+      url=
+      shift 2
+      ;;
     https://*) url="\$1"; shift ;;
     *) shift ;;
   esac
 done
-case "\$url" in *.tar.gz) sleep "\${SLOW:-0}" ;; esac
-cp "$SERVED/\${url#https://get.tapekeep.dev/}" "\$out"
 EOF
 chmod +x "$STUB"/*
 
@@ -63,7 +68,7 @@ digest() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum 
 for ver in v0.1.0 v0.2.0; do
   mkdir -p "$TMP/pkg-$ver"
   for bin in tapekeep tapekeepd; do
-    printf '#!/bin/sh\necho "%s %s $*" >> "%s"\n[ ! -t 0 ] || echo "from a keyboard" >> "%s"\n' "$bin" "$ver" "$CALLS" "$CALLS" > "$TMP/pkg-$ver/$bin"
+    printf '#!/bin/sh\nif [ "${1:-}" = hello ]; then exit "${HELLO_EXIT:-11}"; fi\necho "%s %s $*" >> "%s"\n[ ! -t 0 ] || echo "from a keyboard" >> "%s"\n' "$bin" "$ver" "$CALLS" "$CALLS" > "$TMP/pkg-$ver/$bin"
     printf '[ ! -e "$HOME/stubborn" ] || { echo "error: could not stop the server of x" >&2; exit 2; }\n' >> "$TMP/pkg-$ver/$bin"
     chmod +x "$TMP/pkg-$ver/$bin"
   done
@@ -278,8 +283,19 @@ done <<'EOF'
 EOF
 
 page_for() {
-  printf '%s\n' 'url= out=' 'while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; https://*) url="$1" ;; esac; shift; done' \
-    "case \"\$url\" in $1) printf '\\n <!DOCTYPE html><title>Sign in</title>' > \"\$out\" ;; *) cp \"$SERVED/\${url#https://get.tapekeep.dev/}\" \"\$out\" ;; esac"
+  printf '%s\n' \
+    'url=' \
+    'while [ $# -gt 0 ]; do' \
+    '  case "$1" in' \
+    '    -D|--proto|--connect-timeout|--speed-limit|--speed-time) shift 2 ;;' \
+    '    -o)' \
+    '      out="$2"' \
+    "      case \"\$url\" in $1) printf '\\n <!DOCTYPE html><title>Sign in</title>' > \"\$out\" ;; *) cp \"$SERVED/\${url#https://get.tapekeep.dev/}\" \"\$out\" ;; esac" \
+    '      url=; shift 2 ;;' \
+    '    https://*) url="$1"; shift ;;' \
+    '    *) shift ;;' \
+    '  esac' \
+    'done'
 }
 for file in SHA256SUMS SHA256SUMS.sig "tapekeep-$TARGET.tar.gz" releases.json; do
   if [[ "$file" == releases.json ]]; then where="$file" version=(); else where="v0.1.0/$file" version=(--version v0.1.0); fi
@@ -395,6 +411,19 @@ RC="$H/.bashrc"
 person 0 --answers n,n
 [[ ! -e "$RC" ]] || fail "it wrote into .bashrc after a no"
 if grep -q ' up' "$CALLS"; then fail "it started Tapekeep after a no"; fi
+
+new_home card-enter
+SETTINGS=(HELLO_EXIT=10)
+person 0 --answers n
+[[ "$(tail -n 2 "$CALLS")" == $'tapekeep v0.1.0 up\nfrom a keyboard' ]] || fail "card exit 10 did not start tapekeep up: $(cat "$CALLS")"
+if grep -qF 'Start Tapekeep now' "$TMP/out"; then fail "card exit 10 still asked Start Tapekeep now"; fi
+
+new_home card-quit
+SETTINGS=(HELLO_EXIT=0)
+person 0 --answers n
+if grep -q ' up' "$CALLS"; then fail "card exit 0 started tapekeep up"; fi
+grep -qF 'Next step:' "$TMP/out" && grep -qF 'Your card:' "$TMP/out" || fail "card exit 0 did not print next steps"
+SETTINGS=()
 
 : > "$CALLS"
 VER=v0.2.0
