@@ -2224,6 +2224,7 @@ impl ArchiveStore for PostgresStore {
         } else {
             "$15::TEXT IS NULL".into()
         };
+        let has_signal = crate::has_signal_sql("$18");
         let page = format!(
             "SELECT s.* FROM sessions s
                  WHERE s.team_id = ANY($1)
@@ -2239,6 +2240,7 @@ impl ArchiveStore for PostgresStore {
                    AND ($4::TEXT[] IS NULL OR s.repo_slug = ANY($4))
                    AND {under}
                    AND {forks}
+                   AND ($18::TEXT IS NULL OR {has_signal})
                    {kind}
                  ORDER BY s.started_at DESC, s.session_uid DESC
                  LIMIT $16 OFFSET $17"
@@ -2264,6 +2266,7 @@ impl ArchiveStore for PostgresStore {
                     &filter.forks_of,
                     &limit,
                     &offset,
+                    &filter.signal,
                 ],
             )
             .await

@@ -2647,6 +2647,7 @@ impl ArchiveStore for SqliteStore {
             } else {
                 ":forks_of IS NULL".into()
             };
+            let has_signal = crate::has_signal_sql(":signal");
             let page = format!(
                 "{matches}
                  SELECT s.* FROM sessions s
@@ -2664,6 +2665,7 @@ impl ArchiveStore for SqliteStore {
                    AND {found}
                    AND {under}
                    AND {forks}
+                   AND (:signal IS NULL OR {has_signal})
                    {kind}
                  ORDER BY s.started_at DESC, s.session_uid DESC
                  LIMIT :limit OFFSET :offset"
@@ -2688,6 +2690,7 @@ impl ArchiveStore for SqliteStore {
                     ":fts": fts,
                     ":under": filter.under,
                     ":forks_of": filter.forks_of,
+                    ":signal": filter.signal,
                     ":limit": limit,
                     ":offset": offset,
                 },

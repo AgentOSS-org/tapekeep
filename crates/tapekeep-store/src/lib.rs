@@ -356,6 +356,8 @@ pub struct SessionFilter {
     pub has_error: Option<bool>,
     #[serde(default)]
     pub chat_fails_with_sub_agent: bool,
+    #[serde(default)]
+    pub signal: Option<String>,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
     pub limit: u32,
@@ -482,6 +484,15 @@ pub(crate) fn forks_of_sql(readable: impl Fn(&str) -> String, uid: &str) -> Stri
         "(s.parent_link = 'fork' AND s.parent_session_uid = {uid}
           AND EXISTS (SELECT 1 FROM sessions p WHERE {PARENT_OF_S} AND {}))",
         readable("p.")
+    )
+}
+
+pub(crate) fn has_signal_sql(name_or_id: &str) -> String {
+    format!(
+        "s.session_uid IN (
+             SELECT h.session_uid
+             FROM signal_hits h JOIN signal_rules r ON r.signal_id = h.signal_id
+             WHERE r.name = {name_or_id} OR r.signal_id = {name_or_id})"
     )
 }
 

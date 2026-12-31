@@ -380,7 +380,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/openapi.json": { "get": { "summary": "This list of paths, as OpenAPI 3.1" } },
             "/v1/me": { "get": { "summary": "Who the token or the signed-in browser belongs to, and what it may do" } },
             "/v1/ingest/batches": { "post": { "summary": "Idempotently ingest a zstd-compressed redacted batch" } },
-            "/v1/sessions": { "get": { "summary": "Search and list archived sessions, each with its signals, average score, duration and cost; `kind` keeps main sessions or sub-agents, `family=true` adds how many sub-agents each has and the chats it belongs to" } },
+            "/v1/sessions": { "get": { "summary": "Search and list archived sessions, each with its signals, average score, duration and cost; `kind` keeps main sessions or sub-agents, `signal` keeps those that a rule matched, by its name or id, `family=true` adds how many sub-agents each has and the chats it belongs to" } },
             "/v1/sessions/{uid}": { "get": { "summary": "Inspect one archived session turn by turn" } },
             "/v1/failures": { "get": { "summary": "Aggregate top recurring tool errors" } },
             "/v1/stats": { "get": { "summary": "Aggregate archive session, token, and storage stats" } },
@@ -2142,6 +2142,10 @@ fn parse_filter(q: &HashMap<String, String>) -> Result<SessionFilter, Box<Respon
         model: q.get("model").filter(|s| !s.trim().is_empty()).cloned(),
         has_error: parse_has_error(q)?,
         chat_fails_with_sub_agent: with_family(q),
+        signal: q
+            .get("signal")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         since: parse_time(q, "since", NaiveTime::MIN)?,
         until: parse_time(q, "until", end_of_day)?,
         limit: parse_limit(q)?.unwrap_or(50),

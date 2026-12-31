@@ -460,16 +460,25 @@ async fn the_console_opens_at_its_new_pages() {
 }
 
 #[tokio::test]
-async fn a_list_of_sessions_has_the_new_fields_and_ignores_a_signal() {
+async fn a_list_of_sessions_has_the_new_fields_and_is_kept_to_one_signal() {
     let s = filled().await;
     let read = s.token("ann", TokenScope::Read, None).await;
-    let (_, list) = s
-        .get(&As::Token(&read), "/v1/sessions?signal=nothing")
-        .await;
-    assert_eq!(
-        field(&list, "session_uid"),
-        ["ann-private", "ann-team", "bob-team"]
-    );
+    let (_, list) = s.get(&As::Token(&read), "/v1/sessions").await;
+    let readable = ["ann-private", "ann-team", "bob-team"];
+    assert_eq!(field(&list, "session_uid"), readable);
+    let id = list[0]["signals"][0]["signal_id"].as_str().unwrap();
+    for (signal, expected) in [
+        ("retry-loop", &readable[..]),
+        (id, &readable[..]),
+        ("%20", &readable[..]),
+        ("cache-thrash", &[]),
+        ("nothing", &[]),
+    ] {
+        let path = format!("/v1/sessions?signal={signal}");
+        let (status, kept) = s.get(&As::Token(&read), &path).await;
+        assert_eq!(status, 200, "{path}: {kept}");
+        assert_eq!(field(&kept, "session_uid"), expected, "{path}");
+    }
     for ses in list.as_array().unwrap() {
         let badge = json!([{ "signal_id": ses["signals"][0]["signal_id"], "name": "retry-loop",
                              "severity": "high", "count": 1 }]);

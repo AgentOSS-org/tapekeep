@@ -409,6 +409,26 @@ async fn a_list_of_sessions_shows_signals_scores_time_and_cost() {
         assert_eq!(ses.avg_score, Some(0.75), "{}", t.db);
         assert_eq!(ses.cost_usd, Some(1.25), "{}", t.db);
         assert_eq!(ses.duration_ms.unwrap() / 60_000, 10, "{}", t.db);
+        let quiet = t.session("quiet", API, Visibility::Team);
+        t.upload(&t.ann, vec![quiet], vec![t.event("quiet", 1)])
+            .await;
+        let all = t.store.list_sessions(&t.ann, &filter).await.unwrap();
+        assert_eq!(all.len(), 4, "{}", t.db);
+        let hit: Vec<String> = list.iter().map(|s| s.session_uid.clone()).collect();
+        for (signal, expected) in [
+            ("retry-loop", hit.clone()),
+            (ses.signals[0].signal_id.as_str(), hit),
+            ("cache-thrash", vec![]),
+            ("nothing", vec![]),
+        ] {
+            let filter = SessionFilter {
+                signal: Some(signal.into()),
+                ..filter.clone()
+            };
+            let kept = t.store.list_sessions(&t.ann, &filter).await.unwrap();
+            let kept: Vec<String> = kept.into_iter().map(|s| s.session_uid).collect();
+            assert_eq!(kept, expected, "{}: {signal}", t.db);
+        }
     }
 }
 
