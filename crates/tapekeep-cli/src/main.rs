@@ -163,7 +163,7 @@ Every day:
   search       Search archived sessions
   show         Inspect one archived session turn by turn
   sql          Query archive views with read-only SQL
-  signals      Inspect signal rules and hits, or evaluate past sessions (`signals backfill`)
+  signals      Preview rules, review proposals, inspect hits and backfill sessions
   eval         Run a local evaluator or compare two archived runs
   export       Export sessions (jsonl, parquet, chat-openai, chat-anthropic, eval-cases, raw-bundle)
 
@@ -3271,14 +3271,15 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 .token
                 .map(|t| t.trim().to_owned())
                 .filter(|t| !t.is_empty());
+            let read_override = command.read_override();
             let (url, cfg) = resolve_remote_config(
                 &http,
                 &config_dir,
                 cli.url,
-                token.is_some() || command.read_override().is_some(),
+                token.is_some() || read_override.is_some(),
             )
             .await?;
-            let api = v2_obs::Api::new(http, &url, cfg, token, command.read_override(), json_mode)?;
+            let api = v2_obs::Api::new(http, &url, cfg, token, read_override, json_mode)?;
             command.execute(&api, &config_dir, &state_dir).await
         }
 
