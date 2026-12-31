@@ -772,7 +772,7 @@ fn consent_page(
     );
     let intro = format!(
         r#"<p class="login-lead">The app gave this name itself. Approve only if you have just started this connection.</p>
-              <p class="login-lead"><strong>What it can do:</strong> read every session you may see, with search, statistics and exports (<code>{SCOPE}</code>). It cannot send, change or delete anything.</p>
+              <p class="login-lead"><strong>What it can do:</strong> read every session you may see, with search, statistics and exports (<code>{SCOPE}</code>). It can also propose signal rules, which do nothing until an owner or admin approves them. It cannot send, change or delete anything else.</p>
               <p class="login-lead"><strong>How to end it:</strong> an owner or admin can revoke the token in the console under Admin.</p>
               <p class="login-lead"><strong>You will be sent to:</strong></p>
               <pre class="login-recovery-cmd"><code>{}</code></pre>"#,

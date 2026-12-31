@@ -9,7 +9,9 @@ save both credentials with `tapekeep login` or provide them in CI.
 | --- | --- |
 | Query SQL, inspect signals, dry-run a rule, list datasets or items, compare runs | Read, MCP read, export, admin |
 | Record a score, create a dataset, promote a trace, submit a run | Ingest, admin |
-| Backfill signals and costs, see who is recording | Read, MCP read, export, admin |
+| Backfill signals and costs, see who is recording, list proposed rules | Read, MCP read, export, admin |
+| Preview or propose a signal rule | All |
+| Add, change, approve or dismiss a signal rule | Admin |
 | Report that a collector is recording | Ingest, admin |
 
 `--token` or `TAPEKEEP_TOKEN` overrides the saved credentials. An eval run
@@ -53,6 +55,122 @@ tapekeep score ses_abc --span evt_xyz --name relevance --label miss --comment 'W
 accepts a rule ID or name and scans up to 200 visible sessions without
 saving hits. Scores created with the CLI use source `human`. Omit `--span`
 to score the session.
+
+`secret-in-prompt` has the severity `high`. An upgrade from 1.1.1 or older
+raises it from `info`, unless somebody changed the rule before. Its hits
+count each different `[REDACTED:<type>:<hex>]` marker once, name the types
+in `secret_kinds` and list the entries in `event_uids`. An entry that was
+redacted only in its stored log line has no marker, so its number of
+redactions counts instead. `min_redactions` still compares with the number
+of all redactions, which counts a secret again in every place.
+
+### Rules of your own
+
+An owner or an admin adds a rule with `POST /v1/signals`. `rule_json` holds
+one check. All checks run in the archive without a language model.
+
+| `kind` | Fields |
+| --- | --- |
+| `retry_loop` | `min_consecutive` |
+| `cache_thrash` | `min_input_tokens`, `max_cache_ratio` |
+| `secret_in_prompt` | `min_redactions` |
+| `scope_drift` | `paths` |
+| `latency_spike` | `max_ttft_ms`, `max_duration_ms` |
+| `event_match` | `event_kinds`, `tool_name`, `tool_status`, `text_pattern`, `min_matches` |
+| `trace_metric` | `metric`, `op`, `value`, `repo_pattern`, `harness` |
+
+`event_match` finds entries of a session. An entry has to meet every
+condition you give, and you have to give at least one:
+
+```json
+{
+  "kind": "event_match",
+  "event_kinds": ["tool_call", "tool_result"],
+  "tool_name": "^(bash|shell)$",
+  "text_pattern": "rm -rf|git push.*--force|DROP TABLE",
+  "min_matches": 1
+}
+```
+
+- `event_kinds`: `user_msg`, `assistant_msg`, `thinking`, `tool_call`,
+  `tool_result`, `error`, `usage`, `system`, `summary`, `meta` or
+  `spool_gap`. The archive stores `system` and `summary` as `meta`, so each
+  of the two finds all of these. A failed call or result is stored as
+  `error`, and `tool_call` or `tool_result` finds it too.
+- `tool_name`: a regular expression of up to 256 characters.
+- `tool_status`: `error` for failed, timed out and denied calls, or `ok`.
+  Many tools log the status only with the result.
+- `text_pattern`: a regular expression of up to 1,000 characters for the
+  text of the entry or the summary of its error.
+- `min_matches`: how many entries must match, from 1 to 1,000.
+
+`trace_metric` compares one value of the whole session:
+
+```json
+{
+  "kind": "trace_metric",
+  "metric": "cost_usd",
+  "op": "gt",
+  "value": 2.5,
+  "repo_pattern": "acme/prod",
+  "harness": "claude-code"
+}
+```
+
+`cost_usd`, `input_tokens`, `output_tokens`, `cache_read_tokens`,
+`tool_call_count`, `error_count` and `duration_ms` take a number and `gt`,
+`gte`, `lt`, `lte`, `eq` or `neq`. `primary_model` and `harness` take a text
+and `eq`, `neq`, `contains` or `matches`. `repo_pattern` and `harness` are
+optional and limit the rule to some sessions. A session without a known
+cost or model never matches a rule about it. A hit goes away when the
+session grows and no longer matches.
+
+Patterns are case-sensitive [Rust regular expressions](https://docs.rs/regex/latest/regex/#syntax).
+Start one with `(?i)` to ignore case. Look-around is not supported.
+
+### Preview a rule
+
+`POST /v1/signals/preview` tries a rule that is not stored on up to 200 of
+the newest sessions that you may see. It stores no rule and no hit.
+
+```json
+{ "rule_json": { "kind": "trace_metric", "metric": "cost_usd", "op": "gt", "value": 1 }, "limit": 200 }
+```
+
+The answer has `sessions_scanned`, `matched_count` and `matches`, each with
+`session_uid`, `title`, `reason` and `event_uid`. An ingest token sees no
+sessions, so its preview checks the rule and scans nothing. If an owner or
+auditor finds private sessions of other people this way, the audit log
+notes it.
+
+### Rules proposed by agents
+
+An agent can propose a rule when it sees a problem again and again. A
+proposal does nothing until an owner or an admin approves it.
+
+```sh
+curl -sS "$TAPEKEEP_URL/v1/signals/proposals" \
+  -H "Authorization: Bearer $TAPEKEEP_READ_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"dangerous-bash-cmd","severity":"high","rationale":"Three sessions tried to force-push.","rule_json":{"kind":"event_match","tool_name":"^bash$","text_pattern":"git push.*--force"}}'
+```
+
+| Request | What it does |
+| --- | --- |
+| `POST /v1/signals/proposals` | Checks the rule, tries it on up to 200 sessions that the sender may see and stores the proposal with the two counts |
+| `GET /v1/signals/proposals?status=pending` | Lists proposals. `status` is `pending`, `approved`, `dismissed` or `all` |
+| `POST /v1/signals/proposals/{id}/approve` | Makes the rule. The body may change `name`, `description`, `rule_json`, `severity`, `enabled` or `webhook_url` and add a `review_note` |
+| `POST /v1/signals/proposals/{id}/dismiss` | Closes the proposal. The body may hold a `review_note` |
+
+`name`, `rule_json` and `rationale` are required. `sample_session_uids` names
+up to 10 sessions. Each reader sees only those that they may open. The rest
+of a proposal is visible to the whole team, so keep private text out of it.
+A team can have 50 pending proposals. One more, or a name that a rule or a
+pending proposal already has, gets a `409`. The audit log records every
+proposal and every decision.
+
+Over MCP, agents use `preview_signal`, `propose_signal` and
+`list_signal_proposals`. `propose_signal` is the only MCP tool of the archive
+that stores something.
 
 ### Evaluate the sessions you already have
 

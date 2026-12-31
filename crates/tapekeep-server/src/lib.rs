@@ -395,7 +395,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/admin/overview": { "get": { "summary": "People, tokens and the audit log. Needs an owner or admin" } },
             "/v1/admin/tokens": { "post": { "summary": "Make a token for `actor_handle` with one `scope`: ingest, read, mcp_read, export or admin. read, mcp_read and export allow the same reading. The answer shows it once" } },
             "/v1/admin/tokens/{id}/revoke": { "post": { "summary": "Atomically revoke a scoped bearer token" } },
-            "/mcp": { "post": { "summary": "Read-only Streamable HTTP MCP endpoint. A 401 names where to sign in, so MCP clients can open the browser" } },
+            "/mcp": { "post": { "summary": "Streamable HTTP MCP endpoint. Its tools only read, except propose_signal, which files a signal rule for an owner or admin to review. A 401 names where to sign in, so MCP clients can open the browser" } },
             "/.well-known/oauth-protected-resource": { "get": { "summary": "Where MCP clients sign in for /mcp (RFC 9728)" } },
             "/.well-known/oauth-protected-resource/mcp": { "get": { "summary": "The same, at the address RFC 9728 gives for /mcp" } },
             "/.well-known/oauth-authorization-server": { "get": { "summary": "OAuth endpoints and what they support (RFC 8414)" } },
