@@ -922,7 +922,7 @@ next_step() {
 
 # why: the installer cannot change the PATH of the window it runs in, so what it prints must work there as it stands
 start_later() {
-  printf '\n  Next step:  %s\n' "${BOLD}${CLI_PREFIX} up${RESET}"
+  printf '\n  Next step:  %s\n' "${BOLD}${CLI_PREFIX} setup${RESET}"
   printf '  Or a demo:  %s\n' "${BOLD}${CLI_PREFIX} demo${RESET}"
   printf '  Your card:  %s\n\n' "${BOLD}${CLI_PREFIX} hello${RESET}"
   if [ "$has_path" -eq 1 ] || [ "$window_told" -eq 1 ] || [ "$path_shell" = fish ]; then return 0; fi
@@ -982,29 +982,12 @@ talk_to_the_person() {
     dd bs=4096 count=1 </dev/tty >/dev/null 2>&1 || true
     stty "$TTY_STATE" </dev/tty
   fi
-  card=0
-  "${BIN_DIR}/${SLUG}" hello --installed-at "$STARTED" </dev/tty || card=$?
-  [ -z "$TTY_STATE" ] || stty "$TTY_STATE" </dev/tty
+  cleanup
+  trap - EXIT INT TERM
   if [ "$has_path" -eq 0 ]; then
-    offer_path
-    printf '\n'
+    exec "${BIN_DIR}/${SLUG}" setup --installed-version "${VERSION#v}" --path-hint "$BIN_DIR" </dev/tty
   fi
-  if [ "$card" -eq 10 ]; then
-    cleanup
-    trap - EXIT INT TERM
-    exec "${BIN_DIR}/${SLUG}" up </dev/tty
-  fi
-  if [ "$card" -eq 11 ]; then
-    if ! ask "Start Tapekeep now?"; then
-      start_later
-      return 0
-    fi
-    cleanup
-    trap - EXIT INT TERM
-    exec "${BIN_DIR}/${SLUG}" up </dev/tty
-  fi
-  start_later
-  return 0
+  exec "${BIN_DIR}/${SLUG}" setup --installed-version "${VERSION#v}" </dev/tty
 }
 
 if [ "$LOOK" -eq 1 ]; then
@@ -1024,6 +1007,7 @@ esac
 if [ "$RUN_DEMO" -eq 1 ]; then
   "${BIN_DIR}/${SLUG}" --version
   printf '\nNext steps:\n'
+  printf '  %s setup              # guided interactive setup\n' "$CLI_PREFIX"
   printf '  %s audit              # read-only local scan (0 bytes uploaded)\n' "$CLI_PREFIX"
   printf '  %s up                 # start local vault + background watcher\n' "$CLI_PREFIX"
   printf '  %s demo               # try an ephemeral seeded team demo\n' "$CLI_PREFIX"

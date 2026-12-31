@@ -517,25 +517,14 @@ try {
     } elseif ($joined) {
       Write-Host "  This computer is set up for $joined already.`n`n  To see how it is doing:  $Slug status`n"
     } else {
-      & (Join-Path $BinDir "$Slug.exe") hello --installed-at $StartedMs
-      $cardExit = $LASTEXITCODE
-      if ($cardExit -eq 10) {
-        $startNow = $true
-      } elseif ($cardExit -eq 11) {
-        if (Read-Yes "Start Tapekeep now?") {
-          $startNow = $true
-        } else {
-          Write-Host "`n  Next step:  $Slug up`n  Or a demo:  $Slug demo`n  Your card:  $Slug hello`n"
-        }
-      } else {
-        Write-Host "`n  Next step:  $Slug up`n  Or a demo:  $Slug demo`n  Your card:  $Slug hello`n"
-      }
+      $startNow = $true
     }
   } else {
     Write-Host "Verified OpenSSH signature + SHA-256 and installed $Slug $Version into $BinDir"
     if (-not $NoRunDemo) {
       & (Join-Path $BinDir "$Slug.exe") --version
       Write-Host "`nNext steps:"
+      Write-Host "  $Slug setup              # guided interactive setup"
       Write-Host "  $Slug audit              # read-only local scan (0 bytes uploaded)"
       Write-Host "  $Slug up                 # start local vault + background watcher"
       Write-Host "  $Slug demo               # try an ephemeral seeded team demo"
@@ -545,4 +534,4 @@ try {
   Stop-Look
   Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
 }
-if ($startNow) { & (Join-Path $BinDir "$Slug.exe") up }
+if ($startNow) { & (Join-Path $BinDir "$Slug.exe") setup --installed-version ($Version.TrimStart("v")) }

@@ -24,7 +24,9 @@ mod quoting;
 mod save_changes;
 mod self_update;
 mod service_manager;
+mod setup_wizard;
 mod tables;
+mod tui;
 mod uninstall;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -132,11 +134,10 @@ const ROOT_HELP_TEMPLATE: &str = "\
 {usage-heading} {usage}
 
 Start here:
+  setup      Guided interactive setup: archive, login, capture, and AI clients
   up         Start your local archive, import sessions, and record in the background
   down       Stop the local archive and background recorder
   audit      Read-only report: expiring chats, cache savings, secrets, failures
-  hello      Interactive card of your local AI sessions
-  demo       Try an ephemeral seeded archive on loopback
 
 Every day:
   search     Search archived sessions
@@ -161,7 +162,7 @@ Options:
   -h, --help           Print help
   -V, --version        Print version
 
-Run `tapekeep help --all` for all 33 commands, path options, and examples.
+Run `tapekeep help --all` for all 34 commands, path options, and examples.
 ";
 
 const ROOT_ALL_HELP_TEMPLATE: &str = "\
@@ -169,11 +170,10 @@ const ROOT_ALL_HELP_TEMPLATE: &str = "\
 {usage-heading} {usage}
 
 Start here:
+  setup        Guided interactive setup TUI: archive, login, capture, and AI clients
   up           Start your local archive, import sessions, and record in the background
   down         Stop the local archive, background recorder, and user services
   audit        Local read-only report: expiring chats, cache savings, secrets, failures
-  hello        Interactive overview of your local AI sessions (shareable card + setup)
-  demo         Try an ephemeral seeded archive on loopback (cleaned up on exit)
 
 Every day:
   search       Search archived sessions
@@ -192,6 +192,8 @@ Connect & fix:
   update       Install the newest signed release and restart Tapekeep
 
 More commands:
+  demo         Try an ephemeral seeded archive on loopback (cleaned up on exit)
+  hello        Interactive overview card of your local AI sessions
   dataset      Manage evaluation datasets and promote archived traces
   score        Record a score for a session or span
   failures     List top recurring tool failures
@@ -281,6 +283,10 @@ struct Cli {
 enum Command {
     #[command(flatten)]
     Observability(v2_obs::Commands),
+    #[command(
+        about = "Interactive setup TUI: configure local archive or team server, login, capture, and MCP clients"
+    )]
+    Setup(setup_wizard::SetupOptions),
     #[command(
         about = "Interactive overview of your local AI coding sessions with a shareable card"
     )]
@@ -1707,19 +1713,12 @@ async fn main() {
             &cli_harness_dirs,
         );
         match greet(discovery, *installed_at, save.as_deref(), json_mode) {
-            // why: the installer still has to say how to reach the program, so it starts `up` itself
+            // why: the installer still has to say how to reach the program, so it starts `setup` itself
             Ok(code) if code == hello::START && installed_at.is_none() => {
-                cli.cmd = Command::Up {
-                    port: None,
-                    db: None,
-                    tapekeepd: None,
-                    handle: None,
-                    workspace: Vec::new(),
+                cli.cmd = Command::Setup(setup_wizard::SetupOptions {
                     interval_secs: EVERY_SECS,
-                    once: false,
-                    no_open: false,
-                    leave_team: false,
-                };
+                    ..setup_wizard::SetupOptions::default()
+                });
             }
             Ok(code) => {
                 if code != 0 {
@@ -1751,7 +1750,8 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
         parse_cli_harness_dirs(&cli.claude_dir, &cli.harness_dir).map_err(map_anyhow_error)?;
     let keeps_or_watches = matches!(
         cli.cmd,
-        Command::Init { .. }
+        Command::Setup(_)
+            | Command::Init { .. }
             | Command::Connect { .. }
             | Command::Watch { once: false, .. }
             | Command::Up { .. }
@@ -1826,6 +1826,19 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
     }
 
     match cmd {
+        Command::Setup(opts) => {
+            setup_wizard::run(setup_wizard::SetupContext {
+                opts,
+                cli_url: cli.url,
+                cli_token: cli.token,
+                cli_harness_dirs: &cli_harness_dirs,
+                json_mode,
+                config_dir: &config_dir,
+                state_dir: &state_dir,
+            })
+            .await
+        }
+
         Command::Hello { .. } => Ok(()),
 
         Command::Discover { workspace } => {
@@ -3478,7 +3491,8 @@ async fn run_legacy_commands(
         token: cli_token,
     };
     match cmd {
-        Command::Hello { .. }
+        Command::Setup(_)
+        | Command::Hello { .. }
         | Command::Discover { .. }
         | Command::Audit { .. }
         | Command::Harnesses { .. }
@@ -3914,8 +3928,11 @@ async fn run_legacy_commands(
             let sign_in = SignIn {
                 user_name: &user_name,
                 typed: handle.as_deref(),
+                preset_password: None,
                 may_ask: !json_mode && has_answered && open::is_person_there(),
+                silent: false,
                 untold: json_mode.then_some(&untold),
+                generated: None,
             };
             let local_url = format!("http://127.0.0.1:{port}");
             let mut cfg = load_config(&config_dir)?;
@@ -4326,8 +4343,11 @@ async fn run_legacy_commands(
                     let sign_in = SignIn {
                         user_name: &user_name,
                         typed: None,
+                        preset_password: None,
                         may_ask: !json_mode && open::is_person_there(),
+                        silent: false,
                         untold: None,
+                        generated: None,
                     };
                     if create_local_archive(&daemon_bin, &db_path, &sign_in)?.is_some() {
                         println!("Run `{UP}` to collect your sessions into this archive.\n");
@@ -6205,11 +6225,21 @@ fn handle_from_user_name(user_name: &str) -> String {
     handle
 }
 
-struct SignIn<'a> {
-    user_name: &'a str,
-    typed: Option<&'a str>,
-    may_ask: bool,
-    untold: Option<&'a UntoldSignIn>,
+#[derive(Debug, Clone)]
+pub(crate) struct GeneratedSignIn {
+    pub handle: String,
+    pub password: String,
+    pub reset_command: String,
+}
+
+pub(crate) struct SignIn<'a> {
+    pub user_name: &'a str,
+    pub typed: Option<&'a str>,
+    pub preset_password: Option<&'a str>,
+    pub may_ask: bool,
+    pub silent: bool,
+    pub untold: Option<&'a UntoldSignIn>,
+    pub generated: Option<&'a Mutex<Option<GeneratedSignIn>>>,
 }
 
 // why: nothing can show a new password again, so with `--json` it is printed even if `up` fails later
@@ -6280,11 +6310,14 @@ fn create_local_archive(
         || handle_from_user_name(sign_in.user_name),
         ToString::to_string,
     );
-    let choice = match sign_in.may_ask {
-        true => own_password::choose(&suggested, sign_in.typed.is_some())?,
-        false => Choice::NobodyThere,
+    let choice = if let Some(preset) = sign_in.preset_password {
+        Choice::Of(suggested.clone(), Some(preset.to_string()))
+    } else if sign_in.may_ask {
+        own_password::choose(&suggested, sign_in.typed.is_some())?
+    } else {
+        Choice::NobodyThere
     };
-    let was_asked = choice != Choice::NobodyThere;
+    let was_asked = choice != Choice::NobodyThere && sign_in.preset_password.is_none();
     let (handle, own) = match choice {
         Choice::Of(handle, own) => (handle, own),
         Choice::NobodyThere => (suggested, None),
@@ -6335,7 +6368,9 @@ fn create_local_archive(
     }
     // why: nothing can show this password again, so it comes before the archive counts as created
     if has_own {
-        println!("  Saved login for {handle}.\n");
+        if !sign_in.silent {
+            println!("  Saved login for {handle}.\n");
+        }
     } else {
         let reset = quoting::command(&[
             &daemon_bin.to_string_lossy(),
@@ -6347,13 +6382,19 @@ fn create_local_archive(
             "--password",
             quoting::NEW_PASSWORD,
         ]);
-        if let Some(untold) = sign_in.untold {
+        if let Some(out) = sign_in.generated {
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(GeneratedSignIn {
+                handle: handle.clone(),
+                password,
+                reset_command: reset,
+            });
+        } else if let Some(untold) = sign_in.untold {
             untold.keep(serde_json::json!({
                 "handle": handle,
                 "password": password,
                 "reset_command": reset,
             }));
-        } else {
+        } else if !sign_in.silent {
             println!("  Local dashboard login (shown once, save it now):");
             println!("    handle   : {handle}");
             println!("    password : {password}");
@@ -6361,7 +6402,7 @@ fn create_local_archive(
         }
     }
     fs::rename(&unfinished, db_path)?;
-    if sign_in.untold.is_none() && !was_asked && sign_in.typed.is_none() {
+    if !sign_in.silent && sign_in.untold.is_none() && !was_asked && sign_in.typed.is_none() {
         explain_handle(sign_in.user_name, &handle);
     }
     Ok(Some(handle))

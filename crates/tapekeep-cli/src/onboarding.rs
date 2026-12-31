@@ -544,7 +544,7 @@ pub fn render_completions(shell: &str) -> Result<&'static str, CliError> {
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(r#"_tapekeep_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
-  local cmds="hello discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats sql signals score dataset eval export mcp feedback doctor completions update uninstall"
+  local cmds="setup hello discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats sql signals score dataset eval export mcp feedback doctor completions update uninstall"
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
   fi
@@ -555,6 +555,7 @@ complete -F _tapekeep_completions tapekeep
 _tapekeep() {
   local -a cmds
   cmds=(
+    'setup:Interactive setup TUI for archive, sign-in, capture, and MCP clients'
     'hello:Interactive overview of your local AI sessions with a shareable card'
     'discover:Scan read-only for installed local harnesses'
     'audit:Local forensics for expiring files, tokens, cache savings, and secrets'
@@ -593,7 +594,7 @@ _tapekeep() {
 compdef _tapekeep tapekeep
 "#),
         "fish" => Ok(r#"complete -c tapekeep -f
-for cmd in hello discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats sql signals score dataset eval export mcp feedback doctor completions update uninstall
+for cmd in setup hello discover audit harnesses amp preview init connect watch up down demo service ingest status login search show failures stats sql signals score dataset eval export mcp feedback doctor completions update uninstall
   complete -c tapekeep -n "__fish_use_subcommand" -a $cmd
 end
 "#),

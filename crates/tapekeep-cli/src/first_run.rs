@@ -29,12 +29,32 @@ const MOST_NEW_SESSIONS: usize = 100;
 
 static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
 static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static SILENCED: AtomicBool = AtomicBool::new(false);
+
+/// Suppresses `first_run::say` and `first_run::tell` while an alternate-screen TUI owns the terminal.
+pub(crate) struct SilenceGuard;
+
+impl SilenceGuard {
+    pub(crate) fn enter() -> Self {
+        SILENCED.store(true, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for SilenceGuard {
+    fn drop(&mut self) {
+        SILENCED.store(false, Ordering::Relaxed);
+    }
+}
 
 fn screen() -> MutexGuard<'static, Option<Screen>> {
     SCREEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn say(line: &str) {
+    if SILENCED.load(Ordering::Relaxed) {
+        return;
+    }
     match screen().as_mut() {
         Some(screen) => screen.print_above(line),
         None => eprintln!("{line}"),
@@ -59,6 +79,9 @@ pub(crate) fn keep_stdout_for_json() {
 }
 
 pub(crate) fn tell(line: &str) {
+    if SILENCED.load(Ordering::Relaxed) {
+        return;
+    }
     match screen().as_mut() {
         Some(screen) => screen.print_above(line),
         None if STDOUT_IS_JSON.load(Ordering::Relaxed) => eprintln!("{line}"),
@@ -461,7 +484,7 @@ fn count_by_tool(sources: &[DiscoveredSource]) -> Vec<(String, String, String)> 
     tools.into_iter().map(counted).collect()
 }
 
-fn number(n: usize) -> String {
+pub(crate) fn number(n: usize) -> String {
     grouped(&n.to_string())
 }
 
@@ -509,7 +532,24 @@ pub(crate) struct Facts {
     newest: Option<(DateTime<Utc>, String)>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FactsSnapshot {
+    pub sessions: usize,
+    pub secrets: usize,
+    pub cache_saved_usd: f64,
+    pub words_to_try: Vec<String>,
+}
+
 impl Facts {
+    pub(crate) fn snapshot(&self) -> FactsSnapshot {
+        FactsSnapshot {
+            sessions: self.sessions.len(),
+            secrets: self.secrets.len(),
+            cache_saved_usd: self.requests.cache_saved_usd(),
+            words_to_try: self.words_to_try(),
+        }
+    }
+
     pub fn add(&mut self, src: &DiscoveredSource, before: &HashSet<String>, batch: &BatchEnvelope) {
         if self.is_done {
             return;
@@ -600,7 +640,7 @@ impl Facts {
     }
 }
 
-fn dollars(usd: f64) -> Option<String> {
+pub(crate) fn dollars(usd: f64) -> Option<String> {
     if usd < 0.01 {
         None
     } else if usd < 100.0 {
