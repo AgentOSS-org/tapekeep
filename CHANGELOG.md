@@ -6,6 +6,8 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-31
+
 ### Added
 
 - **Guided setup.** The installer now opens a short interactive setup (`tapekeep setup`) that finds your AI coding sessions, sets up a local archive or team server, starts recording in the background, and lets you connect AI coding tools via MCP. Run `tapekeep setup` again at any time to change settings.
