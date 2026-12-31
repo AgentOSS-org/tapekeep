@@ -562,6 +562,87 @@ allowed_repos = []
     }
 
     #[test]
+    fn ingest_can_submit_rules_but_cannot_scan_sessions_or_list_proposals() {
+        let ingest = |_: &mut Command, dir: &std::path::Path, url: &str| {
+            saved(dir, url, "token = 'tk_ing_only'");
+        };
+        let mut proposal = proposed();
+        proposal["preview_scanned_count"] = 0.into();
+        proposal["preview_matched_count"] = 0.into();
+        proposal["sample_session_uids"] = json!([]);
+        for (args, status, reply) in [
+            (
+                vec!["signals", "preview", "--kind", "retry_loop"],
+                200,
+                json!({"sessions_scanned":0,"matched_count":0,"matches":[]}),
+            ),
+            (
+                vec![
+                    "signals",
+                    "propose",
+                    "--name",
+                    "check",
+                    "--rationale",
+                    "New",
+                    "--kind",
+                    "retry_loop",
+                    "--sample",
+                    "ses_x",
+                ],
+                201,
+                proposal,
+            ),
+        ] {
+            let (out, requests) = configured(&args, vec![Reply(status, reply.clone())], 0, ingest);
+            assert_eq!(requests[0].token, "tk_ing_only");
+            let note = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                note.contains("ingest token") && note.contains("TAPEKEEP_READ_TOKEN"),
+                "{note}"
+            );
+            let (out, _) = run(&args, vec![Reply(status, reply.clone())], 0);
+            assert!(
+                out.stderr.is_empty(),
+                "A reader may simply have no sessions"
+            );
+            let (out, _) = configured(
+                &[args.as_slice(), &["--json"]].concat(),
+                vec![Reply(status, reply.clone())],
+                0,
+                ingest,
+            );
+            assert!(out.stderr.is_empty());
+            assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), reply);
+        }
+        let args = ["signals", "proposals", "--json"];
+        let (out, _) = configured(&args, vec![], 3, ingest);
+        let err = serde_json::from_slice::<Value>(&out.stderr).unwrap();
+        assert!(out.stdout.is_empty());
+        assert_eq!(err["error"]["code"], "E_AUTH_REQUIRED");
+        assert!(
+            err["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("TAPEKEEP_READ_TOKEN")
+        );
+        let (out, _) = configured(&args, vec![], 3, |cli, dir, url| {
+            saved(dir, url, "read_token = 'tk_rd_saved'");
+            cli.env("TAPEKEEP_TOKEN", "tk_ing_explicit");
+        });
+        assert!(String::from_utf8_lossy(&out.stderr).contains("read token"));
+        let (_, requests) = configured(
+            &args,
+            vec![Reply(200, json!({"proposals":[]}))],
+            0,
+            |cli, dir, url| {
+                saved(dir, url, "token = 'tk_ing_only'");
+                cli.env("TAPEKEEP_READ_TOKEN", "tk_rd_ci");
+            },
+        );
+        assert_eq!(requests[0].token, "tk_rd_ci");
+    }
+
+    #[test]
     fn proposal_credentials_and_permission_hints_follow_the_operation() {
         for args in [
             vec!["signals", "preview", "--kind", "retry_loop", "--json"],
@@ -578,10 +659,6 @@ allowed_repos = []
                 "--json",
             ],
         ] {
-            let (_, requests) = configured(&args, vec![Reply(200, json!({}))], 0, |_, dir, url| {
-                saved(dir, url, "token = 'tk_ing_only'")
-            });
-            assert_eq!(requests[0].token, "tk_ing_only");
             let (_, requests) =
                 configured(&args, vec![Reply(200, json!({}))], 0, |cli, dir, url| {
                     saved(dir, url, "read_token = 'tk_rd_saved'");

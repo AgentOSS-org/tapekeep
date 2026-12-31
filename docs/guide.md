@@ -84,7 +84,7 @@ On a team server, an owner or admin makes the token in the console or with `tape
 
 | Scope | What the token can do |
 | --- | --- |
-| `ingest` | Send sessions. It can also preview rules, propose signals and list proposals. |
+| `ingest` | Send sessions, validate rules and propose signals. It cannot read sessions or list proposals. |
 | `read` | Read every session that the person may see: search, console data, MCP and exports. |
 | `mcp_read`, `export` | The same as `read`. The name only says what you made the token for. |
 | `admin` | The same as `read`. If the person is an owner or admin, the token can also make and revoke tokens and show the audit log. Owners and admins can also approve or dismiss signal proposals. |
@@ -151,7 +151,9 @@ tapekeep signals dismiss sigp_02 --note 'Already covered by costly-session'
 
 Approval creates a signal. Deterministic signals start enabled unless you pass `--disabled`. To change the proposal at approval time, pass `--name`, `--description`, `--severity` or a replacement `--rule-json`. Dismissal closes the proposal without creating a signal.
 
-Previewing, proposing and listing proposals use `TAPEKEEP_READ_TOKEN`, then `TAPEKEEP_TOKEN`, then the saved read or login token. Approval and dismissal require an owner or admin credential from `TAPEKEEP_TOKEN` or a saved login. All five commands accept `--json`. Success prints the full server response to stdout. Errors go to stderr as JSON.
+Previewing, proposing and listing proposals use `TAPEKEEP_READ_TOKEN`, then `TAPEKEEP_TOKEN`, then the saved read or login token. **An ingest token sees no sessions.** It can validate a rule and submit a proposal, but both preview counts stay at zero and the archive drops all sample session IDs. Set `TAPEKEEP_READ_TOKEN` to a read token to scan visible sessions or list proposals.
+
+Approval and dismissal require an owner or admin credential from `TAPEKEEP_TOKEN` or a saved login. All five commands accept `--json`. Success prints the full server response to stdout. Errors go to stderr as JSON.
 
 ## Supported coding tools
 

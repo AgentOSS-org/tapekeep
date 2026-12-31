@@ -195,7 +195,7 @@ pub(crate) enum Signals {
         #[arg(long, value_name = "UID", num_args = 1.., value_parser = nonempty)]
         sample: Vec<String>,
     },
-    /// List proposals and their preview counts
+    /// List proposals and their preview counts (requires read access)
     #[command(help_template = "{about}
 
 Usage: tapekeep signals proposals [--json]
@@ -418,7 +418,8 @@ const REVIEW_HINT: &str =
 
 enum Access {
     Read,
-    SignalReader,
+    SignalDraft,
+    ProposalList,
     Review,
     Write,
 }
@@ -483,9 +484,8 @@ impl Api {
                 let explicit = self.read_override.as_deref().or(self.token.as_deref());
                 read_token(&self.cfg, explicit)?
             }
-            Access::SignalReader => {
-                // These endpoints also accept ingest credentials. Keep the
-                // stricter read_token check for general archive queries.
+            Access::SignalDraft | Access::ProposalList => {
+                // An ingest token can submit rules, but cannot read the inbox.
                 let explicit = self
                     .read_override
                     .as_deref()
@@ -496,7 +496,15 @@ impl Api {
                         .as_deref()
                         .filter(|t| !t.trim().is_empty()))
                     .or(self.cfg.token.as_deref().filter(|t| !t.trim().is_empty()));
-                read_token(&self.cfg, explicit)?
+                let token = read_token(&self.cfg, explicit)?;
+                if matches!(access, Access::ProposalList) && token.starts_with("tk_ing_") {
+                    return Err(CliError::new(
+                        E_AUTH_REQUIRED,
+                        "An ingest token cannot list signal proposals.",
+                        "Set TAPEKEEP_READ_TOKEN to a read token and run `tapekeep signals proposals` again.",
+                    ));
+                }
+                token
             }
             Access::Review => self
                 .token
@@ -531,7 +539,7 @@ impl Api {
         }
         let review_denied =
             matches!(access, Access::Review) && matches!(response.status().as_u16(), 401 | 403);
-        check_http_response(response)
+        let body: Value = check_http_response(response)
             .await
             .map_err(|mut err| {
                 if review_denied {
@@ -541,7 +549,17 @@ impl Api {
             })?
             .json()
             .await
-            .map_err(map_anyhow_error)
+            .map_err(map_anyhow_error)?;
+        if !self.json
+            && matches!(access, Access::SignalDraft)
+            && token.starts_with("tk_ing_")
+            && (body["sessions_scanned"] == 0 || body["preview_scanned_count"] == 0)
+        {
+            eprintln!(
+                "The ingest token cannot read sessions. Set TAPEKEEP_READ_TOKEN to a read token to preview matches."
+            );
+        }
+        Ok(body)
     }
 
     async fn get(&self, path: &[&str]) -> Result<Value> {
@@ -694,7 +712,7 @@ impl Api {
                     .http
                     .post(self.url(&["signals", "preview"])?)
                     .json(&json!({"mode":"deterministic","rule_json":rule,"limit":limit}));
-                let body = self.send(preview, Access::SignalReader).await?;
+                let body = self.send(preview, Access::SignalDraft).await?;
                 self.show_matches(&body, &["session_uid", "event_uid", "title", "reason"]);
             }
             Signals::Propose {
@@ -716,7 +734,7 @@ impl Api {
                         "rationale": rationale, "description": description, "severity": severity,
                         "sample_session_uids": sample, "proposed_by_source": "cli"
                     }));
-                let body = self.send(proposal, Access::SignalReader).await?;
+                let body = self.send(proposal, Access::SignalDraft).await?;
                 if self.json {
                     println!("{body:#}");
                 } else {
@@ -737,7 +755,7 @@ impl Api {
                 url.query_pairs_mut()
                     .append_pair("status", &status)
                     .append_pair("limit", &limit.to_string());
-                let body = self.send(self.http.get(url), Access::SignalReader).await?;
+                let body = self.send(self.http.get(url), Access::ProposalList).await?;
                 if self.json {
                     println!("{body:#}");
                 } else {
