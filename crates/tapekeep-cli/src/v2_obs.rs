@@ -1,18 +1,26 @@
 //! Archive queries and local evaluations. The HTTP payloads live here so a CLI
 //! can talk to a newer archive without changing the ingest protocol.
+mod rule;
 mod runner;
 
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
 use reqwest::{Client, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tapekeep_schema::observability::{
+    BackfillRequest, BackfillResult, DEFAULT_BACKFILL_SESSIONS, MAX_BACKFILL_SESSIONS,
+};
 use tapekeep_schema::{E_AUTH_REQUIRED, E_INVALID_INPUT, PROTOCOL_HEADER, PROTOCOL_VERSION};
 use url::Url;
 
+use rule::{Rule, bounded, nonempty, raw_rule};
+
+use crate::first_run::grouped;
 use crate::tables::{clean, pad, width};
 use crate::{
     CliError, ClientConfig, check_http_response, load_redactor_with_mode, map_anyhow_error,
@@ -20,6 +28,8 @@ use crate::{
 };
 
 type Result<T> = std::result::Result<T, CliError>;
+
+const BACKFILL_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
@@ -31,22 +41,23 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = 200)]
         limit: u32,
     },
-    /// Inspect signal rules, recent hits and dry-run matches
+    /// Check sessions, propose signal rules and review proposals
+    #[command(help_template = SIGNALS_HELP)]
     Signals {
         #[command(subcommand)]
-        action: Option<Signals>,
+        action: Option<Box<Signals>>,
     },
     /// Record a score for a session or a span
-    Score(Score),
+    Score(Box<Score>),
     /// Manage evaluation datasets and promote archived traces
     Dataset {
         #[command(subcommand)]
-        action: Option<Dataset>,
+        action: Option<Box<Dataset>>,
     },
     /// Run a local evaluator or compare two archived runs
     Eval {
         #[command(subcommand)]
-        action: Eval,
+        action: Box<Eval>,
     },
 }
 
@@ -55,6 +66,118 @@ pub(crate) enum Format {
     Table,
     Json,
     Csv,
+}
+
+const SIGNALS_HELP: &str = "\
+{about}
+
+Usage: tapekeep signals [COMMAND] [--json]
+
+Inspect sessions
+  list       List rules and hit counts (default)
+  hits       Show recent matches
+  test       Try a saved rule without recording hits
+  backfill   Evaluate past sessions and estimate missing costs
+
+Try and review rules
+  preview    Try an unsaved rule without recording hits
+  propose    Submit a rule for review
+  proposals  List proposals (pending by default)
+  approve    Create a signal from a proposal (owner or admin)
+  dismiss    Close a proposal without creating a signal (owner or admin)
+
+Run `tapekeep signals <command> --help` for options.";
+
+macro_rules! rule_help {
+    ($usage:literal) => {
+        concat!(
+            "{about}\n\n",
+            $usage,
+            "\n
+Choose --rule-json <JSON> or --kind <KIND> with the flags below
+  event_match       --event-kind <K> (repeatable)  --tool <REGEX>
+                    --tool-status error|ok --pattern <REGEX> --min-matches <N>
+  trace_metric      --metric <NAME> --op <OP> --value <VALUE>
+                    --repo-pattern <REGEX>  --harness <NAME>
+  retry_loop        --min-consecutive <N>
+  cache_thrash      --min-input-tokens <N>  --max-cache-ratio <0..1>
+  secret_in_prompt  --min-redactions <N>
+  scope_drift       --paths <REGEX>
+  latency_spike     --max-ttft-ms <N>  --max-duration-ms <N>
+
+Example rule  --kind trace_metric --metric cost_usd --op gt --value 2.5"
+        )
+    };
+}
+
+const PREVIEW_HELP: &str = rule_help!(
+    "Usage: tapekeep signals preview <RULE> [--limit <1..200>] [--json]
+The archive checks up to 200 recent sessions you can see by default."
+);
+const PROPOSE_HELP: &str = rule_help!(
+    "Usage: tapekeep signals propose --name <SLUG> --rationale <TEXT> <RULE>
+       [--description <TEXT>] [--severity high|medium|info] [--json]
+       [--sample <UID>...] (up to 10 example sessions)"
+);
+
+#[derive(Args, Serialize)]
+pub(crate) struct Approval {
+    #[serde(skip)]
+    proposal_id: String,
+    #[arg(long, value_name = "SLUG", value_parser = nonempty)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[arg(long, value_parser = ["high", "medium", "info"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    severity: Option<String>,
+    #[arg(long, value_name = "JSON", value_parser = raw_rule)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_json: Option<Value>,
+    #[arg(long = "disabled", action = clap::ArgAction::SetFalse)]
+    #[serde(skip_serializing_if = "use_default_state")]
+    enabled: bool,
+    #[command(flatten)]
+    #[serde(flatten)]
+    note: ReviewNote,
+}
+
+// The server chooses the initial state unless --disabled was given.
+fn use_default_state(enabled: &bool) -> bool {
+    *enabled
+}
+
+#[derive(Args, Serialize)]
+pub(crate) struct ReviewNote {
+    #[arg(long = "note", value_name = "TEXT")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_note: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct PreviewArgs {
+    #[command(flatten)]
+    rule: Rule,
+    #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=200))]
+    limit: u32,
+}
+
+#[derive(Args)]
+pub(crate) struct ProposeArgs {
+    #[command(flatten)]
+    rule: Rule,
+    #[arg(long, value_name = "SLUG", value_parser = nonempty)]
+    name: String,
+    #[arg(long, value_parser = bounded::<1000>)]
+    rationale: String,
+    #[arg(long, default_value = "")]
+    description: String,
+    #[arg(long, default_value = "medium", value_parser = ["high", "medium", "info"])]
+    severity: String,
+    #[arg(long, value_name = "UID", num_args = 1.., value_parser = nonempty)]
+    sample: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -72,6 +195,56 @@ pub(crate) enum Signals {
     },
     /// Test a rule without recording hits
     Test { id_or_name: String },
+    /// Try an unsaved rule without saving hits or changing the archive
+    #[command(help_template = PREVIEW_HELP)]
+    Preview(Box<PreviewArgs>),
+    /// Submit a signal for owner or admin review
+    #[command(help_template = PROPOSE_HELP)]
+    Propose(Box<ProposeArgs>),
+    /// List proposals and their preview counts (requires read access)
+    #[command(help_template = "{about}
+
+Usage: tapekeep signals proposals [--json]
+  --status pending|approved|dismissed|all  (default pending)
+  --limit <1..200>                        (default 50)")]
+    Proposals {
+        #[arg(long, default_value = "pending", value_parser = ["pending", "approved", "dismissed", "all"])]
+        status: String,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: u32,
+    },
+    /// Create a signal from a pending proposal (owner or admin)
+    #[command(help_template = "{about}
+
+Usage: tapekeep signals approve <PROPOSAL_ID> [--note <TEXT>] [--json]
+
+Optional changes before approval
+  --name <SLUG>  --description <TEXT>  --severity high|medium|info
+  --rule-json <JSON>  Replace the proposed rule
+  --disabled          Create the signal turned off")]
+    Approve(Box<Approval>),
+    /// Close a pending proposal without creating a signal (owner or admin)
+    #[command(
+        help_template = "{about}\n\nUsage: tapekeep signals dismiss <PROPOSAL_ID> [--note <TEXT>] [--json]"
+    )]
+    Dismiss {
+        proposal_id: String,
+        #[command(flatten)]
+        note: ReviewNote,
+    },
+    /// Evaluate past sessions with your rules and estimate their missing costs
+    Backfill {
+        /// Evaluate only this rule, which must be turned on
+        #[arg(long, value_name = "ID_OR_NAME")]
+        rule: Option<String>,
+        /// Evaluate at most this many of the newest sessions
+        #[arg(long, default_value_t = DEFAULT_BACKFILL_SESSIONS,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_BACKFILL_SESSIONS)))]
+        limit: u32,
+        /// Leave sessions without a reported cost as they are
+        #[arg(long)]
+        no_costs: bool,
+    },
 }
 
 #[derive(Args, Serialize)]
@@ -116,7 +289,7 @@ pub(crate) enum Dataset {
 #[derive(Subcommand)]
 pub(crate) enum Eval {
     /// Run a trusted shell command once for each case and save the results
-    Run(Run),
+    Run(Box<Run>),
     /// Compare two saved runs
     Compare {
         baseline_run_uid: String,
@@ -147,6 +320,28 @@ pub(crate) struct Run {
     /// Wall time allowed for each case
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_secs: u64,
+}
+
+fn backfilled(done: &BackfillResult, with_costs: bool) -> String {
+    let count = |n: i64, what: &str| {
+        let s = if n == 1 { "" } else { "s" };
+        format!("{} {what}{s}", grouped(&n.to_string()))
+    };
+    let costs = if with_costs {
+        format!(
+            ", {} estimated (API list prices as of {})",
+            count(done.costs_estimated, "trace cost"),
+            clean(&done.prices_as_of),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Scanned {} across {}: {}{costs}.",
+        count(done.sessions_scanned, "trace"),
+        count(done.rules_evaluated, "rule"),
+        count(done.hits_added, "new signal hit"),
+    )
 }
 
 fn finite(value: &str) -> std::result::Result<f64, &'static str> {
@@ -224,8 +419,14 @@ struct Comparison {
     cases: Vec<Value>,
 }
 
+const REVIEW_HINT: &str =
+    "Needs an owner or admin token. Set TAPEKEEP_TOKEN to an admin token and retry.";
+
 enum Access {
     Read,
+    SignalDraft,
+    ProposalList,
+    Review,
     Write,
 }
 
@@ -244,7 +445,7 @@ impl Api {
         url: &str,
         cfg: ClientConfig,
         token: Option<String>,
-        read_override: Option<&str>,
+        read_override: Option<String>,
         json: bool,
     ) -> Result<Self> {
         let base = Url::parse(url).map_err(map_anyhow_error)?;
@@ -253,7 +454,7 @@ impl Api {
             base,
             cfg,
             token,
-            read_override: read_override.map(str::to_owned),
+            read_override,
             json,
         })
     }
@@ -289,6 +490,45 @@ impl Api {
                 let explicit = self.read_override.as_deref().or(self.token.as_deref());
                 read_token(&self.cfg, explicit)?
             }
+            Access::SignalDraft | Access::ProposalList => {
+                // An ingest token can submit rules, but cannot read the inbox.
+                let explicit = self
+                    .read_override
+                    .as_deref()
+                    .or(self.token.as_deref())
+                    .or(self
+                        .cfg
+                        .read_token
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty()))
+                    .or(self.cfg.token.as_deref().filter(|t| !t.trim().is_empty()));
+                let token = read_token(&self.cfg, explicit)?;
+                if matches!(access, Access::ProposalList) && token.starts_with("tk_ing_") {
+                    return Err(CliError::new(
+                        E_AUTH_REQUIRED,
+                        "An ingest token cannot list signal proposals.",
+                        "Set TAPEKEEP_READ_TOKEN to a read token and run `tapekeep signals proposals` again.",
+                    ));
+                }
+                token
+            }
+            Access::Review => self
+                .token
+                .as_deref()
+                // Login keeps an existing ingest token when it saves an admin token.
+                .or(self
+                    .cfg
+                    .read_token
+                    .as_deref()
+                    .filter(|t| t.starts_with("tk_adm_")))
+                .or(self.cfg.token.as_deref().filter(|t| !t.trim().is_empty()))
+                .ok_or_else(|| {
+                    CliError::new(
+                        E_AUTH_REQUIRED,
+                        "No token for reviewing proposals.",
+                        REVIEW_HINT,
+                    )
+                })?,
             Access::Write => self.write_token()?,
         };
         let response = request
@@ -303,11 +543,29 @@ impl Api {
                 "run `tapekeep login --token <new-ingest-token>`",
             ));
         }
-        check_http_response(response)
-            .await?
+        let review_denied =
+            matches!(access, Access::Review) && matches!(response.status().as_u16(), 401 | 403);
+        let body: Value = check_http_response(response)
+            .await
+            .map_err(|mut err| {
+                if review_denied {
+                    err.hint = REVIEW_HINT.to_owned();
+                }
+                err
+            })?
             .json()
             .await
-            .map_err(map_anyhow_error)
+            .map_err(map_anyhow_error)?;
+        if !self.json
+            && matches!(access, Access::SignalDraft)
+            && token.starts_with("tk_ing_")
+            && (body["sessions_scanned"] == 0 || body["preview_scanned_count"] == 0)
+        {
+            eprintln!(
+                "The ingest token cannot read sessions. Set TAPEKEEP_READ_TOKEN to a read token to preview matches."
+            );
+        }
+        Ok(body)
     }
 
     async fn get(&self, path: &[&str]) -> Result<Value> {
@@ -362,6 +620,50 @@ impl Api {
         Ok(())
     }
 
+    fn show_matches(&self, body: &Value, fields: &[&str]) {
+        if self.json {
+            println!("{body:#}");
+            return;
+        }
+        let matched = &body["matched_count"];
+        let noun = if matched == 1 { "match" } else { "matches" };
+        println!(
+            "{matched} {noun} in {} sessions scanned",
+            body["sessions_scanned"]
+        );
+        self.show(&body["matches"], fields);
+    }
+
+    async fn review(&self, id: &str, action: &str, changes: &impl Serialize) -> Result<()> {
+        let url = self.url(&["signals", "proposals", id, action])?;
+        let body = self
+            .send(self.http.post(url).json(changes), Access::Review)
+            .await?;
+        if self.json {
+            println!("{body:#}");
+        } else if action == "approve" {
+            let signal = &body["signal"];
+            let state = if signal["enabled"] == true {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            println!(
+                "Approved {}. Created {} ({}, {state}).",
+                clean(id),
+                clean(&cell(&signal["name"])),
+                clean(&cell(&signal["signal_id"]))
+            );
+        } else {
+            println!(
+                "Dismissed {} ({}).",
+                clean(id),
+                clean(&cell(&body["proposal"]["name"]))
+            );
+        }
+        Ok(())
+    }
+
     async fn signals(&self, action: Signals) -> Result<()> {
         match action {
             Signals::List => self.show(
@@ -409,16 +711,92 @@ impl Api {
                     .post(self.url(&["signals", &id_or_name, "test"])?)
                     .json(&json!({}));
                 let body = self.read(test).await?;
+                self.show_matches(&body, &["session_uid", "title", "reason"]);
+            }
+            Signals::Preview(args) => {
+                let PreviewArgs { rule, limit } = *args;
+                let preview = self
+                    .http
+                    .post(self.url(&["signals", "preview"])?)
+                    .json(&json!({"mode":"deterministic","rule_json":rule,"limit":limit}));
+                let body = self.send(preview, Access::SignalDraft).await?;
+                self.show_matches(&body, &["session_uid", "event_uid", "title", "reason"]);
+            }
+            Signals::Propose(args) => {
+                let ProposeArgs {
+                    rule,
+                    name,
+                    rationale,
+                    description,
+                    severity,
+                    sample,
+                } = *args;
+                if sample.len() > 10 {
+                    return Err(invalid("Supply at most 10 session UIDs with --sample."));
+                }
+                let proposal = self
+                    .http
+                    .post(self.url(&["signals", "proposals"])?)
+                    .json(&json!({
+                        "name": name, "mode": "deterministic", "rule_json": rule,
+                        "rationale": rationale, "description": description, "severity": severity,
+                        "sample_session_uids": sample, "proposed_by_source": "cli"
+                    }));
+                let body = self.send(proposal, Access::SignalDraft).await?;
                 if self.json {
                     println!("{body:#}");
                 } else {
-                    let matched = &body["matched_count"];
-                    let noun = if matched == 1 { "match" } else { "matches" };
                     println!(
-                        "{matched} {noun} in {} sessions scanned",
-                        body["sessions_scanned"]
+                        "Proposed {} ({}). Matched {} of {} sessions.",
+                        clean(&cell(&body["name"])),
+                        clean(&cell(&body["proposal_id"])),
+                        body["preview_matched_count"],
+                        body["preview_scanned_count"]
                     );
-                    self.show(&body["matches"], &["session_uid", "title", "reason"]);
+                    println!(
+                        "Pending owner or admin approval. Check with `tapekeep signals proposals`."
+                    );
+                }
+            }
+            Signals::Proposals { status, limit } => {
+                let mut url = self.url(&["signals", "proposals"])?;
+                url.query_pairs_mut()
+                    .append_pair("status", &status)
+                    .append_pair("limit", &limit.to_string());
+                let body = self.send(self.http.get(url), Access::ProposalList).await?;
+                if self.json {
+                    println!("{body:#}");
+                } else {
+                    show_proposals(&body)?;
+                }
+            }
+            Signals::Approve(changes) => {
+                self.review(&changes.proposal_id, "approve", changes.as_ref())
+                    .await?
+            }
+            Signals::Dismiss { proposal_id, note } => {
+                self.review(&proposal_id, "dismiss", &note).await?
+            }
+            Signals::Backfill {
+                rule,
+                limit,
+                no_costs,
+            } => {
+                let backfill = self
+                    .http
+                    .post(self.url(&["signals", "backfill"])?)
+                    .timeout(BACKFILL_LIMIT)
+                    .json(&BackfillRequest {
+                        rule_id: rule,
+                        limit: Some(limit.into()),
+                        include_costs: Some(!no_costs),
+                    });
+                let body = self.read(backfill).await?;
+                if self.json {
+                    println!("{body:#}");
+                } else {
+                    let done = serde_json::from_value(body).map_err(map_anyhow_error)?;
+                    println!("{}", backfilled(&done, !no_costs));
                 }
             }
         }
@@ -610,29 +988,35 @@ const ITEM_FIELDS: &[&str] = &[
 ];
 
 impl Commands {
-    pub fn read_override(&self) -> Option<&str> {
-        match self {
-            Self::Eval {
-                action: Eval::Run(run),
-            } => run
-                .read_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty()),
+    pub fn read_override(&self) -> Option<String> {
+        let token = match self {
+            Self::Signals { action: Some(act) }
+                if matches!(
+                    act.as_ref(),
+                    Signals::Preview(_) | Signals::Propose(_) | Signals::Proposals { .. }
+                ) =>
+            {
+                std::env::var("TAPEKEEP_READ_TOKEN").ok()
+            }
+            Self::Eval { action } => match action.as_ref() {
+                Eval::Run(run) => run.read_token.clone(),
+                Eval::Compare { .. } => None,
+            },
             _ => None,
-        }
+        };
+        token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
     }
 
     pub async fn execute(self, api: &Api, config_dir: &Path, state_dir: &Path) -> Result<()> {
         match self {
             Self::Sql { sql, format, limit } => api.sql(&sql, format, limit).await,
-            Self::Signals { action } => api.signals(action.unwrap_or(Signals::List)).await,
+            Self::Signals { action } => api.signals(action.map_or(Signals::List, |a| *a)).await,
             Self::Score(mut score) => {
                 let redactor = load_redactor_with_mode(config_dir, state_dir, true)?;
                 let scrub = |text: String| redactor.scrub_text(&text, false).text;
                 score.label = score.label.map(scrub);
                 score.comment = score.comment.map(scrub);
-                let mut body = serde_json::to_value(score).map_err(map_anyhow_error)?;
+                let mut body = serde_json::to_value(score.as_ref()).map_err(map_anyhow_error)?;
                 body["source"] = "human".into();
                 api.show(
                     &api.post(&["scores"], &body).await?,
@@ -648,25 +1032,22 @@ impl Commands {
                 );
                 Ok(())
             }
-            Self::Dataset { action } => api.dataset(action.unwrap_or(Dataset::List)).await,
-            Self::Eval {
-                action: Eval::Run(run),
-            } => api.run(run, config_dir, state_dir).await,
-            Self::Eval {
-                action:
-                    Eval::Compare {
-                        baseline_run_uid,
-                        candidate_run_uid,
-                    },
-            } => {
-                let diff = api.compare(&baseline_run_uid, &candidate_run_uid).await?;
-                if api.json {
-                    println!("{diff:#}");
-                    Ok(())
-                } else {
-                    show_comparison(diff)
+            Self::Dataset { action } => api.dataset(action.map_or(Dataset::List, |a| *a)).await,
+            Self::Eval { action } => match *action {
+                Eval::Run(run) => api.run(*run, config_dir, state_dir).await,
+                Eval::Compare {
+                    baseline_run_uid,
+                    candidate_run_uid,
+                } => {
+                    let diff = api.compare(&baseline_run_uid, &candidate_run_uid).await?;
+                    if api.json {
+                        println!("{diff:#}");
+                        Ok(())
+                    } else {
+                        show_comparison(diff)
+                    }
                 }
-            }
+            },
         }
     }
 }
@@ -729,6 +1110,35 @@ fn table(headers: &[impl AsRef<str>], rows: impl IntoIterator<Item = Vec<String>
             .join("  ");
         println!("{}", line.trim_end());
     }
+}
+
+fn show_proposals(body: &Value) -> Result<()> {
+    let proposals = body["proposals"]
+        .as_array()
+        .ok_or_else(|| invalid("The archive did not return a list of proposals."))?;
+    if proposals.is_empty() {
+        println!("No proposals found.");
+    }
+    for proposal in proposals {
+        let field = |name: &str| clean(&cell(&proposal[name]));
+        println!(
+            "{}  {}  {}  {}",
+            field("proposal_id"),
+            field("name"),
+            field("severity"),
+            field("status")
+        );
+        println!(
+            "  {} via {} · matched {} of {} sessions",
+            field("proposed_by_actor"),
+            field("proposed_by_source"),
+            field("preview_matched_count"),
+            field("preview_scanned_count")
+        );
+        println!("  {}", field("rationale"));
+        println!("  {}", crate::for_reader(&cell(&proposal["rule_json"])));
+    }
+    Ok(())
 }
 
 fn show_comparison(body: Value) -> Result<()> {

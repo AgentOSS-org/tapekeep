@@ -9,8 +9,10 @@ import {
   mcpSnippet,
   numericColumns,
   orderByColumn,
+  queryFeedback,
   readOnlyProblem,
   sortRows,
+  sqlCost,
   sqlPresets,
   toCsv,
 } from "../src/sqlResults.ts";
@@ -173,4 +175,33 @@ test("the three presets read only the documented views and use dates both databa
   }
   assert.match(presets[0]!.sql, /started_at >= '2026-12-01'/);
   assert.match(presets[1]!.sql, /created_at >= '2026-12-24'/);
+});
+
+test("SQL cost provenance follows the matching row and stays out of chart axes", () => {
+  const chart = extractChart({
+    columns: ["cost_usd", "cost_estimated"],
+    rows: [[null, 0], [0.42, 1], ["0.03", 0]],
+  })!;
+  assert.deepEqual(chart.choices, ["cost_usd"]);
+  assert.deepEqual(chart.bars.map((bar) => bar.cost), [
+    { cost_usd: 0.42, cost_estimated: true },
+    { cost_usd: 0.03, cost_estimated: false },
+  ]);
+  assert.equal(sqlCost("cost_usd", "0.03", true)?.cost_estimated, true);
+  assert.equal(sqlCost("cost_usd", "0.03", undefined), null);
+  assert.equal(sqlCost("traces", 42, true), null);
+});
+
+test("even identical SQL reruns and failures have distinct visible feedback", () => {
+  const editor = { sql: "SELECT 1", limit: 50 };
+  for (const state of ["done", "failed"] as const) {
+    const first = queryFeedback(1, state, editor, editor);
+    const second = queryFeedback(2, state, editor, editor);
+    assert.notEqual(first.label, second.label);
+    assert.equal(second.previous, state === "failed");
+  }
+  assert.equal(queryFeedback(3, "busy", editor, editor).previous, true);
+  assert.equal(queryFeedback(3, "failed", editor, null).previous, false);
+  assert.equal(queryFeedback(3, "done", editor, { ...editor, limit: 200 }).previous, true);
+  assert.equal(queryFeedback(3, "done", editor, { ...editor, sql: "SELECT 2" }).previous, true);
 });

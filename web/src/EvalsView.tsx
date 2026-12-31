@@ -1,3 +1,4 @@
+import { ColHelp } from "./ColHelp";
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
   type DatasetItem,
@@ -20,6 +21,7 @@ import {
   isUnsupported,
 } from "./api";
 import {
+  datasetNameProblem,
   defaultRunPair,
   delta,
   deltaTone,
@@ -50,6 +52,9 @@ import {
   Pill,
   type ShowToast,
   UnsupportedNotice,
+  type ActionError,
+  type AlertMessage,
+  ErrorAlert,
   errorText,
   useReconnect,
 } from "./shared";
@@ -78,12 +83,12 @@ function NewDatasetDrawer({
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const clash = taken.includes(name.trim());
+  const [error, setError] = useState<AlertMessage | null>(null);
+  const problem = datasetNameProblem(name, taken);
 
   const submit = async (ev: FormEvent) => {
     ev.preventDefault();
-    if (clash) return;
+    if (problem) return;
     setBusy(true);
     setError(null);
     try {
@@ -102,6 +107,7 @@ function NewDatasetDrawer({
       onClose={onClose}
       footer={
         <>
+          <ErrorAlert error={error} />
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
@@ -109,7 +115,7 @@ function NewDatasetDrawer({
             type="submit"
             form="new-dataset"
             className="btn btn-primary"
-            disabled={busy || clash || !name.trim()}
+            disabled={busy || !!problem}
           >
             {busy ? "Creating..." : "Create dataset"}
           </button>
@@ -117,37 +123,36 @@ function NewDatasetDrawer({
       }
     >
       <form id="new-dataset" className="form-stack" onSubmit={(ev) => void submit(ev)}>
-        {error ? (
-          <div className="alert alert-danger" role="alert">
-            {error}
-          </div>
-        ) : null}
         <Field
           label="Name"
-          hint={clash ? "A dataset with this name already exists." : "Used on the command line: tapekeep eval run <name>"}
+          hint={name && problem ? problem : "Use up to 120 characters. Avoid slashes and the reserved prefix ds_."}
         >
           <input
             className="input"
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="auth-bugfixes-v2"
-            aria-invalid={clash}
+            aria-invalid={!!name && !!problem}
             required
           />
         </Field>
-        <Field label="Description">
+        <Field label="Description (optional)">
           <textarea
             className="text-input"
             rows={3}
+            maxLength={2000}
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="Where the cases come from and what a pass means"
           />
         </Field>
-        <div className="notice notice-inline" role="note">
-          Add cases from any trace with <strong>+ Add to Dataset</strong> in the span inspector, or
-          with <code>tapekeep dataset add {name.trim() || "<name>"} --from-trace &lt;uid&gt;</code>.
-        </div>
+        <strong>Build your first case</strong>
+        <span>Open a trace and choose <strong>+ Add to Dataset</strong> to preview the redacted input and expected answer.</span>
+        {!problem && <>
+          <strong>Replay from the CLI</strong>
+          <span className="form-hint">Replace the example script with your own evaluator.</span>
+          <CommandBar command={evalCliCommand(name.trim(), null)} label="Run dataset" />
+        </>}
       </form>
     </Drawer>
   );
@@ -165,7 +170,9 @@ function CasesPanel({
   readonly showToast: ShowToast;
 }) {
   const [items, setItems] = useState<ReadonlyArray<DatasetItem> | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
+  const [removeError, setRemoveError] = useState<ActionError | null>(null);
+  const [moreError, setMoreError] = useState<AlertMessage | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -190,6 +197,7 @@ function CasesPanel({
   const loadMore = async () => {
     const last = items?.at(-1)?.item_uid;
     if (!last || loadingMore) return;
+    setMoreError(null);
     setLoadingMore(true);
     try {
       const page = await fetchDatasetItems(dataset.dataset_id, last);
@@ -200,7 +208,7 @@ function CasesPanel({
       });
       setHasMore(page.length === DATASET_ITEMS_PER_REQUEST);
     } catch (err) {
-      showToast(errorText(err, "Failed to load more cases."));
+      setMoreError(errorText(err, "Failed to load more cases."));
     } finally {
       setLoadingMore(false);
     }
@@ -208,23 +216,18 @@ function CasesPanel({
 
   const remove = async (item: DatasetItem) => {
     setConfirming(null);
+    setRemoveError(null);
     try {
       await deleteDatasetItem(dataset.dataset_id, item.item_uid);
       setItems((known) => (known ?? []).filter((i) => i.item_uid !== item.item_uid));
       showToast(`Removed case ${item.item_uid} from ${dataset.name}`);
       onChanged();
     } catch (err) {
-      setError(errorText(err, "The case was not removed."));
+      setRemoveError({ id: item.item_uid, message: errorText(err, "The case was not removed.") });
     }
   };
 
-  if (error) {
-    return (
-      <div className="alert alert-danger" role="alert">
-        {error}
-      </div>
-    );
-  }
+  if (error) return <ErrorAlert error={error} />;
   if (items === null) return <div className="empty-state">Loading cases...</div>;
   if (items.length === 0) {
     return (
@@ -238,11 +241,11 @@ function CasesPanel({
       <table className="data-table">
         <thead>
           <tr>
-            <th>Case</th>
-            <th>Title</th>
-            <th>Origin trace</th>
-            <th>Added (UTC)</th>
-            <th aria-label="Actions" />
+            <th><ColHelp label="Case" tip="Dataset item used as a test case." /></th>
+            <th><ColHelp label="Title" tip="Name given to the test case when it was added." /></th>
+            <th><ColHelp label="Origin trace" tip="Open the trace this case came from. Cases added directly have no source trace." /></th>
+            <th><ColHelp label="Added (UTC)" tip="Date and time the case was added to the dataset, in UTC." /></th>
+            <th className="num-cell"><ColHelp label="Actions" tip="Remove this case from the dataset." /></th>
           </tr>
         </thead>
         <tbody>
@@ -287,11 +290,15 @@ function CasesPanel({
                     Remove
                   </button>
                 )}
+                {removeError?.id === item.item_uid ? (
+                  <ErrorAlert error={removeError.message} className="mt-sm" />
+                ) : null}
               </td>
             </tr>
           ))}
         </tbody>
       </table>
+      <ErrorAlert error={moreError} />
       {hasMore ? (
         <div className="table-more">
           <span>
@@ -418,11 +425,11 @@ function SingleRun({ detail }: { readonly detail: EvalRunDetail }) {
       <table className="data-table">
         <thead>
           <tr>
-            <th>Case</th>
-            <th>Result</th>
-            <th className="num-cell">Latency</th>
-            <th className="num-cell">Cost</th>
-            <th>Error</th>
+            <th><ColHelp label="Case" tip="Dataset item used as a test case." /></th>
+            <th><ColHelp label="Result" tip="Whether this case passed the evaluation." /></th>
+            <th className="num-cell"><ColHelp label="Latency" tip="Time the evaluation took to produce a result for this case." /></th>
+            <th className="num-cell"><ColHelp label="Cost" tip="Reported cost to run this case, in US dollars." /></th>
+            <th><ColHelp label="Error" tip="Error message recorded while running the case, if any." /></th>
           </tr>
         </thead>
         <tbody>
@@ -465,15 +472,15 @@ export function EvalsView({
 }) {
   const [datasets, setDatasets] = useState<ReadonlyArray<DatasetSummary> | null>(null);
   const [unsupported, setUnsupported] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [runs, setRuns] = useState<ReadonlyArray<EvalRunSummary> | null>(null);
-  const [runsError, setRunsError] = useState<string | null>(null);
+  const [runsError, setRunsError] = useState<AlertMessage | null>(null);
   const [baseline, setBaseline] = useState<string | null>(null);
   const [candidate, setCandidate] = useState<string | null>(null);
   const [cmp, setCmp] = useState<EvalCompare | null>(null);
-  const [cmpError, setCmpError] = useState<string | null>(null);
+  const [cmpError, setCmpError] = useState<AlertMessage | null>(null);
   const [single, setSingle] = useState<EvalRunDetail | null>(null);
   const [caseUid, setCaseUid] = useState<string | null>(null);
   const [showCases, setShowCases] = useState(false);
@@ -589,11 +596,7 @@ export function EvalsView({
         <UnsupportedNotice feature="Datasets & Evals" endpoint="/v1/datasets" />
       ) : (
         <>
-          {error ? (
-            <div className="alert alert-danger" role="alert">
-              {error}
-            </div>
-          ) : null}
+          <ErrorAlert error={error} />
 
           <div className="section-bar">
             <span className="sec-lbl">
@@ -637,7 +640,7 @@ export function EvalsView({
                   <span className="card-sub">{d.description || "No description."}</span>
                   <span className="dataset-foot">
                     {isNumber(d.latest_pass_rate) ? (
-                      <Pill tone={passTone(d.latest_pass_rate)}>
+                      <Pill tone={passTone(d.latest_pass_rate)} title="Share of cases that passed in the latest run.">
                         {formatPct(d.latest_pass_rate)} latest pass rate
                       </Pill>
                     ) : (
@@ -699,23 +702,21 @@ export function EvalsView({
                   </div>
                   {summary ? (
                     <div className="pill-row">
-                      <Pill tone={DELTA_PILL[summary.passRate.tone]}>{summary.passRate.text}</Pill>
-                      <Pill tone={DELTA_PILL[summary.cost.tone]}>{summary.cost.text}</Pill>
-                      <Pill tone={DELTA_PILL[summary.p95.tone]}>{summary.p95.text}</Pill>
+                      <Pill tone={DELTA_PILL[summary.passRate.tone]}>
+                        <ColHelp label={summary.passRate.text} tip="Share of cases that passed in each run. The change is in percentage points." />
+                      </Pill>
+                      <Pill tone={DELTA_PILL[summary.cost.tone]}>
+                        <ColHelp label={summary.cost.text} tip="Total cost in US dollars for each run and the percentage change from baseline." />
+                      </Pill>
+                      <Pill tone={DELTA_PILL[summary.p95.tone]}>
+                        <ColHelp label={summary.p95.text} tip="95% of cases finished within this time. Lower times mean faster runs." />
+                      </Pill>
                     </div>
                   ) : null}
                 </div>
 
-                {runsError ? (
-                  <div className="alert alert-danger" role="alert">
-                    {runsError}
-                  </div>
-                ) : null}
-                {cmpError ? (
-                  <div className="alert alert-danger" role="alert">
-                    {cmpError}
-                  </div>
-                ) : null}
+                <ErrorAlert error={runsError} />
+                <ErrorAlert error={cmpError} />
 
                 {runs === null ? (
                   <div className="empty-state">Loading eval runs...</div>
@@ -745,13 +746,13 @@ export function EvalsView({
                     <table className="data-table">
                       <thead>
                         <tr>
-                          <th>Case</th>
-                          <th>Origin trace</th>
-                          <th>Baseline</th>
-                          <th>Candidate</th>
-                          <th className="num-cell">Latency Δ</th>
-                          <th className="num-cell">Cost Δ</th>
-                          <th>Status</th>
+                          <th><ColHelp label="Case" tip="Dataset item used as a test case." /></th>
+                          <th><ColHelp label="Origin trace" tip="Open the trace this case came from. Cases added directly have no source trace." /></th>
+                          <th><ColHelp label="Baseline" tip="Result from the reference run." /></th>
+                          <th><ColHelp label="Candidate" tip="Result from the run being compared with the baseline." /></th>
+                          <th className="num-cell"><ColHelp label="Latency Δ" tip="Candidate time minus baseline time. Negative values mean the candidate was faster." /></th>
+                          <th className="num-cell"><ColHelp label="Cost Δ" tip="Candidate cost minus baseline cost in US dollars. Negative values mean the candidate cost less." /></th>
+                          <th><ColHelp label="Status" tip="How the outcome changed between runs, including cases added or removed." /></th>
                         </tr>
                       </thead>
                       <tbody>

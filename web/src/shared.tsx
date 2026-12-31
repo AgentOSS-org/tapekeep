@@ -11,8 +11,45 @@ export interface LiveFeed {
   readonly subscribe: (listener: (event: LiveEvent) => void) => () => void;
 }
 
-export function errorText(err: unknown, fallback: string): string {
-  return err instanceof Error ? err.message : fallback;
+export type AlertMessage = string | { readonly message: string; readonly hint: string };
+
+export interface ActionError {
+  readonly id: string;
+  readonly message: AlertMessage;
+}
+
+function readable(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  if (/^(?:\[|\{|Traceback |<!doctype |<html)/i.test(text)) return "";
+  return text.split(/\n\s*(?:at |stack backtrace:|Traceback )/i)[0]!.trim();
+}
+
+export function errorText(err: unknown, fallback: string): AlertMessage {
+  if (!(err instanceof Error) || err instanceof SyntaxError) return fallback;
+  const message = readable(err.message) || fallback;
+  const hint = "hint" in err ? readable(err.hint) : "";
+  return hint && hint !== message ? { message, hint } : message;
+}
+
+export function ErrorAlert({
+  error,
+  className = "",
+}: {
+  readonly error: AlertMessage | null;
+  readonly className?: string;
+}) {
+  if (!error) return null;
+  return (
+    <div className={`alert alert-danger error-alert ${className}`} role="alert">
+      {typeof error === "string" ? error : (
+        <>
+          <div>{error.message}</div>
+          <div className="error-hint">{error.hint}</div>
+        </>
+      )}
+    </div>
+  );
 }
 
 export function useReconnect(
@@ -46,6 +83,17 @@ export function useReconnect(
       window.clearTimeout(timer);
     };
   }, [offline, setOffline, retry]);
+}
+
+export function downloadBlob(filename: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -170,9 +218,7 @@ export function UnsupportedNotice({
     <div className="notice" role="status">
       <strong>{feature} is not available on this server yet.</strong>
       <span>
-        This tapekeepd answered 404 for <code>{endpoint}</code>, so it predates the v2
-        observability API. Upgrade <code>tapekeepd</code> to use this tab; sessions, the
-        waterfall, failures and exports keep working as before.
+        This tapekeepd does not support <code>{endpoint}</code> yet.
       </span>
     </div>
   );
@@ -187,7 +233,7 @@ function useOverlay(onClose: () => void) {
   useEffect(() => {
     const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const first = box.current?.querySelector<HTMLElement>(
-      "input:not([type=radio]), textarea, select, button.btn-primary",
+      "[data-initial-focus], input:not([type=radio]), textarea, select, button.btn-primary",
     );
     (first ?? box.current)?.focus();
     const onKey = (ev: KeyboardEvent) => {
@@ -257,21 +303,27 @@ export function Modal({ title, sub, onClose, children, footer }: OverlayProps) {
   );
 }
 
+interface ToastAction {
+  readonly label: string;
+  readonly run: () => void;
+}
+
 export interface ToastMessage {
+  readonly action: ToastAction | undefined;
   readonly id: number;
   readonly text: string;
 }
 
-export type ShowToast = (text: string) => void;
+export type ShowToast = (text: string, action?: ToastAction) => void;
 
 export function useToast(): { readonly toast: ToastMessage | null; readonly showToast: ShowToast } {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const timer = useRef(0);
   useEffect(() => () => window.clearTimeout(timer.current), []);
-  const showToast = useCallback((text: string) => {
+  const showToast = useCallback((text: string, action?: ToastAction) => {
     window.clearTimeout(timer.current);
-    setToast({ id: Date.now(), text });
-    timer.current = window.setTimeout(() => setToast(null), 3200);
+    setToast({ id: Date.now(), text, action });
+    timer.current = window.setTimeout(() => setToast(null), action ? 9000 : 3200);
   }, []);
   return { toast, showToast };
 }
@@ -280,6 +332,7 @@ export function Toast({ toast }: { readonly toast: ToastMessage | null }) {
   return (
     <div className={toast ? "toast toast-show" : "toast"} role="status" aria-live="polite">
       {toast?.text ?? ""}
+      {toast?.action && <button type="button" className="btn" onClick={toast.action.run}>{toast.action.label}</button>}
     </div>
   );
 }

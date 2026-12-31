@@ -7,7 +7,7 @@ const rootEl = document.getElementById("root");
 if (rootEl) {
   // why: after signing out, Back can bring this page from the browser's memory, with private titles on it
   window.addEventListener("pagehide", () => {
-    rootEl.style.display = "none";
+    rootEl.hidden = true;
   });
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) window.location.reload();

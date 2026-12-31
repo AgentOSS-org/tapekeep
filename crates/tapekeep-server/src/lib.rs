@@ -1,3 +1,4 @@
+mod collectors;
 pub mod console;
 pub mod mcp_oauth;
 mod observability;
@@ -192,6 +193,8 @@ fn routes() -> Router<AppState> {
         .route("/v1/admin/overview", get(api_admin_overview))
         .route("/v1/admin/tokens", post(api_mint_token))
         .route("/v1/ingest/batches", post(api_ingest_batch))
+        .route("/v1/collector/heartbeat", post(collectors::heartbeat))
+        .route("/v1/collectors/status", get(collectors::status))
         .route("/v1/sessions", get(api_list_sessions))
         .route("/v1/sessions/{uid}", get(api_get_session))
         .route("/v1/failures", get(api_top_failures))
@@ -380,6 +383,8 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/openapi.json": { "get": { "summary": "This list of paths, as OpenAPI 3.1" } },
             "/v1/me": { "get": { "summary": "Who the token or the signed-in browser belongs to, and what it may do" } },
             "/v1/ingest/batches": { "post": { "summary": "Idempotently ingest a zstd-compressed redacted batch" } },
+            "/v1/collector/heartbeat": { "post": { "summary": "A collector says that it is active or stopped. Needs an ingest token, whose owner it counts for. An upload counts as one too" } },
+            "/v1/collectors/status": { "get": { "summary": "Whether you and the developers of your team are recording, stopped, offline or never uploaded, with the last upload of each" } },
             "/v1/sessions": { "get": { "summary": "Search and list archived sessions, each with its signals, average score, duration and cost; `kind` keeps main sessions or sub-agents, `signal` keeps those that a rule matched, by its name or id, `family=true` adds how many sub-agents each has and the chats it belongs to" } },
             "/v1/sessions/{uid}": { "get": { "summary": "Inspect one archived session turn by turn" } },
             "/v1/failures": { "get": { "summary": "Aggregate top recurring tool errors" } },
@@ -390,7 +395,7 @@ fn api_description(public_url: Option<&str>) -> serde_json::Value {
             "/v1/admin/overview": { "get": { "summary": "People, tokens and the audit log. Needs an owner or admin" } },
             "/v1/admin/tokens": { "post": { "summary": "Make a token for `actor_handle` with one `scope`: ingest, read, mcp_read, export or admin. read, mcp_read and export allow the same reading. The answer shows it once" } },
             "/v1/admin/tokens/{id}/revoke": { "post": { "summary": "Atomically revoke a scoped bearer token" } },
-            "/mcp": { "post": { "summary": "Read-only Streamable HTTP MCP endpoint. A 401 names where to sign in, so MCP clients can open the browser" } },
+            "/mcp": { "post": { "summary": "Streamable HTTP MCP endpoint. Its tools only read, except propose_signal, which files a signal rule for an owner or admin to review. A 401 names where to sign in, so MCP clients can open the browser" } },
             "/.well-known/oauth-protected-resource": { "get": { "summary": "Where MCP clients sign in for /mcp (RFC 9728)" } },
             "/.well-known/oauth-protected-resource/mcp": { "get": { "summary": "The same, at the address RFC 9728 gives for /mcp" } },
             "/.well-known/oauth-authorization-server": { "get": { "summary": "OAuth endpoints and what they support (RFC 8414)" } },
@@ -2285,6 +2290,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2314,6 +2320,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2343,6 +2350,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2363,6 +2371,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2395,6 +2404,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2427,6 +2437,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2459,6 +2470,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2488,6 +2500,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2520,6 +2533,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2540,6 +2554,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2569,6 +2584,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2601,6 +2617,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2630,6 +2647,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
             EventRecord {
@@ -2657,6 +2675,7 @@ pub async fn seed_demo_archive(
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             },
         ],
@@ -2721,6 +2740,7 @@ pub async fn seed_demo_archive(
             duration_ms: None,
             ttft_ms: None,
             cost_usd: None,
+            cost_estimated: None,
             span_kind: None,
         }],
     };
@@ -2776,6 +2796,7 @@ pub async fn seed_demo_archive(
             duration_ms: None,
             ttft_ms: None,
             cost_usd: None,
+            cost_estimated: None,
             span_kind: None,
         }],
     };

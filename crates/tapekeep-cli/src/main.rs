@@ -5,6 +5,7 @@ mod before_sending;
 mod closed_logs;
 mod collect;
 mod first_run;
+mod heartbeat;
 mod hello;
 mod joining;
 mod json_import;
@@ -19,7 +20,6 @@ mod otlp_rx;
 mod otlp_wire;
 mod own_password;
 mod own_server;
-mod prices;
 mod quoting;
 mod save_changes;
 mod self_update;
@@ -163,7 +163,7 @@ Every day:
   search       Search archived sessions
   show         Inspect one archived session turn by turn
   sql          Query archive views with read-only SQL
-  signals      Inspect signal rules, recent hits, and dry-run matches
+  signals      Preview rules, review proposals, inspect hits and backfill sessions
   eval         Run a local evaluator or compare two archived runs
   export       Export sessions (jsonl, parquet, chat-openai, chat-anthropic, eval-cases, raw-bundle)
 
@@ -1661,21 +1661,40 @@ fn is_help_all(args: &[std::ffi::OsString]) -> bool {
     args.len() == 3 && args[1] == "help" && (args[2] == "--all" || args[2] == "-a")
 }
 
+fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    {
+        // why: Windows defaults the main thread to a 1 MiB stack, which unoptimized
+        // debug builds of clap's command tree can exceed before reaching run_cli.
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("tapekeep-main".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(main_entry)
+        {
+            match handle.join() {
+                Ok(code) => return code,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+    }
+    main_entry()
+}
+
 #[tokio::main]
-async fn main() {
+async fn main_entry() -> std::process::ExitCode {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if is_help_all(&raw_args) {
         let mut cmd =
             <Cli as clap::CommandFactory>::command().help_template(ROOT_ALL_HELP_TEMPLATE);
         print!("{}", cmd.render_help());
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) if err.use_stderr() && std::env::args_os().any(|a| a == "--json") => {
             let err = usage_error(&err);
             err.print_stderr(true);
-            std::process::exit(err.exit_code());
+            return std::process::ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(1));
         }
         Err(err) => err.exit(),
     };
@@ -1686,7 +1705,7 @@ async fn main() {
             Ok(dirs) => dirs,
             Err(err) => {
                 map_anyhow_error(err).print_stderr(json_mode);
-                std::process::exit(1);
+                return std::process::ExitCode::from(1);
             }
         };
         let saved = load_config(&config_dir).unwrap_or_default();
@@ -1705,24 +1724,22 @@ async fn main() {
                 });
             }
             Ok(code) => {
-                if code != 0 {
-                    std::process::exit(i32::from(code));
-                }
-                return;
+                return std::process::ExitCode::from(code);
             }
             Err(err) => {
                 map_anyhow_error(err).print_stderr(json_mode);
-                std::process::exit(1);
+                return std::process::ExitCode::from(1);
             }
         }
     }
     if let Err(err) = Box::pin(run_cli(cli)).await {
         err.print_stderr(json_mode);
-        std::process::exit(err.exit_code());
+        return std::process::ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(1));
     }
     if OUTPUT_LOST.load(Ordering::Relaxed) {
-        std::process::exit(1);
+        return std::process::ExitCode::from(1);
     }
+    std::process::ExitCode::SUCCESS
 }
 
 async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
@@ -3271,14 +3288,15 @@ async fn run_cli(mut cli: Cli) -> std::result::Result<(), CliError> {
                 .token
                 .map(|t| t.trim().to_owned())
                 .filter(|t| !t.is_empty());
+            let read_override = command.read_override();
             let (url, cfg) = resolve_remote_config(
                 &http,
                 &config_dir,
                 cli.url,
-                token.is_some() || command.read_override().is_some(),
+                token.is_some() || read_override.is_some(),
             )
             .await?;
-            let api = v2_obs::Api::new(http, &url, cfg, token, command.read_override(), json_mode)?;
+            let api = v2_obs::Api::new(http, &url, cfg, token, read_override, json_mode)?;
             command.execute(&api, &config_dir, &state_dir).await
         }
 

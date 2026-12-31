@@ -13,12 +13,12 @@ import {
 } from "react";
 import {
   type AdminOverview,
-  ApiClientError,
   type ArchiveStats,
   type FailureAggregate,
   type KindCounts,
   type ListedSession,
   type LiveTailStatus,
+  type MintedTokenResponse,
   type PrincipalInfo,
   type ScoreRecord,
   type SessionCounts,
@@ -26,10 +26,13 @@ import {
   type SessionFamily,
   type SessionKind,
   type SessionSummary,
+  type SignalHit,
   type SignalRule,
   type StoredEvent,
+  deleteScore,
   fetchAdminOverview,
   fetchDatasets,
+  fetchExport,
   fetchFailures,
   fetchFamily,
   fetchMe,
@@ -50,12 +53,18 @@ import {
   revokeAdminToken,
   setSignInExpiredHandler,
 } from "./api";
+import { ColHelp } from "./ColHelp";
+import { Cost } from "./Cost";
+import { useCollectors } from "./collectors";
 import { EvalsView } from "./EvalsView";
-import { formatDurationMs, formatScore, formatUsd, isNumber, scoreTone, shortUid } from "./format";
+import { formatDurationMs, formatRelativeAge, formatScore, isNumber, scoreTone, shortUid } from "./format";
+import { FindingRow, Flag } from "./Findings";
 import { SignalsView } from "./SignalsView";
 import { AddToDatasetModal, ScorePanel } from "./SpanPanels";
 import { SqlView } from "./SqlView";
 import {
+  CopyButton,
+  Field,
   type LiveEvent,
   type LiveFeed,
   Pill,
@@ -63,6 +72,10 @@ import {
   type ShowToast,
   Toast,
   copyTextToClipboard,
+  downloadBlob,
+  type ActionError,
+  type AlertMessage,
+  ErrorAlert,
   errorText,
   overlayOpen,
   useReconnect,
@@ -75,6 +88,7 @@ import {
   severityTone,
   signalFacets,
   sortedBadges,
+  traceFindings,
 } from "./signals";
 import {
   type ComputedSpan,
@@ -95,7 +109,7 @@ type Route =
   | { readonly kind: "admin" };
 
 type ZoomLevel = 1 | 2 | 4 | 8 | 16 | 32;
-type SpanFilter = "all" | "tools" | "errors" | "redacted" | "empty";
+type SpanFilter = "all" | "tools" | "errors" | "redacted" | "empty" | "flagged";
 
 interface MinimapSlot {
   readonly key: string;
@@ -103,6 +117,7 @@ interface MinimapSlot {
   readonly width: number;
   readonly tone: ComputedSpan["barTone"];
   readonly hasRedaction: boolean;
+  readonly flagged: ComputedSpan | undefined;
   readonly selected: boolean;
   readonly span: ComputedSpan;
   readonly count: number;
@@ -269,19 +284,18 @@ function ExportLink({
 }: {
   readonly className?: string;
   readonly href: string;
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
   readonly children: ReactNode;
 }) {
   const onClick = (ev: ReactMouseEvent) => {
-    if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
     ev.preventDefault();
     onProblem(null);
-    void fetchMe()
-      .then(() => window.location.assign(href))
+    void fetchExport(href)
+      .then(({ filename, blob }) => downloadBlob(filename, blob))
       .catch((err) => onProblem(errorText(err, "Export failed.")));
   };
   return (
-    <a className={className} href={href} onClick={onClick}>
+    <a className={className} href={href} download onClick={onClick}>
       {children}
     </a>
   );
@@ -339,18 +353,6 @@ function shortRepo(slug: string | null): string {
       ? slug.slice(7)
       : slug;
   return withoutScheme.startsWith("github.com/") ? withoutScheme.slice(11) : withoutScheme;
-}
-
-function formatRelativeAge(iso: string): string {
-  const ms = Date.parse(iso);
-  if (Number.isNaN(ms)) return iso.slice(0, 10);
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 60) return `${diffSec}s`;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h`;
-  return `${Math.floor(diffHr / 24)}d`;
 }
 
 function formatPrettyJson(raw: string): string {
@@ -448,6 +450,7 @@ function emptyRecordsHidden(count: number): string {
 function buildMinimapSlots(
   spans: ReadonlyArray<ComputedSpan>,
   selectedUid: string | null,
+  flaggedEvents: ReadonlyMap<string, unknown>,
 ): ReadonlyArray<MinimapSlot> {
   if (spans.length === 0) return [];
   const maxBuckets = 240;
@@ -460,10 +463,12 @@ function buildMinimapSlots(
     const endIdx = Math.max(startIdx + 1, Math.floor(((b + 1) * spans.length) / bucketCount));
     let chosen = spans[startIdx]!;
     let hasRedaction = false;
+    let flagged: ComputedSpan | undefined;
     let selected = false;
 
     for (let i = startIdx; i < endIdx; i += 1) {
       const candidate = spans[i]!;
+      if (!flagged && flaggedEvents.has(candidate.event.event_uid)) flagged = candidate;
       if (candidate.event.redaction_count > 0) hasRedaction = true;
       if (candidate.event.event_uid === selectedUid) {
         selected = true;
@@ -479,6 +484,7 @@ function buildMinimapSlots(
       width: Math.max(2, slotWidth - (bucketCount > 80 ? 0.5 : 1.5)),
       tone: chosen.barTone,
       hasRedaction,
+      flagged,
       selected,
       span: chosen,
       count: endIdx - startIdx,
@@ -525,7 +531,8 @@ function useLiveTail(signedIn: boolean): {
   useEffect(() => {
     if (!signedIn || paused) return;
     const tell = (event: LiveEvent) => {
-      for (const listener of [...listeners.current]) listener(event);
+      const subscribers = [...listeners.current];
+      for (const listener of subscribers) listener(event);
     };
     let pollTimer = 0;
     const tail = openLiveTail({
@@ -577,8 +584,7 @@ function useLiveTail(signedIn: boolean): {
 const LIVE_TEXT: Readonly<Record<LiveState, { readonly label: string; readonly title: string }>> = {
   live: {
     label: "LIVE",
-    title:
-      "Live tail is on: new traces, signal hits and scores arrive from /v1/stream as they are ingested. Click to pause.",
+    title: "Live browser stream connected to server. Click to pause.",
   },
   connecting: { label: "CONNECTING", title: "Opening the live stream. Click to pause." },
   reconnecting: {
@@ -620,11 +626,13 @@ export function App() {
   const [stats, setStats] = useState<ArchiveStats | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [expired, setExpired] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<AlertMessage | null>(null);
   const [signalRules, setSignalRules] = useState<ReadonlyArray<SignalRule> | null>(null);
   const [datasetCount, setDatasetCount] = useState<number | null>(null);
   const { toast, showToast } = useToast();
   const live = useLiveTail(me !== null);
+  const collectors = useCollectors(me?.actor_handle, live.feed);
+  const self = collectors?.self;
   const listSnapshot = useRef<SessionListSnapshot | null>(null);
   const restoreList = useRef(false);
   const lastPerson = useRef<string | null>(null);
@@ -922,6 +930,12 @@ export function App() {
           ) : null}
         </div>
         <div className="topbar-right">
+          {self ? (
+            <span className="collector-pill" data-state={self.state} title={self.title}>
+              <span className="collector-dot" aria-hidden="true" />
+              {self.label}
+            </span>
+          ) : null}
           <LivePill state={live.state} onToggle={live.toggle} />
           {stats ? (
             <div className="kpi-ticker" aria-label="Archive summary metrics">
@@ -960,11 +974,7 @@ export function App() {
       </header>
 
       <main className="app-main">
-        {notice ? (
-          <div className="alert alert-danger" role="alert">
-            {notice}
-          </div>
-        ) : null}
+        <ErrorAlert error={notice} />
         {route.kind === "sessions" ? (
           <SessionsView
             onOpen={handleOpenSession}
@@ -974,11 +984,13 @@ export function App() {
             onProblem={setNotice}
             live={live.feed}
             signalRules={signalRules}
+            collectors={collectors}
           />
         ) : null}
         {route.kind === "session" ? (
           <SessionDetailView
             key={route.uid}
+            signalRules={signalRules}
             uid={route.uid}
             onOpen={handleOpenSession}
             onBack={handleBackToSessions}
@@ -1048,7 +1060,7 @@ function LoginView({
   const [handle, setHandle] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState<string | null>(
+  const [error, setError] = useState<AlertMessage | null>(
     expired ? "Your sign-in has expired. Sign in again to carry on where you were." : null,
   );
   const [busy, setBusy] = useState(false);
@@ -1061,11 +1073,7 @@ function LoginView({
       await loginWithPassword(handle.trim(), password);
       await onLoggedIn();
     } catch (err) {
-      if (err instanceof ApiClientError) {
-        setError(err.hint ? `${err.message} ${err.hint}` : err.message);
-      } else {
-        setError("Sign in failed. Verify tapekeepd is running.");
-      }
+      setError(errorText(err, "Sign in failed. Verify tapekeepd is running."));
     } finally {
       setBusy(false);
     }
@@ -1198,11 +1206,7 @@ function LoginView({
                 </p>
               </div>
 
-              {error ? (
-                <div className="alert alert-danger" role="alert">
-                  {error}
-                </div>
-              ) : null}
+              <ErrorAlert error={error} />
 
               <form
                 method="POST"
@@ -1480,7 +1484,7 @@ const SessionListRow = memo(function SessionListRow({
           ) : null}
           <span>
             {formatCachePct(s)}
-            {wide && isNumber(s.cost_usd) ? ` · ${formatUsd(s.cost_usd)}` : ""}
+            {wide && isNumber(s.cost_usd) ? <> · <Cost record={s} /></> : null}
           </span>
         </span>
       </td>
@@ -1506,14 +1510,16 @@ function SessionsView({
   onProblem,
   live,
   signalRules,
+  collectors,
 }: {
   readonly onOpen: (uid: string) => void;
   readonly onRefreshed: () => void;
   readonly restored: SessionListSnapshot | null;
   readonly onLeave: (snapshot: SessionListSnapshot) => void;
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
   readonly live: LiveFeed;
   readonly signalRules: ReadonlyArray<SignalRule> | null;
+  readonly collectors: ReturnType<typeof useCollectors>;
 }) {
   const [initial] = useState(() => filtersFromSearch(window.location.search));
   const [snapshot] = useState(() =>
@@ -1537,7 +1543,7 @@ function SessionsView({
   const [selectedIdx, setSelectedIdx] = useState(snapshot?.selectedIdx ?? 0);
   const [loading, setLoading] = useState(snapshot === null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
@@ -1699,6 +1705,12 @@ function SessionsView({
     if (window.location.pathname === "/sessions" && window.location.search !== search) {
       window.history.replaceState({}, "", `/sessions${search}`);
     }
+    // Discard the old filter's rows and pagination before the new request can fail.
+    setSessions([]);
+    setHasMore(false);
+    setNextOffset(0);
+    setUnfolded(new Map());
+    setSelectedIdx(0);
     void load();
   }, [load, qs]);
 
@@ -1870,18 +1882,25 @@ function SessionsView({
               {counts ? facets.total.toLocaleString() : ""}
             </span>
           </button>
-          {facets.by_actor.map(([handle, count]) => (
-            <button
-              key={handle}
-              type="button"
-              className="facet-btn"
-              aria-pressed={actor === handle}
-              onClick={() => setActor((cur) => (cur === handle ? "" : handle))}
-            >
-              <span className="facet-label mono">@{handle}</span>
-              <span className="facet-count">{count.toLocaleString()}</span>
-            </button>
-          ))}
+          {facets.by_actor.map(([handle, count]) => {
+            const dev = collectors?.developers.get(handle);
+            return (
+              <button
+                key={handle}
+                type="button"
+                className="facet-btn"
+                title={dev?.facet}
+                aria-pressed={actor === handle}
+                onClick={() => setActor((cur) => (cur === handle ? "" : handle))}
+              >
+                <span className="facet-label mono">
+                  {dev ? <span className="collector-dot" data-state={dev.state} aria-hidden="true" /> : null}
+                  @{handle}
+                </span>
+                <span className="facet-count">{count.toLocaleString()}</span>
+              </button>
+            );
+          })}
         </div>
 
         <div>
@@ -2067,7 +2086,7 @@ function SessionsView({
           </div>
         </div>
 
-        {error ? <div className="alert alert-danger">{error}</div> : null}
+        <ErrorAlert error={error} />
 
         <div className="table-wrap" ref={tableRef}>
           {loading ? (
@@ -2101,7 +2120,7 @@ function SessionsView({
                   <>
                     <col className="col-signals" />
                     <col className="col-score" />
-                    <col className="col-latency" />
+                    <col className="col-duration" />
                   </>
                 ) : null}
                 <col className="col-ev" />
@@ -2111,21 +2130,21 @@ function SessionsView({
               </colgroup>
               <thead>
                 <tr>
-                  <th>{wide ? "Trace / Title" : "Session"}</th>
-                  <th>Dev</th>
-                  <th>{wide ? "Source" : "Harness"}</th>
-                  <th>Repo</th>
+                  <th><ColHelp label={wide ? "Trace / Title" : "Session"} tip="Trace title and related sub-agents. Open a row to inspect its events." /></th>
+                  <th><ColHelp label="Dev" tip="Developer who uploaded the trace. Click a handle to filter by developer." /></th>
+                  <th><ColHelp label={wide ? "Source" : "Harness"} tip="Harness or SDK that produced this trace." /></th>
+                  <th><ColHelp label="Repo" tip="Repository where the session ran, when available." /></th>
                   {wide ? (
                     <>
-                      <th>Signals</th>
-                      <th>Score</th>
-                      <th className="num-cell">Latency</th>
+                      <th><ColHelp label="Signals" tip="Rules that matched this trace. Click a badge to filter by rule." /></th>
+                      <th><ColHelp label="Score" tip="Average of the scores recorded for this trace." /></th>
+                      <th className="num-cell"><ColHelp label="Duration" tip="Total wall-clock time from first to last event in the trace. Click a row to inspect per-step span latency and TTFT." /></th>
                     </>
                   ) : null}
-                  <th className="num-cell">Ev</th>
-                  <th>{wide ? "Cache / Cost" : "Cache"}</th>
-                  <th className="num-cell">Err</th>
-                  <th className="num-cell">Age</th>
+                  <th className="num-cell"><ColHelp label="Ev" tip="Number of events recorded in this trace." /></th>
+                  <th><ColHelp label={wide ? "Cache / Cost" : "Cache"} tip="Share of input tokens read from cache. Trace cost is in US dollars when available. A tilde marks an estimate." /></th>
+                  <th className="num-cell"><ColHelp label="Err" tip="Number of tool errors in this trace." /></th>
+                  <th className="num-cell"><ColHelp label="Age" tip="Time since the last event in the trace." /></th>
                 </tr>
               </thead>
               <tbody>
@@ -2192,6 +2211,7 @@ function averageScore(scores: ReadonlyArray<ScoreRecord>): number | null {
 }
 
 function SessionDetailView({
+  signalRules,
   uid,
   onOpen,
   onBack,
@@ -2203,14 +2223,15 @@ function SessionDetailView({
   readonly uid: string;
   readonly onOpen: (uid: string) => void;
   readonly onBack: () => void;
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
   readonly live: LiveFeed;
   readonly showToast: ShowToast;
+  readonly signalRules: readonly SignalRule[] | null;
   readonly onDatasetsChanged: () => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [family, setFamily] = useState<SessionFamily | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [copiedMd, setCopiedMd] = useState(false);
@@ -2227,7 +2248,29 @@ function SessionDetailView({
   const [hoveredSpan, setHoveredSpan] = useState<ComputedSpan | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
   const [folded, setFolded] = useState<ReadonlySet<string>>(EMPTY_SET);
+  const [hits, setHits] = useState<readonly SignalHit[]>([]);
+  const [hitError, setHitError] = useState<AlertMessage | null>(null);
+  const [hitTick, setHitTick] = useState(0);
+  useEffect(() => {
+    const request = new AbortController();
+    fetchSignalHits({ session: uid, limit: 500 }, request.signal)
+      .then((list) => {
+        setHits(list);
+        setHitError(null);
+      })
+      .catch((err) => {
+        if (!request.signal.aborted && !isUnsupported(err)) {
+          setHitError(errorText(err, "Could not load signal findings."));
+        }
+      });
+    return () => request.abort();
+  }, [uid, attempt, hitTick]);
+  const { findings, byEvent } = useMemo(
+    () => traceFindings(hits, signalRules ?? [], detail?.events ?? []),
+    [hits, signalRules, detail],
+  );
   const [scores, setScores] = useState<ReadonlyArray<ScoreRecord>>([]);
+  const [scoresError, setScoresError] = useState<AlertMessage | null>(null);
   const [scoresOff, setScoresOff] = useState(false);
   const [scoreTick, setScoreTick] = useState(0);
   const [showScores, setShowScores] = useState(false);
@@ -2291,10 +2334,13 @@ function SessionDetailView({
       .then((list) => {
         setScores(list);
         setScoresOff(false);
+        setScoresError(null);
       })
       .catch((err) => {
         // why: the trace itself loaded, so a missing scores API only switches the scoring controls off
-        if (!request.signal.aborted && isUnsupported(err)) setScoresOff(true);
+        if (request.signal.aborted) return;
+        if (isUnsupported(err)) setScoresOff(true);
+        else setScoresError(errorText(err, "Could not load scores."));
       });
     return () => request.abort();
   }, [uid, attempt, scoreTick]);
@@ -2302,6 +2348,7 @@ function SessionDetailView({
   useEffect(
     () =>
       live.subscribe((event) => {
+        if (event.type === "signal_hit" && event.data.session_uid === uid) setHitTick((n) => n + 1);
         if (event.type === "score_created" && event.data.session_uid === uid) {
           setScoreTick((n) => n + 1);
         } else if (event.type === "trace_ingested" && event.data.session_uid === uid) {
@@ -2314,10 +2361,12 @@ function SessionDetailView({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // Findings and score controls can resize the virtualized viewport after the trace renders.
     const syncSize = () => setViewportH(el.clientHeight || 640);
     syncSize();
-    window.addEventListener("resize", syncSize);
-    return () => window.removeEventListener("resize", syncSize);
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(el);
+    return () => observer.disconnect();
   }, [fullScreen, detail]);
 
   const { spans: allSpans, totalMs, nested } = useMemo(
@@ -2350,19 +2399,34 @@ function SessionDetailView({
   const counts = useMemo(() => {
     let tools = 0;
     let errors = 0;
-    const redacted = allSpans.filter((s) => s.event.redaction_count > 0).length;
+    let redacted = 0;
+    let redactionTotal = 0;
+    for (const s of allSpans) {
+      if (s.event.redaction_count > 0) {
+        redacted += 1;
+        redactionTotal += s.event.redaction_count;
+      }
+    }
     for (const s of shownSpans) {
       if (s.kindTone === "tool" || s.event.tool_name) tools += 1;
       if (s.kindTone === "err") errors += 1;
     }
-    return { total: shownSpans.length, tools, errors, redacted, empty: emptySpans.length };
+    return {
+      total: shownSpans.length,
+      tools,
+      errors,
+      redacted,
+      redactionTotal,
+      empty: emptySpans.length,
+    };
   }, [allSpans, shownSpans, emptySpans]);
 
   const unfoldedSpans = useMemo(() => {
     const needle = spanSearch.trim().toLowerCase();
-    const rest = spanFilter === "redacted" ? allSpans : shownSpans;
+    const rest = spanFilter === "redacted" || spanFilter === "flagged" ? allSpans : shownSpans;
     const from = spanFilter === "empty" ? emptySpans : rest;
     return from.filter((s) => {
+      if (spanFilter === "flagged" && !byEvent.has(s.event.event_uid)) return false;
       if (spanFilter === "tools" && !(s.kindTone === "tool" || s.event.tool_name)) return false;
       if (spanFilter === "errors" && s.kindTone !== "err") return false;
       if (spanFilter === "redacted" && s.event.redaction_count <= 0) return false;
@@ -2372,7 +2436,7 @@ function SessionDetailView({
       }
       return true;
     });
-  }, [allSpans, shownSpans, emptySpans, spanFilter, spanSearch]);
+  }, [allSpans, shownSpans, emptySpans, spanFilter, spanSearch, byEvent]);
 
   // why: a filter or a search has to find spans inside a folded parent too, so folding only applies to the whole tree
   const canFold = nested && spanFilter === "all" && spanSearch.trim() === "";
@@ -2417,8 +2481,8 @@ function SessionDetailView({
   const inspectedLink = inspectedUid ? familyLinks.get(inspectedUid) : undefined;
 
   const minimapSlots = useMemo(
-    () => buildMinimapSlots(filteredSpans, inspectedUid),
-    [filteredSpans, inspectedUid],
+    () => buildMinimapSlots(filteredSpans, inspectedUid, byEvent),
+    [filteredSpans, inspectedUid, byEvent],
   );
 
   const rowHeight = denseRows ? 23 : 30;
@@ -2449,6 +2513,25 @@ function SessionDetailView({
     },
     [scrollToSpan],
   );
+
+  const onlyFlagged = () => {
+    setSpanFilter("flagged");
+    setSpanSearch("");
+    setActiveIdx(0);
+    scrollRef.current?.scrollTo(0, 0);
+  };
+  const jumpToFinding = (id: string) => {
+    const pos = shownSpans.findIndex((s) => s.event.event_uid === id);
+    const list = pos < 0 ? emptySpans : shownSpans;
+    const idx = pos < 0 ? list.findIndex((s) => s.event.event_uid === id) : pos;
+    const span = list[idx];
+    if (!span) return;
+    setSpanSearch("");
+    setFolded(EMPTY_SET);
+    setSpanFilter(pos < 0 ? "empty" : "all");
+    openSpan(span, idx);
+    window.requestAnimationFrame(() => scrollToSpan(span, idx));
+  };
 
   const jumpNextError = useCallback(() => {
     // why: the next error may sit inside a folded parent, so the search runs over the open tree and unfolds it
@@ -2530,7 +2613,7 @@ function SessionDetailView({
         <button type="button" className="btn" onClick={onBack}>
           Sessions
         </button>
-        <div className="alert alert-danger mt-md">{error}</div>
+        <ErrorAlert error={error} className="mt-md" />
       </div>
     );
   }
@@ -2551,13 +2634,27 @@ function SessionDetailView({
   const inspectedScores = inspectedSpan ? (scoreOfSpan.get(inspectedSpan.event.event_uid) ?? []) : [];
   const inspectedParent =
     inspectedSpan && canFold && inspectedSpan.depth > 0
-      ? [...filteredSpans.slice(0, inspectedIdx)].reverse().find((s) => s.depth < inspectedSpan.depth)
+      ? filteredSpans.slice(0, inspectedIdx).reverse().find((s) => s.depth < inspectedSpan.depth)
       : undefined;
 
   const onScoreCreated = (score: ScoreRecord) => {
     setScores((known) => [score, ...known.filter((s) => s.score_uid !== score.score_uid)]);
     showToast(
       `Recorded ${score.name} ${formatScore(score.value_num)} on ${score.event_uid ? "span" : "trace"} ${shortUid(score.event_uid ?? score.session_uid)}`,
+      {
+        label: "Undo",
+        run: () => {
+          showToast("Removing score…");
+          void deleteScore(score.score_uid).then(() => {
+            onScoreDeleted(score.score_uid);
+            showToast("Score removed");
+          }).catch(err => {
+            const error = errorText(err, "Could not undo the score.");
+            showToast(typeof error === "string" ? error : error.message);
+            setScoresError(error);
+          });
+        },
+      },
     );
   };
   const onScoreDeleted = (scoreUid: string) => {
@@ -2636,7 +2733,7 @@ function SessionDetailView({
           {counts.errors > 0 ? (
             <span className="badge badge-danger">{counts.errors} err</span>
           ) : null}
-          {sessionSignals.map((badge) => (
+          {sessionSignals.filter(b => !findings.some(f => f.hit.signal_id === b.signal_id)).map((badge) => (
             <Pill
               key={badge.name}
               tone={severityTone(badge.severity)}
@@ -2706,6 +2803,16 @@ function SessionDetailView({
         </div>
       </div>
 
+      <ErrorAlert error={hitError} />
+      {findings.length > 0 && (
+        <section className="finding-strip" aria-label="Signal findings">
+          {findings.map((f) => (
+            <FindingRow key={f.hit.hit_uid} finding={f} count={byEvent.size}
+              onJump={jumpToFinding} onFilter={onlyFlagged} />
+          ))}
+        </section>
+      )}
+
       <div className={showCostCell ? "summary-strip summary-strip-7" : "summary-strip"}>
         <div className="sum-cell">
           <span>Duration</span>
@@ -2751,7 +2858,7 @@ function SessionDetailView({
               title="Show or hide the scores on this whole trace"
               onClick={() => setShowScores((v) => !v)}
             >
-              {formatUsd(session.cost_usd)} / {formatScore(avgScore)}
+              <Cost record={session} detail /> / {formatScore(avgScore)}
             </button>
           </div>
         ) : null}
@@ -2760,6 +2867,7 @@ function SessionDetailView({
       {showScores ? (
         <div className="scores-drawer">
           <ScorePanel
+            loadError={scoresError}
             sessionUid={session.session_uid}
             eventUid={null}
             scores={traceScores}
@@ -2816,6 +2924,10 @@ function SessionDetailView({
             >
               Redacted {counts.redacted}
             </button>
+            {findings.length > 0 && (
+              <button type="button" className="seg-btn" aria-pressed={spanFilter === "flagged"}
+                onClick={onlyFlagged}>Flagged {byEvent.size}</button>
+            )}
             {counts.empty > 0 ? (
               <button
                 type="button"
@@ -2957,6 +3069,13 @@ function SessionDetailView({
                     if (pos >= 0) openSpan(slot.span, pos, true);
                   }}
                 />
+                {slot.flagged && (
+                  <path className="mm-flag" d="M0 11V1H9L7 4L9 7H0"
+                    transform={`translate(${Math.min(990, slot.x + slot.width / 2 - 1)} 0)`}
+                    onClick={() => openSpan(slot.flagged!, filteredSpans.indexOf(slot.flagged!), true)}>
+                    <title>Flagged span #{slot.flagged.event.seq_num}</title>
+                  </path>
+                )}
                 {slot.hasRedaction ? (
                   <circle
                     className="mm-red-dot"
@@ -3023,6 +3142,7 @@ function SessionDetailView({
                   const link = familyLinks.get(span.event.event_uid);
                   const isFolded = canFold && folded.has(span.event.event_uid);
                   const inside = hiddenUnder.get(span.event.event_uid) ?? 0;
+                  const flags = byEvent.get(span.event.event_uid);
                   const rowScore = averageScore(scoreOfSpan.get(span.event.event_uid) ?? []);
                   const rowCls = [
                     "wf-row",
@@ -3080,6 +3200,12 @@ function SessionDetailView({
                         <span className="wf-summary" title={span.summary}>
                           {span.summary}
                         </span>
+                        {flags?.length ? (
+                          <span className={`row-flag finding-${severityTone(flags[0]!.hit.severity)}`}
+                            title={flags.map(f => f.hit.signal_name).join(", ")}>
+                            <Flag/><span>{flags[0]!.hit.signal_name}{flags.length > 1 ? ` +${flags.length-1}` : ""}</span>
+                          </span>
+                        ) : null}
                         {inside > 0 ? (
                           <span className="pill wf-inside" title={`${inside} spans folded inside`}>
                             +{inside}
@@ -3222,7 +3348,10 @@ function SessionDetailView({
               </div>
             </div>
 
-            <div className="pullout-body" tabIndex={0}>
+            <div className="pullout-body" tabIndex={0} key={inspectedSpan.event.event_uid}>
+              {byEvent.get(inspectedSpan.event.event_uid)?.map(f => (
+                <FindingRow key={f.hit.hit_uid} finding={f} event={inspectedSpan.event} />
+              ))}
               <div className="kv-grid">
                 <span className="kv-k">Timestamp</span>
                 <span className="kv-v">
@@ -3278,7 +3407,11 @@ function SessionDetailView({
                 ) : null}
                 <span className="kv-k">Redactions</span>
                 <span className="kv-v">
-                  {inspectedSpan.event.redaction_count} in span ({counts.redacted} in session)
+                  {inspectedSpan.event.redaction_count} in span ({counts.redactionTotal} in session
+                  {counts.redacted > 0
+                    ? ` across ${counts.redacted} ${counts.redacted === 1 ? "span" : "spans"}`
+                    : ""}
+                  )
                 </span>
               </div>
 
@@ -3289,8 +3422,8 @@ function SessionDetailView({
                   </Pill>
                 ) : null}
                 {isNumber(inspectedSpan.event.cost_usd) ? (
-                  <Pill title="Estimated cost of this span">
-                    Cost: {formatUsd(inspectedSpan.event.cost_usd)}
+                  <Pill>
+                    Cost: <Cost record={inspectedSpan.event} detail />
                   </Pill>
                 ) : null}
                 {session.redactor_version ? (
@@ -3306,6 +3439,8 @@ function SessionDetailView({
               </div>
 
               <ScorePanel
+                loadError={scoresError}
+                key={inspectedSpan.event.event_uid}
                 sessionUid={session.session_uid}
                 eventUid={inspectedSpan.event.event_uid}
                 scores={inspectedScores}
@@ -3384,6 +3519,7 @@ function SessionDetailView({
 
       {promotion ? (
         <AddToDatasetModal
+          events={events}
           sessionUid={session.session_uid}
           eventUid={promotion.eventUid}
           defaultTitle={promotion.title}
@@ -3400,11 +3536,11 @@ function SessionDetailView({
 function FailuresView({
   onProblem,
 }: {
-  readonly onProblem: (message: string | null) => void;
+  readonly onProblem: (message: AlertMessage | null) => void;
 }) {
   const [items, setItems] = useState<ReadonlyArray<FailureAggregate>>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
 
   const load = useCallback(() => {
@@ -3432,7 +3568,7 @@ function FailuresView({
           Export eval cases (JSONL)
         </ExportLink>
       </div>
-      {error ? <div className="alert alert-danger">{error}</div> : null}
+      <ErrorAlert error={error} />
       <div className="table-wrap">
         {loading ? (
           <div className="empty-state">Loading failure clusters...</div>
@@ -3579,15 +3715,19 @@ function loadSavedAdminCustomDirs(): Record<string, ReadonlyArray<string>> {
   }
 }
 
+const TOKEN_USES = [
+  ["ingest", "A developer’s machine", "Upload traces, score spans, add cases and submit eval runs. No access to trace contents."],
+  ["read", "CI, dashboards or an MCP agent", "Read, search, export and query visible traces. Can propose rules but cannot approve them or submit runs."],
+  ["admin", "Server automation", "Manage tokens and signal rules, approve proposals and access archive data."],
+] as const;
+
 function AdminView() {
   const [data, setData] = useState<AdminOverview | null>(null);
   const [actorHandle, setActorHandle] = useState("");
   const [scope, setScope] = useState("ingest");
-  const [minted, setMinted] = useState<{
-    readonly actor: string;
-    readonly scope: string;
-    readonly plaintext: string;
-  } | null>(null);
+  const [minting, setMinting] = useState(false);
+  const validActor = /^[a-zA-Z0-9._-]{2,32}$/.test(actorHandle.trim());
+  const [minted, setMinted] = useState<(MintedTokenResponse & { readonly actor: string }) | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedAddCmd, setCopiedAddCmd] = useState(false);
   const [customDirs, setCustomDirs] = useState<Record<string, ReadonlyArray<string>>>(
@@ -3596,11 +3736,11 @@ function AdminView() {
   const [selectedHarness, setSelectedHarness] = useState("claude-code");
   const [newDirInput, setNewDirInput] = useState("");
   const dirInputRef = useRef<HTMLInputElement | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AlertMessage | null>(null);
   const [offline, setOffline] = useState(false);
   const [confirmingRevoke, setConfirmingRevoke] = useState<string | null>(null);
-  const [mintError, setMintError] = useState<string | null>(null);
-  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [mintError, setMintError] = useState<AlertMessage | null>(null);
+  const [revokeError, setRevokeError] = useState<ActionError | null>(null);
   const mintedRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -3662,14 +3802,18 @@ function AdminView() {
     setMintError(null);
     setMinted(null);
     setCopiedCmd(false);
-    const trimmedActor = actorHandle.trim();
+    if (minting || !validActor) return;
+    setMinting(true);
+    const trimmedActor = actorHandle.trim().toLowerCase();
     try {
       const res = await mintAdminToken(trimmedActor, scope);
-      setMinted({ actor: trimmedActor, scope: res.scope, plaintext: res.plaintext });
+      setMinted({ ...res, actor: trimmedActor });
       setActorHandle("");
       await load();
     } catch (err) {
       setMintError(errorText(err, "Failed to mint token."));
+    } finally {
+      setMinting(false);
     }
   };
 
@@ -3678,9 +3822,10 @@ function AdminView() {
     setConfirmingRevoke(null);
     try {
       await revokeAdminToken(tokenId);
+      setMinted((current) => current?.token_id === tokenId ? null : current);
       await load();
     } catch (err) {
-      setRevokeError(errorText(err, "Failed to revoke token."));
+      setRevokeError({ id: tokenId, message: errorText(err, "Failed to revoke token.") });
     }
   };
 
@@ -3705,7 +3850,9 @@ function AdminView() {
   const onboardCmd = minted
     ? minted.scope === "ingest"
       ? `tapekeep connect --url ${serverOrigin} --token "${minted.plaintext}"${extraFlagsSuffix}`
-      : `tapekeep login --url ${serverOrigin} --read-token "${minted.plaintext}"\ntapekeep mcp config --client claude-code --write`
+      : minted.scope === "admin"
+        ? `export TAPEKEEP_TOKEN=${shellQuoteArg(minted.plaintext)}`
+        : `tapekeep login --url ${serverOrigin} --read-token "${minted.plaintext}"\ntapekeep mcp config --client claude-code --write`
     : "";
 
   const additiveHarnessCmd = useMemo(() => {
@@ -3743,7 +3890,7 @@ function AdminView() {
 
   return (
     <div>
-      {error ? <div className="alert alert-danger">{error}</div> : null}
+      <ErrorAlert error={error} />
       {minted ? (
         <div className="onboard-box" ref={mintedRef}>
           <div className="onboard-head">
@@ -3755,7 +3902,15 @@ function AdminView() {
             </button>
           </div>
           <p className="muted">
-            Send this command to @{minted.actor} to connect their machine to this archive server.
+            Copy it now and share it only through a trusted channel. If it leaks, revoke it below.
+          </p>
+          <div className="bar-group">
+            <code className="token-plain">{minted.plaintext}</code>
+            <CopyButton key={minted.token_id} text={minted.plaintext} label="Copy token" />
+            <button type="button" className="btn" onClick={() => setMinted(null)}>Done</button>
+          </div>
+          <p className="muted">
+            {minted.scope === "ingest" ? "Connect a developer laptop" : minted.scope === "read" ? "Sign in and set up Claude Code over MCP" : "Use in a trusted shell on the configured server"}
           </p>
           <pre>{onboardCmd}</pre>
         </div>
@@ -3881,36 +4036,34 @@ function AdminView() {
         <div className="panel-head">
           <strong>Mint scoped bearer token</strong>
         </div>
-        {mintError ? (
-          <div className="alert alert-danger" role="alert">
-            {mintError}
-          </div>
-        ) : null}
         <div className="p-md">
-          <form className="bar-group" onSubmit={(e) => void handleMint(e)}>
-            <input
-              className="input"
-              placeholder="Actor handle (e.g. alice)"
-              value={actorHandle}
-              onChange={(e) => setActorHandle(e.target.value)}
-              required
-            />
-            <select
-              className="select"
-              aria-label="Token scope"
-              value={scope}
-              onChange={(e) => setScope(e.target.value)}
-            >
-              <option value="ingest">ingest</option>
-              <option value="read">read</option>
-              <option value="mcp_read">mcp_read (same as read)</option>
-              <option value="export">export (same as read)</option>
-              <option value="admin">admin</option>
-            </select>
-            <button type="submit" className="btn btn-primary">
-              Mint token
-            </button>
+          <form className="form-stack mint-form" onSubmit={(e) => void handleMint(e)}>
+            <strong>What will use it?</strong>
+            <div className="guide-three" role="group" aria-label="Token scope">
+              {TOKEN_USES.map(([value, title, hint]) => (
+                <button key={value} type="button" className="guide-card" aria-pressed={scope === value}
+                  onClick={() => setScope(value)}>
+                  <strong>{title} <Pill tone={value === "admin" ? "danger" : "cobalt"}>{value}</Pill></strong>
+                  <span>{hint}</span>
+                </button>
+              ))}
+            </div>
+            {scope === "admin" && <div className="alert alert-danger">Anyone with this token can manage the server.</div>}
+            <Field label="Who is it for?" hint={actorHandle && !validActor
+              ? "Use 2 to 32 letters, digits, dots, dashes or underscores."
+              : scope === "ingest" ? "Traces are filed under this actor handle." : "The token uses this actor’s permissions."}>
+              <input className="input" placeholder="Actor handle (e.g. alice)" value={actorHandle}
+                autoComplete="off" spellCheck={false} aria-invalid={!!actorHandle && !validActor}
+                onChange={e => setActorHandle(e.target.value)} required />
+            </Field>
+            <div className="guide-line">
+              <span className="form-hint">The token stays valid until revoked.</span>
+              <button type="submit" className="btn btn-primary" disabled={minting || !validActor}>
+                {minting ? "Creating…" : `Create ${scope} token`}
+              </button>
+            </div>
           </form>
+          <ErrorAlert error={mintError} className="mt-sm" />
         </div>
       </div>
 
@@ -3918,11 +4071,6 @@ function AdminView() {
         <div className="panel-head">
           <strong>Scoped tokens</strong>
         </div>
-        {revokeError ? (
-          <div className="alert alert-danger" role="alert">
-            {revokeError}
-          </div>
-        ) : null}
         <div className="table-wrap">
           <table className="std-table">
             <thead>
@@ -3980,6 +4128,9 @@ function AdminView() {
                         Revoke
                       </button>
                     )}
+                    {revokeError?.id === tok.token_id ? (
+                      <ErrorAlert error={revokeError.message} className="mt-sm" />
+                    ) : null}
                   </td>
                 </tr>
               ))}

@@ -162,6 +162,7 @@ fn failed_call(session: &str, n: i64, tool: &str) -> EventRecord {
         duration_ms: None,
         ttft_ms: None,
         cost_usd: None,
+        cost_estimated: None,
         span_kind: None,
     }
 }

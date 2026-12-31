@@ -242,6 +242,7 @@ fn message(session_uid: &str, n: usize, text: &str) -> EventRecord {
         duration_ms: None,
         ttft_ms: None,
         cost_usd: None,
+        cost_estimated: None,
         span_kind: None,
     }
 }

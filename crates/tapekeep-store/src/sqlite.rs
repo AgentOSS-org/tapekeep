@@ -17,7 +17,9 @@ use crate::copies::{
     EventCopy, ToolState, count_markers, hides_cut_secret, merge, only_raw_differs,
 };
 use crate::db::{Db, SqliteDb, Work, done_at_once};
-use crate::observability::{Backend, Observer, TABLES_DDL, add_measures};
+use crate::observability::{
+    Backend, Observer, RAISE_SECRET_SEVERITY_SQL, TABLES_DDL, add_measures,
+};
 use crate::signals::{after_upload, seed_built_ins};
 use crate::sql_guard::CheckedQuery;
 use crate::sql_run::run_on_sqlite;
@@ -245,7 +247,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_occurred ON audit_log(occurred_at DESC, audit_seq DESC);
 ";
 
-pub const CURRENT_SQLITE_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SQLITE_SCHEMA_VERSION: i64 = 9;
 
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, StoreError> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -284,6 +286,10 @@ fn missing_columns(conn: &Connection) -> Result<Vec<&'static str>, StoreError> {
         ("ttft_ms", "ALTER TABLE events ADD COLUMN ttft_ms INTEGER"),
         ("cost_usd", "ALTER TABLE events ADD COLUMN cost_usd REAL"),
         ("span_kind", "ALTER TABLE events ADD COLUMN span_kind TEXT"),
+        (
+            "cost_estimated",
+            "ALTER TABLE events ADD COLUMN cost_estimated INTEGER NOT NULL DEFAULT 0",
+        ),
     ] {
         if !table_has_column(conn, "events", column)? {
             pending_sql.push(alter);
@@ -345,6 +351,12 @@ fn ensure_sqlite_migrations(conn: &Connection) -> Result<(), StoreError> {
     }
     if user_version < 4 {
         tx.execute_batch(crate::LINK_OF_OLD_ROWS_SQL)?;
+    }
+    if user_version < 8 {
+        tx.execute(crate::DROP_OLD_SPAN_INDEX_SQL, [])?;
+    }
+    if user_version < 9 {
+        tx.execute_batch(RAISE_SECRET_SEVERITY_SQL)?;
     }
     if user_version < CURRENT_SQLITE_SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", CURRENT_SQLITE_SCHEMA_VERSION)?;
@@ -1065,6 +1077,18 @@ fn find_person(
     Ok((person, login))
 }
 
+fn note_upload(conn: &Connection, owner: &Owner, client_id: &str) -> Result<(), StoreError> {
+    let now = crate::collectors::stamp(Utc::now());
+    conn.prepare_cached(&crate::collectors::NOTE_UPLOAD_SQL.replace('$', "?"))?
+        .execute(params![
+            owner.team_id,
+            owner.handle,
+            crate::collectors::client_or_default(client_id),
+            now,
+        ])?;
+    Ok(())
+}
+
 fn repos_json(caller: &CallerContext) -> Option<String> {
     let limit = caller.allowed_repos.as_ref()?;
     Some(serde_json::to_string(limit).unwrap_or_else(|_| "[]".into()))
@@ -1160,6 +1184,7 @@ fn session_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         avg_score: None,
         duration_ms: None,
         cost_usd: None,
+        cost_estimated: false,
     })
 }
 
@@ -2112,6 +2137,7 @@ impl ArchiveStore for SqliteStore {
                 .optional()?
             {
                 crate::check_same_upload(&idem_key, prev_sha256.as_deref(), &content_sha256)?;
+                note_upload(&tx, &owner, &batch.client_id)?;
                 tx.commit()?;
                 return Ok(IngestAck {
                     batch_idempotency_key: idem_key,
@@ -2310,9 +2336,10 @@ impl ArchiveStore for SqliteStore {
                      (event_uid, session_uid, team_id, seq_num, parent_event_uid, event_kind,
                       role, model, occurred_at, ingested_at, text_body, raw_zstd, raw_sha256,
                       raw_bytes_uncomp, zstd_dict_id, redaction_count, batch_key,
-                      duration_ms, ttft_ms, cost_usd, span_kind)
+                      duration_ms, ttft_ms, cost_usd, span_kind,
+                      cost_estimated)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
-                             ?18,?19,?20,?21)")?.execute(
+                             ?18,?19,?20,?21,?22)")?.execute(
                     params![
                         uid,
                         session_uid,
@@ -2335,6 +2362,7 @@ impl ArchiveStore for SqliteStore {
                         span.ttft_ms,
                         span.cost_usd,
                         span.span_kind,
+                        span.cost_estimated,
                     ],
                 )?;
                 if inserted > 0 {
@@ -2415,6 +2443,7 @@ impl ArchiveStore for SqliteStore {
                                 span.ttft_ms,
                                 span.cost_usd,
                                 span.span_kind,
+                                span.cost_estimated,
                             ])?;
                     }
                 }
@@ -2494,14 +2523,23 @@ impl ArchiveStore for SqliteStore {
                                 occ,
                             ],
                         )?;
-                        if u_ins > 0 {
+                        let total = if u_ins > 0 {
                             added = values;
-                            break;
+                            values
+                        } else if owns_row(&tx, OWNS_USAGE, &key, &owner)? {
+                            let total;
+                            (added, total) = raise_stored_usage(&tx, session_uid, &key, u)?;
+                            total
+                        } else {
+                            continue;
+                        };
+                        if added != [0; 5]
+                            && let Some(usd) = crate::estimated_cost(&ses_harness, ev, total)
+                        {
+                            tx.prepare_cached(&crate::RAISE_ESTIMATE_SQL.replace('$', "?"))?
+                                .execute(params![key, usd])?;
                         }
-                        if owns_row(&tx, OWNS_USAGE, &key, &owner)? {
-                            added = raise_stored_usage(&tx, session_uid, &key, u)?;
-                            break;
-                        }
+                        break;
                     }
                 }
                 let [u_in, u_out, u_cr, u_cw, u_reas] = added;
@@ -2569,6 +2607,7 @@ impl ArchiveStore for SqliteStore {
                 "UPDATE tokens SET last_used_at = ?2 WHERE token_id = ?1",
                 params![token_id, now],
             )?;
+            note_upload(&tx, &owner, &batch.client_id)?;
             append_audit_in_tx(
                 &tx,
                 &NewAuditEntry {
@@ -2758,7 +2797,8 @@ impl ArchiveStore for SqliteStore {
                         e.role, e.model, e.occurred_at, e.text_body, e.redaction_count, e.raw_zstd,
                         e.zstd_dict_id, tc.tool_name, tc.status, tc.error_summary, tc.call_id,
                         e.raw_bytes_uncomp, e.raw_sha256,
-                        COALESCE(e.duration_ms, tc.duration_ms), e.ttft_ms, e.cost_usd, e.span_kind
+                        COALESCE(e.duration_ms, tc.duration_ms), e.ttft_ms, e.cost_usd, e.span_kind,
+                        e.cost_estimated
                  FROM events e
                  LEFT JOIN tool_calls tc ON tc.event_uid = e.event_uid
                  WHERE e.session_uid = ?1 AND e.seq_num >= ?4
@@ -2799,6 +2839,7 @@ impl ArchiveStore for SqliteStore {
                     duration_ms: r.get(18)?,
                     ttft_ms: r.get(19)?,
                     cost_usd: r.get(20)?,
+                    cost_estimated: r.get(22)?,
                     span_kind: r.get(21)?,
                 };
                 Ok((event, r.get::<_, Option<String>>(15)?))
@@ -3544,7 +3585,7 @@ fn raise_stored_usage(
     session_uid: &str,
     key: &str,
     u: &UsageRecord,
-) -> Result<[i64; 5], StoreError> {
+) -> Result<([i64; 5], [i64; 5]), StoreError> {
     let stored = conn
         .prepare_cached(
             "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -3556,7 +3597,7 @@ fn raise_stored_usage(
         })
         .optional()?;
     let Some(stored) = stored else {
-        return Ok([0; 5]);
+        return Ok(([0; 5], [0; 5]));
     };
     let added = usage_increase(stored, u);
     if added != [0; 5] {
@@ -3573,7 +3614,7 @@ fn raise_stored_usage(
             key, added[0], added[1], added[2], added[3], added[4]
         ])?;
     }
-    Ok(added)
+    Ok((added, std::array::from_fn(|i| stored[i] + added[i])))
 }
 
 fn search_text(query: Option<&str>) -> Option<String> {
@@ -3728,6 +3769,7 @@ mod tests {
                     duration_ms: None,
                     ttft_ms: None,
                     cost_usd: None,
+                    cost_estimated: None,
                     span_kind: None,
                 },
                 EventRecord {
@@ -3755,6 +3797,7 @@ mod tests {
                     duration_ms: None,
                     ttft_ms: None,
                     cost_usd: None,
+                    cost_estimated: None,
                     span_kind: None,
                 },
             ],
@@ -4014,6 +4057,7 @@ mod tests {
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             }],
         };
@@ -4665,6 +4709,7 @@ mod tests {
                 duration_ms: None,
                 ttft_ms: None,
                 cost_usd: None,
+                cost_estimated: None,
                 span_kind: None,
             }],
         };

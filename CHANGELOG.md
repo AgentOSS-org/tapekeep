@@ -6,6 +6,25 @@ All notable changes to Tapekeep are documented in this file. Format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-31
+
+### Added
+
+- **Per-developer collector status.** `tapekeep watch` now sends periodic heartbeats (`POST /v1/collector/heartbeat`) and a shutdown notice on exit; `GET /v1/collectors/status` reports whether each team member's recorder is `recording`, `stopped`, `offline`, or `never`, surfaced in the console header and developer sidebar.
+- **Estimated trace & span costs.** Sessions with known model and token counts now receive estimated `cost_usd` values marked with `cost_estimated: true` at ingest (always overridden by reported costs) across SQLite, PostgreSQL, `v_traces`, and `v_spans`, and the console distinguishes estimated costs visually (`~$…` / `est.`).
+- **Signals & cost backfill.** Added `POST /v1/signals/backfill`, `tapekeep signals backfill`, and a "Backfill existing traces" button in the Signals view to idempotently evaluate enabled signal rules and fill missing estimated costs across existing visible sessions.
+- **Console column tooltips & clearer time label.** Added accessible keyboard- and click-safe help tooltips across Traces, Signals, Evals, and SQL tables, and renamed the trace list `Latency` column to `Duration`.
+- **Trace signal findings & guided console forms.** Flagged traces now display a Findings strip above the waterfall with row/overview flags, a `Flagged` filter, jump-to-span controls, and inline span evidence callouts (including distinct `[REDACTED:<type>:<hex>]` secret breakdowns). Replaced the raw JSON signal modal with a guided 3-step Signal Rule Builder (with built-in syntax guide, live regex/threshold testers, dry-run preview, and an agent-proposals review inbox) and redesigned the Score (with Undo), Dataset, and Admin Mint Token forms.
+- **Custom deterministic signals, rule previews, and agent proposals.** Added two zero-LLM custom signal kinds (`event_match` for span/tool/text patterns and `trace_metric` for numeric/string trace thresholds), `POST /v1/signals/preview` for dry-running unsaved rules, and a `signal_proposals` review workflow across REST (`/v1/signals/proposals`, owner/admin `approve` and `dismiss`), MCP (`preview_signal`, `propose_signal`, `list_signal_proposals`), and CLI (`tapekeep signals preview`, `propose`, `proposals`, `approve`, `dismiss` with typed rule flags and `--json` parity).
+
+### Changed
+
+- **Improved `secret-in-prompt` & finding accuracy.** Built-in `secret-in-prompt` now counts distinct `[REDACTED:<type>:<hex>]` markers once (avoiding double-counting between text and raw JSON), attaches matching `event_uids` and `secret_kinds`, and raises its untouched default severity from `info` to `high`. `scope-drift` and `latency-spike` findings also include matching `event_uids`, and signal backfill estimates missing costs before evaluating rules.
+
+### Fixed
+
+- **SQL Workbench run confirmation & console error display.** `Run Query` now confirms every run with a live attempt counter and timestamp even on sub-millisecond queries, places SQL errors inline directly beneath the editor with a stale-result badge on prior results, surfaces structured server remediation hints across the console, keeps export and dataset-case errors in-page without losing context, clears stale rows on failed trace filters, and dismisses the admin token banner when that token is revoked.
+
 ## [1.1.0] - 2026-12-31
 
 ### Added

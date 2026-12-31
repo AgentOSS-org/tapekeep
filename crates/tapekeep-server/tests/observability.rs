@@ -14,6 +14,7 @@ use tapekeep_auth::{
     AuthRateLimiter, HashParams, McpSessionSigner, OperatorRole, PasswordHasher, TokenScope,
     hash_password_sync, mint_scoped_token,
 };
+use tapekeep_schema::prices::PRICES_AS_OF;
 use tapekeep_schema::{
     BatchEnvelope, DEFAULT_WORKSPACE_ID, EventKind, EventRecord, HarnessKind, RedactionProof,
     SessionUpsert, ToolCallRecord, ToolStatus, UsageRecord, Visibility, WIRE_SCHEMA_VERSION,
@@ -240,6 +241,7 @@ fn failing_session(uid: &str, repo: &str, visibility: Visibility) -> BatchEnvelo
         duration_ms: Some(20),
         ttft_ms: None,
         cost_usd: Some(0.5),
+        cost_estimated: None,
         span_kind: None,
     };
     let asked = EventRecord {
@@ -338,11 +340,12 @@ fn sorted(names: &str) -> Vec<&str> {
     names
 }
 
-const READS: [&str; 10] = [
+const READS: [&str; 11] = [
     "/v1/stream",
     "/v1/sessions/ann-team/scores",
     "/v1/signals",
     "/v1/signals/hits",
+    "/v1/signals/proposals",
     "/v1/datasets",
     "/v1/datasets/x/items",
     "/v1/evals/runs",
@@ -353,13 +356,15 @@ const READS: [&str; 10] = [
 
 const POSTS_THAT_READ: [&str; 2] = ["/v1/sql", "/v1/signals/retry-loop/test"];
 
-fn writes() -> [(Method, &'static str); 9] {
+fn writes() -> [(Method, &'static str); 11] {
     [
         (Method::POST, "/v1/scores"),
         (Method::DELETE, "/v1/scores/x"),
         (Method::POST, "/v1/signals"),
         (Method::PATCH, "/v1/signals/retry-loop"),
         (Method::DELETE, "/v1/signals/x"),
+        (Method::POST, "/v1/signals/proposals/x/approve"),
+        (Method::POST, "/v1/signals/proposals/x/dismiss"),
         (Method::POST, "/v1/datasets"),
         (Method::POST, "/v1/datasets/x/items"),
         (Method::DELETE, "/v1/datasets/x/items/y"),
@@ -440,6 +445,163 @@ async fn nobody_gets_in_without_the_right_token_or_from_another_website() {
             426,
             "{path}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_backfill_needs_more_than_an_upload_token() {
+    let s = filled().await;
+    let path = "/v1/signals/backfill";
+    let ingest = s.token("ann", TokenScope::Ingest, None).await;
+    let read = s.token("ann", TokenScope::Read, None).await;
+    let owner = s.cookie("owner").await;
+    for (by, status, code) in [
+        (As::Nobody, 401, "E_AUTH_REQUIRED"),
+        (As::Token("tk_rd_nonsense"), 401, "E_AUTH_REQUIRED"),
+        (As::Token(&ingest), 403, "E_FORBIDDEN"),
+        (As::OtherSite(&owner), 403, "E_FORBIDDEN"),
+    ] {
+        let (got, body) = s.post(&by, path, json!({})).await;
+        assert_eq!((got, &body["error"]["code"]), (status, &json!(code)));
+    }
+    let rule = json!({"name": "two-in-a-row", "description": "", "mode": "deterministic",
+        "rule_json": {"kind": "retry_loop", "min_consecutive": 2}, "severity": "high"});
+    let (status, body) = s.post(&As::Browser(&owner), "/v1/signals", rule).await;
+    assert_eq!(status, 201, "{body}");
+    let only = json!({"rule_id": "two-in-a-row", "limit": 10});
+    let (status, done) = s.post(&As::Token(&read), path, only.clone()).await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(
+        done,
+        json!({"sessions_scanned": 3, "rules_evaluated": 1, "hits_added": 3,
+            "costs_estimated": 0, "prices_as_of": PRICES_AS_OF})
+    );
+    let (_, done) = s.post(&As::Browser(&owner), path, only).await;
+    assert_eq!(
+        (&done["sessions_scanned"], &done["hits_added"]),
+        (&json!(4), &json!(1)),
+        "{done}"
+    );
+    let empty = s.request(Method::POST, path, &As::Browser(&owner));
+    let (status, done) = ask(empty).await;
+    assert_eq!((status, &done["hits_added"]), (200, &json!(0)), "{done}");
+    for (bad, status) in [
+        (json!({"limit": 0}), 400),
+        (json!({"limit": 5001}), 400),
+        (json!({"limit": "all"}), 400),
+        (json!({"rule_id": "no-such-rule"}), 404),
+        (json!({"rule_id": "x".repeat(5000)}), 413),
+    ] {
+        let (got, body) = s.post(&As::Token(&read), path, bad.clone()).await;
+        assert_eq!(got, status, "{bad}: {body}");
+    }
+}
+
+fn state_of<'a>(status: &'a Value, handle: &str) -> &'a Value {
+    let people = status["developers"].as_array().unwrap();
+    people.iter().find(|p| p["actor_handle"] == handle).unwrap()
+}
+
+#[tokio::test]
+async fn a_collector_reports_with_its_upload_token_and_the_team_sees_it() {
+    let s = Server::start().await;
+    let (beat, status) = ("/v1/collector/heartbeat", "/v1/collectors/status");
+    let ingest = s.token("ann", TokenScope::Ingest, None).await;
+    let admin = s.token("bob", TokenScope::Admin, None).await;
+    let read = s.token("ann", TokenScope::Read, None).await;
+    let owner = s.cookie("owner").await;
+    for (by, code) in [
+        (As::Nobody, 401),
+        (As::Token("tk_ing_nonsense"), 401),
+        (As::Browser(&owner), 401),
+        (As::Token(&read), 403),
+    ] {
+        assert_eq!(s.post(&by, beat, json!({})).await.0, code);
+    }
+    for by in [As::Nobody, As::Token(&ingest)] {
+        assert_eq!(s.get(&by, status).await.0, 401);
+    }
+    let (_, before) = s.get(&As::Token(&read), status).await;
+    assert_eq!(before["self_handle"], "ann");
+    assert_eq!(before["stale_after_secs"], 180);
+    assert_eq!(state_of(&before, "ann")["state"], "never");
+    assert_eq!(state_of(&before, "ann")["is_self"], true);
+    assert_eq!(state_of(&before, "adam")["last_seen_at"], Value::Null);
+
+    let told = json!({"client_id": "laptop", "status": "active", "collector_version": "1.1.1",
+        "actor_handle": "owner", "last_seen_at": "2099-01-01T00:00:00Z"});
+    let (code, ack) = s.post(&As::Token(&ingest), beat, told).await;
+    assert_eq!((code, &ack["ok"]), (200, &json!(true)), "{ack}");
+    let now = ack["server_time"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(now).is_ok(), "{now}");
+    let empty = s.request(Method::POST, beat, &As::Token(&admin));
+    assert_eq!(ask(empty).await.0, 200);
+    let (_, seen) = s.get(&As::Browser(&owner), status).await;
+    assert_eq!(seen["developers"][0]["actor_handle"], "owner");
+    assert_eq!(state_of(&seen, "owner")["state"], "never", "{seen}");
+    for handle in ["ann", "bob"] {
+        let person = state_of(&seen, handle);
+        assert_eq!(person["state"], "recording", "{seen}");
+        assert_eq!(person["active_collectors"], 1);
+        assert_eq!(person["last_upload_at"], Value::Null);
+        assert!(
+            person["last_seen_at"].as_str().unwrap() < "2099",
+            "{person}"
+        );
+    }
+    let stop = json!({"client_id": "laptop", "status": "stopped"});
+    assert_eq!(s.post(&As::Token(&ingest), beat, stop).await.0, 200);
+    let (_, seen) = s.get(&As::Token(&read), status).await;
+    assert_eq!(state_of(&seen, "ann")["state"], "stopped");
+
+    s.upload(&ingest, &failing_session("up", API, Visibility::Team))
+        .await;
+    let (_, seen) = s.get(&As::Token(&read), status).await;
+    let ann = state_of(&seen, "ann");
+    assert_eq!(ann["state"], "recording", "an upload is a sign of life");
+    assert_eq!(ann["last_upload_at"], ann["last_seen_at"], "{ann}");
+
+    for (bad, code) in [
+        (json!({"status": "asleep"}), 400),
+        (json!([1]), 400),
+        (json!({"client_id": "x".repeat(200)}), 400),
+        (json!({"client_id": "x".repeat(5000)}), 413),
+    ] {
+        let (got, body) = s.post(&As::Token(&ingest), beat, bad.clone()).await;
+        assert_eq!(got, code, "{bad}: {body}");
+    }
+    let (_, api) = s.get(&As::Nobody, "/v1/openapi.json").await;
+    for (path, method) in [
+        (beat, "post"),
+        (status, "get"),
+        ("/v1/signals/backfill", "post"),
+    ] {
+        assert!(api["paths"][path][method].is_object(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_api_marks_an_estimated_cost() {
+    let s = Server::start().await;
+    let ingest = s.token("ann", TokenScope::Ingest, None).await;
+    let read = s.token("ann", TokenScope::Read, None).await;
+    let mut batch = failing_session("est", API, Visibility::Team);
+    for event in &mut batch.events {
+        event.cost_usd = None;
+        event.model = Some("claude-opus-5-6".into());
+    }
+    s.upload(&ingest, &batch).await;
+    s.upload(&ingest, &failing_session("told", API, Visibility::Team))
+        .await;
+    for (uid, is_estimated) in [("est", true), ("told", false)] {
+        let (_, page) = s
+            .get(&As::Token(&read), &format!("/v1/sessions/{uid}"))
+            .await;
+        let session = &page["session"];
+        assert_eq!(session["cost_estimated"], is_estimated, "{session}");
+        assert!(session["cost_usd"].as_f64().unwrap() > 0.0, "{session}");
+        assert_eq!(page["events"][1]["cost_estimated"], is_estimated);
+        assert_eq!(page["events"][2]["cost_estimated"], false);
     }
 }
 
@@ -624,7 +786,7 @@ async fn owners_and_admins_change_signal_rules_over_the_api() {
     );
     assert_eq!(
         keys(&told["matches"][0]),
-        sorted("session_uid title reason")
+        sorted("session_uid title reason event_uid")
     );
     assert_eq!(
         field(&told["matches"], "session_uid"),
@@ -686,6 +848,175 @@ async fn owners_and_admins_change_signal_rules_over_the_api() {
         s.get(&As::Token(&read), &format!("{hits}&limit=x")).await.0,
         400
     );
+}
+
+#[tokio::test]
+async fn anybody_previews_and_proposes_a_rule_and_only_managers_approve_it() {
+    let s = filled().await;
+    let (owner, adam, ann) = (
+        s.cookie("owner").await,
+        s.cookie("adam").await,
+        s.cookie("ann").await,
+    );
+    let read = s.token("ann", TokenScope::Read, None).await;
+    let mcp = s.token("ann", TokenScope::McpRead, None).await;
+    let ingest = s.token("ann", TokenScope::Ingest, None).await;
+    let preview = "/v1/signals/preview";
+    let proposals = "/v1/signals/proposals";
+    let rule = json!({ "kind": "event_match", "tool_name": "^Bash$", "text_pattern": "entry 2" });
+    let asked = json!({ "rule_json": rule });
+    let idea = |name: &str| {
+        json!({ "name": name, "rule_json": rule, "rationale": "Seen often",
+                "sample_session_uids": ["ann-team", "bob-private"] })
+    };
+    for (path, body) in [(preview, asked.clone()), (proposals, idea("x"))] {
+        for (by, status) in [
+            (As::Nobody, 401),
+            (As::Token("tk_in_nonsense"), 401),
+            (As::OtherSite(&owner), 403),
+        ] {
+            assert_eq!(s.post(&by, path, body.clone()).await.0, status, "{path}");
+        }
+        let old = s
+            .request(Method::POST, path, &As::Token(&read))
+            .header("x-tapekeep-protocol", "9");
+        assert_eq!(ask(old.json(&body)).await.0, 426, "{path}");
+    }
+
+    for (by, count) in [
+        (As::Token(&read), 3),
+        (As::Token(&mcp), 3),
+        (As::Browser(&ann), 3),
+        (As::Browser(&owner), 4),
+        (As::Token(&ingest), 0),
+    ] {
+        let (status, told) = s.post(&by, preview, asked.clone()).await;
+        assert_eq!(status, 200, "{told}");
+        assert_eq!(told["sessions_scanned"], count, "{told}");
+        assert_eq!(told["matched_count"], count, "{told}");
+        assert_eq!(told["matches"].as_array().unwrap().len(), count);
+    }
+    let (_, told) = s.post(&As::Token(&read), preview, asked).await;
+    assert_eq!(
+        keys(&told),
+        sorted("sessions_scanned matched_count matches")
+    );
+    let first = &told["matches"][0];
+    let uid = first["session_uid"].as_str().unwrap();
+    assert_eq!(first["event_uid"], format!("{uid}-e2"));
+    assert_eq!(
+        first["reason"],
+        format!("Matched 1 tool_result span (Bash): entry 2 of {uid}")
+    );
+    for bad in [
+        json!({ "mode": "llm", "rule_json": { "prompt": "x" } }),
+        json!({ "rule_json": { "kind": "event_match" } }),
+        json!({}),
+    ] {
+        let (status, body) = s.post(&As::Token(&read), preview, bad.clone()).await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (400, &json!("E_INVALID_INPUT")),
+            "{bad}"
+        );
+    }
+
+    let (status, made) = s
+        .post(&As::Token(&read), proposals, idea("entry-two"))
+        .await;
+    assert_eq!(status, 201, "{made}");
+    let shape = "proposal_id name description mode rule_json severity rationale sample_session_uids preview_matched_count preview_scanned_count proposed_by_actor proposed_by_source status reviewed_by_actor review_note created_signal_id created_at reviewed_at";
+    assert_eq!(keys(&made), sorted(shape));
+    for (key, value) in [
+        ("status", json!("pending")),
+        ("mode", json!("deterministic")),
+        ("severity", json!("medium")),
+        ("description", json!("")),
+        ("proposed_by_source", json!("api")),
+        ("proposed_by_actor", json!("ann")),
+        ("preview_matched_count", json!(3)),
+        ("sample_session_uids", json!(["ann-team"])),
+        ("reviewed_at", Value::Null),
+    ] {
+        assert_eq!(made[key], value, "{key}");
+    }
+    assert_eq!(
+        s.post(&As::Token(&mcp), proposals, idea("entry-two"))
+            .await
+            .0,
+        409
+    );
+    let mut by_upload = idea("from-upload");
+    by_upload["proposed_by_source"] = json!("cli");
+    let (status, uploaded) = s.post(&As::Token(&ingest), proposals, by_upload).await;
+    assert_eq!(status, 201, "{uploaded}");
+    assert_eq!(
+        (
+            &uploaded["preview_scanned_count"],
+            &uploaded["sample_session_uids"],
+            &uploaded["proposed_by_source"]
+        ),
+        (&json!(0), &json!([]), &json!("cli"))
+    );
+
+    let approve = format!(
+        "{proposals}/{}/approve",
+        made["proposal_id"].as_str().unwrap()
+    );
+    let dismiss = format!(
+        "{proposals}/{}/dismiss",
+        uploaded["proposal_id"].as_str().unwrap()
+    );
+    for by in [As::Browser(&ann), As::Token(&read), As::Token(&ingest)] {
+        for path in [&approve, &dismiss] {
+            assert_eq!(s.post(&by, path, json!({})).await.0, 403, "{path}");
+        }
+    }
+    let nothing = s.request(Method::POST, &approve, &As::Browser(&adam));
+    let (status, done) = ask(nothing).await;
+    assert_eq!((status, keys(&done)), (200, sorted("proposal signal")));
+    assert_eq!(done["proposal"]["status"], "approved");
+    assert_eq!(done["proposal"]["reviewed_by_actor"], "adam");
+    assert_eq!(
+        done["proposal"]["created_signal_id"],
+        done["signal"]["signal_id"]
+    );
+    assert_eq!(done["signal"]["enabled"], true);
+    let note = json!({ "review_note": "Already covered" });
+    let (status, done) = s.post(&As::Browser(&owner), &dismiss, note).await;
+    assert_eq!((status, keys(&done)), (200, vec!["proposal"]));
+    assert_eq!(done["proposal"]["review_note"], "Already covered");
+    assert_eq!(
+        s.post(&As::Browser(&owner), &dismiss, json!({})).await.0,
+        409
+    );
+    let missing = format!("{proposals}/sigp_none/approve");
+    assert_eq!(
+        s.post(&As::Browser(&owner), &missing, json!({})).await.0,
+        404
+    );
+
+    let by = As::Token(&read);
+    for (query, count) in [
+        ("", 0),
+        ("?status=pending", 0),
+        ("?status=approved", 1),
+        ("?status=dismissed", 1),
+        ("?status=all", 2),
+        ("?status=all&limit=1", 1),
+    ] {
+        let (status, found) = s.get(&by, &format!("{proposals}{query}")).await;
+        assert_eq!((status, keys(&found)), (200, vec!["proposals"]));
+        assert_eq!(
+            found["proposals"].as_array().unwrap().len(),
+            count,
+            "{query}"
+        );
+    }
+    for query in ["?status=open", "?limit=0", "?limit=x"] {
+        let (status, _) = s.get(&by, &format!("{proposals}{query}")).await;
+        assert_eq!(status, 400, "{query}");
+    }
 }
 
 #[tokio::test]
@@ -1014,7 +1345,7 @@ async fn mcp_reads_signals_evals_and_sql_and_changes_nothing() {
         )
         .await;
     let names = field(&tools["result"]["tools"], "name");
-    let expected = "search_traces get_trace top_failures trace_stats export_slice query_sql list_signals list_eval_runs";
+    let expected = "search_traces get_trace top_failures trace_stats export_slice query_sql list_signals list_eval_runs preview_signal propose_signal list_signal_proposals";
     assert_eq!(names, sorted(expected));
 
     for (token, visible) in [(&ann, 3), (&api_only, 2)] {
@@ -1077,4 +1408,66 @@ async fn mcp_reads_signals_evals_and_sql_and_changes_nothing() {
         !failed && text.contains("\"pass_rate\":1.0") && text.contains("nightly"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn an_agent_tries_and_proposes_a_rule_over_mcp() {
+    let s = filled().await;
+    let ann = s.token("ann", TokenScope::McpRead, None).await;
+    let rule = json!({ "kind": "trace_metric", "metric": "error_count", "op": "gte", "value": 3 });
+    let (failed, text) = mcp(&s, &ann, "preview_signal", json!({ "rule_json": rule })).await;
+    assert!(
+        !failed && text.starts_with("<<<TAPEKEEP_UNTRUSTED_TRACE_DATA:"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"matched_count\":3") && text.contains("error_count was 3 (rule: >= 3)"),
+        "{text}"
+    );
+    assert!(!text.contains("bob-private"), "{text}");
+    let one = json!({ "rule_json": rule, "limit": 1 });
+    let (_, text) = mcp(&s, &ann, "preview_signal", one).await;
+    assert!(text.contains("\"sessions_scanned\":1"), "{text}");
+
+    let idea = json!({ "name": "many-errors", "rule_json": rule, "severity": "high",
+        "rationale": "Three sessions failed", "sample_session_uids": ["ann-team", "bob-private"] });
+    let (failed, text) = mcp(&s, &ann, "propose_signal", idea.clone()).await;
+    assert!(!failed, "{text}");
+    let made: Value = serde_json::from_str(&text).unwrap();
+    let id = made["proposal"]["proposal_id"].as_str().unwrap();
+    assert_eq!(
+        made["note"],
+        format!(
+            "Pending owner/admin approval in the Tapekeep Console (Signals) or via tapekeep signals approve {id}."
+        )
+    );
+    assert_eq!(made["proposal"]["proposed_by_source"], "mcp");
+    assert_eq!(made["proposal"]["preview_matched_count"], 3);
+    assert_eq!(made["proposal"]["sample_session_uids"], json!(["ann-team"]));
+    let (_, rules) = s.get(&As::Token(&ann), "/v1/signals").await;
+    assert_eq!(rules.as_array().unwrap().len(), 5, "a proposal is no rule");
+
+    let (failed, text) = mcp(&s, &ann, "propose_signal", idea).await;
+    assert!(failed && text.contains("E_CONFLICT"), "{text}");
+    let (failed, text) = mcp(&s, &ann, "list_signal_proposals", json!({})).await;
+    assert!(
+        !failed && text.contains(id) && text.starts_with("<<<TAPEKEEP_UNTRUSTED_TRACE_DATA:"),
+        "{text}"
+    );
+    let done = json!({ "status": "approved" });
+    let (_, text) = mcp(&s, &ann, "list_signal_proposals", done).await;
+    assert!(text.contains("\"proposals\":[]"), "{text}");
+    for (tool, arguments) in [
+        ("preview_signal", json!({})),
+        ("preview_signal", json!({ "rule_json": "retry_loop" })),
+        ("propose_signal", json!({ "name": "x", "rule_json": rule })),
+        (
+            "propose_signal",
+            json!({ "name": "x", "rule_json": rule, "rationale": "x", "sample_session_uids": 1 }),
+        ),
+        ("list_signal_proposals", json!({ "status": "open" })),
+    ] {
+        let (failed, text) = mcp(&s, &ann, tool, arguments).await;
+        assert!(failed && text.contains("E_INVALID_INPUT"), "{tool}: {text}");
+    }
 }
